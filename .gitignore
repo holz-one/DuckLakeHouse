@@ -6,3 +6,4 @@ RV2-AI
 .env
 __pycache__/
 *.pyc
+*.sqlite3

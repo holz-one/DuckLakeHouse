@@ -37,6 +37,7 @@ import time
 from functools import wraps
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 import duckdb
 from flask import Flask, Response, jsonify, render_template, request, send_file, send_from_directory, stream_with_context
@@ -57,6 +58,7 @@ from DuckLake import (
 import aisrv
 from aisrv import AIEngine, OG_AVAILABLE
 from CertManager import CertManager, default_cert_config, init_cert_tables
+import auth
 
 # ==============================================================================
 # Logging Configuration
@@ -163,6 +165,12 @@ def load_server_config(filepath: Optional[Path] = None) -> Dict[str, Any]:
             "trusted_proxies": ["127.0.0.1/32", "::1/128"],
             # Networks allowed to change config, certificates, SSH app enrollment and services.
             "admin_cidrs": ["10.0.2.0/24", "127.0.0.1/32", "::1/128"],
+        },
+        # Admin sign-in. Takes effect once an admin is enrolled with `python auth.py add <email>`.
+        "auth": {
+            "enabled": True,
+            "session_idle_minutes": 30,
+            "session_max_hours": 12,
         },
         "certificates": default_cert_config(),
     }
@@ -528,8 +536,8 @@ def apply_cors_and_headers(response):
     return response
 
 # Endpoints that change server configuration, certificates, SSH-enrolled apps or system
-# services. Until the authentication system lands, mutating requests to these are limited
-# to security.admin_cidrs (checked against the proxy-aware client IP).
+# services. Once an admin is enrolled these require sign-in; until then they are limited to
+# security.admin_cidrs.
 ADMIN_ENDPOINTS = {
     "adminer_service_control", "ai_service_control", "remote_ai_control",
     "server_config_endpoint", "ducklake_options",
@@ -541,21 +549,119 @@ ADMIN_ENDPOINTS = {
     "local_ca_cert_delete", "local_ca_cert_install_token",
 }
 
+SESSION_COOKIE = "ducklake_admin"
+
+def auth_store() -> auth.AuthStore:
+    cfg = CONFIG.get("auth", {})
+    return auth.AuthStore(
+        Path(CONFIG["storage"]["db_cache_dir"]) / "auth.sqlite3",
+        idle_minutes=cfg.get("session_idle_minutes", 30),
+        max_hours=cfg.get("session_max_hours", 12),
+    )
+
+def login_required_for_admin() -> bool:
+    return bool(CONFIG.get("auth", {}).get("enabled", True)) and auth_store().has_admins()
+
+def is_https_request() -> bool:
+    """True if the browser's connection is HTTPS, directly or through a trusted proxy."""
+    if request.is_secure:
+        return True
+    trusted = CONFIG["security"].get("trusted_proxies", ["127.0.0.1/32", "::1/128"])
+    return (
+        _ip_in_cidrs(request.remote_addr or "", trusted)
+        and request.headers.get("X-Forwarded-Proto", "").split(",")[-1].strip().lower() == "https"
+    )
+
+def _deny(error_type: str, message: str, code: int):
+    return jsonify({"status": "error", "error": message, "type": error_type}), code
+
+def check_login_transport():
+    """Rejects sign-in traffic that is cross-site, or readable by others on an untrusted network."""
+    origin = request.headers.get("Origin")
+    if origin and urlsplit(origin).netloc.lower() != request.host.lower():
+        return _deny("cross_site_denied", "Cross-site admin requests are not allowed.", 403)
+    if not is_https_request() and not _ip_in_cidrs(get_client_ip(), CONFIG["security"].get("admin_cidrs", [])):
+        return _deny("admin_https_required", "Use the server's https:// address to make admin changes from this network.", 403)
+    return None
+
 @app.before_request
-def enforce_admin_network():
+def enforce_admin_access():
     if request.method in ("GET", "HEAD", "OPTIONS") or request.endpoint not in ADMIN_ENDPOINTS:
         return None
     client_ip = get_client_ip()
+    if login_required_for_admin():
+        denied = check_login_transport()
+        if denied:
+            return denied
+        email = auth_store().session_email(request.cookies.get(SESSION_COOKIE))
+        if not email:
+            return _deny("admin_login_required", "Sign in as an administrator to make this change.", 401)
+        logger.info(f"Admin request {request.method} {request.path} by {email} from {client_ip}")
+        return None
+
     admin_cidrs = CONFIG["security"].get("admin_cidrs", ["10.0.2.0/24", "127.0.0.1/32", "::1/128"])
     if _ip_in_cidrs(client_ip, admin_cidrs):
         return None
     logger.warning(f"Forbidden admin request {request.method} {request.path} from {client_ip}")
+    return _deny("admin_network_denied", f"Access denied: administrative changes are only allowed from {admin_cidrs}.", 403)
+
+# ------------------------------------------------------------------------------
+# Admin Sign-In
+# ------------------------------------------------------------------------------
+def _login_response(token: Optional[str]):
+    if not token:
+        logger.warning(f"Failed admin sign-in from {get_client_ip()}")
+        return _deny("login_failed", "That code was not accepted. It may be wrong, expired or already used, "
+                     "or sign-in may be paused after repeated failures.", 401)
+    response = jsonify({"status": "success"})
+    response.set_cookie(
+        SESSION_COOKIE, token, httponly=True, samesite="Strict", secure=is_https_request(),
+        max_age=int(CONFIG.get("auth", {}).get("session_max_hours", 12)) * 3600,
+    )
+    return response
+
+@app.route("/auth/status", methods=["GET"])
+def auth_status():
+    """Whether admin sign-in is in use, and who is signed in."""
+    required = login_required_for_admin()
     return jsonify({
-        "status": "error",
-        "error": f"Access denied: administrative changes are only allowed from {admin_cidrs}.",
-        "type": "admin_network_denied",
-        "client_ip": client_ip,
-    }), 403
+        "status": "success",
+        "login_required": required,
+        "email": auth_store().session_email(request.cookies.get(SESSION_COOKIE)) if required else None,
+        "email_codes_available": auth.smtp_settings() is not None,
+    })
+
+@app.route("/auth/login", methods=["POST"])
+def auth_login():
+    """Signs in with an authenticator or recovery code, or an emailed code plus its challenge."""
+    denied = check_login_transport()
+    if denied:
+        return denied
+    body = request.get_json(silent=True) or {}
+    if body.get("challenge"):
+        return _login_response(auth_store().login_with_email_code(body["challenge"], body.get("code")))
+    return _login_response(auth_store().login_with_code(body.get("email"), body.get("code")))
+
+@app.route("/auth/email-code", methods=["POST"])
+def auth_email_code():
+    """Emails a sign-in code. The response is the same whether or not the address is an admin."""
+    denied = check_login_transport()
+    if denied:
+        return denied
+    if not auth.smtp_settings():
+        return _deny("email_not_configured", "Email codes are not configured on this server.", 400)
+    email = auth.normalize_email((request.get_json(silent=True) or {}).get("email"))
+    challenge, code = auth_store().create_email_code(email)
+    if code:
+        auth.send_login_code(email, code)
+    return jsonify({"status": "success", "challenge": challenge})
+
+@app.route("/auth/logout", methods=["POST"])
+def auth_logout():
+    auth_store().logout(request.cookies.get(SESSION_COOKIE))
+    response = jsonify({"status": "success"})
+    response.delete_cookie(SESSION_COOKIE, samesite="Strict")
+    return response
 
 # ------------------------------------------------------------------------------
 # 1. Web Console & Status

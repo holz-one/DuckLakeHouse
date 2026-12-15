@@ -23,7 +23,7 @@ def load_app(tmp_path, monkeypatch):
         cfg["ai"] = {"enabled": False}
         cfg["certificates"] = {"enabled": False, "local_ca_dir": str(tmp_path / "local_ca")}
         for name, values in sections.items():
-            cfg[name].update(values)
+            cfg.setdefault(name, {}).update(values)
         path = tmp_path / "test_server.yaml"
         path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
         monkeypatch.setenv("SERVER_CONFIG", str(path))

@@ -99,6 +99,12 @@ security:
     - "127.0.0.1/32"
     - "::1/128"
 
+# Admin sign-in. Active once an admin is enrolled on the server: python auth.py add you@example.com
+auth:
+  enabled: true
+  session_idle_minutes: 30
+  session_max_hours: 12
+
 # Certificates, CA Automation & Secure SSL Key Distribution
 certificates:
   enabled: false

@@ -165,12 +165,30 @@ security:
 
 **Security settings:**
 - **`security.trusted_proxies`:** `X-Forwarded-For` / `X-Real-IP` are believed only when the request arrives from one of these addresses (e.g. Caddy on the same host).
-- **`security.admin_cidrs`:** Networks allowed to change configuration, certificates, the Local CA, enrolled SSH apps and services. Other networks get `403`; reads are unaffected. Edit `server.yaml` on the server if you lock yourself out.
+- **`security.admin_cidrs`:** Before an admin is enrolled, the only networks allowed to change configuration, certificates, the Local CA, enrolled SSH apps and services. Afterwards sign-in decides, and these are the only networks where sign-in works without HTTPS. Reads are unaffected.
 - **`server.cors_origins`:** Browser origins allowed to call the API cross-site. `["*"]` allows any.
 - **`ducklake.sandbox`:** DuckDB can access only the lakes, the warehouse (including symlinked drives) and a private staging directory. `postgres_query`, `postgres_execute` and dynamic SQL functions such as `query()` are rejected. After adding a symlinked drive, run `POST /ducklake/sync`.
 - The PostgreSQL role should not be a superuser: the sandbox does not limit what that role can do inside PostgreSQL.
 
-### B. Configuration REST API
+### B. Admin Sign-In
+Enroll the first administrator on the server, as the user that runs the service:
+
+```bash
+cd /cluster && .venv/bin/python auth.py add you@example.com
+```
+
+Scan the QR code with any authenticator app and store the recovery codes. From then on, changes to configuration, certificates, the Local CA, SSH apps and services need sign-in. Data endpoints (queries, tables, uploads, projects) do **not**; they stay open to the network as before.
+
+- **Offline / air-gapped:** authenticator and recovery codes need no network. Authenticator codes depend on the clock, so keep the server within about 30 seconds of your phone; recovery codes do not.
+- **Emailed codes (optional):** set `SMTP_*` in `.env`, restart, then check with `python auth.py test-email you@example.com`. Use `add --email-only` for admins without an authenticator app.
+- **Other commands:** `list`, `reset` (lost phone), `unlock` (after repeated wrong codes), `remove`.
+- **Scripts:** sign in once and reuse the cookie:
+  ```bash
+  curl -c jar -H 'Content-Type: application/json' -d '{"email": "you@example.com", "code": "123456"}' http://10.0.2.1:5000/auth/login
+  curl -b jar -X POST -H 'Content-Type: application/json' -d '{"action": "stop"}' http://10.0.2.1:5000/services/ai
+  ```
+
+### C. Configuration REST API
 - **Read Active Configuration (`GET /config`):** Returns sanitized runtime configuration.
 - **Update Configuration Live (`PATCH /config`):** Persists updates back to `server.yaml` and reloads runtime engine pragmas immediately (e.g. dynamic memory limits, query threads, and security CIDRs):
   ```bash

@@ -502,6 +502,13 @@ CERT_DISTRIBUTION_TOKEN=
 DUCKLAKE_MEMORY_LIMIT=1GB
 DUCKLAKE_THREADS=4
 HF_TOKEN=
+# Optional: email sign-in codes for admins (leave SMTP_HOST empty on offline systems)
+SMTP_HOST=
+SMTP_PORT=587
+SMTP_SECURITY=starttls
+SMTP_USER=
+SMTP_PASSWORD=
+SMTP_FROM=
 EOF
     chown "${APP_USER}:${APP_GROUP}" "${SCRIPT_DIR}/.env"
     chmod 600 "${SCRIPT_DIR}/.env"

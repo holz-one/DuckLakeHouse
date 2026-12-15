@@ -389,6 +389,7 @@
                 <h1>🦆 DuckLake & AI Server</h1>
                 <p style="margin-bottom: 10px;">Orange Pi RV2 (RISC-V 8-core) &bull; DuckDB Engine &bull; PostgreSQL Metadata &bull; Project Partitions &bull; Warehouse &bull; Local ONNX LLMs</p>
                 <span id="headerNetBadge" class="badge badge-blue">Checking Network...</span>
+                <button id="adminAuthBtn" class="btn" style="display:none; padding: 3px 10px; font-size: 0.8rem;" onclick="toggleAdminSession()"></button>
             </div>
             <div class="hero-thumb" onclick="openModal('heroImageModal')" title="Click to enlarge DuckLake & Warehouse architecture illustration">
                 <img src="/static/ducklake_hero.jpg" alt="DuckLake & Warehouse illustration showing ducks on the lake fed data by robots and androids from the warehouse">
@@ -1306,6 +1307,25 @@
         </div>
     </div>
 
+    <!-- Admin sign-in -->
+    <div id="adminLoginModal" class="modal-backdrop" style="z-index: 2000;">
+        <form class="modal-box" style="max-width: 420px;" onsubmit="event.preventDefault(); submitAdminLogin();">
+            <div class="modal-header">
+                <h3>🔐 Admin sign-in</h3>
+                <button type="button" class="modal-close" aria-label="Close" onclick="finishAdminLogin(false)">&times;</button>
+            </div>
+            <label for="adminLoginEmail">Email</label>
+            <input type="email" id="adminLoginEmail" class="form-input" autocomplete="username" required>
+            <label for="adminLoginCode">Code</label>
+            <input type="text" id="adminLoginCode" class="form-input" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" required>
+            <p id="adminLoginMsg" role="status" style="font-size: 0.85rem; color: #8b949e;"></p>
+            <div class="btn-group">
+                <button type="submit" class="btn btn-primary">Sign in</button>
+                <button type="button" id="adminEmailCodeBtn" class="btn" onclick="requestAdminEmailCode()">Email me a code</button>
+            </div>
+        </form>
+    </div>
+
     <!-- 8. Advanced Server, AI & Network CIDR Settings Modal -->
     <div id="advancedServerConfigModal" class="modal-backdrop">
         <div class="modal-box" style="max-width: 920px; max-height: 90vh;">
@@ -1669,6 +1689,97 @@
             const el = document.getElementById(id);
             if (el) el.classList.remove('open');
         }
+
+        // ==================== Admin Sign-In ====================
+        const ADMIN_LOGIN_HINT = 'Enter the code from your authenticator app, or a recovery code.';
+        const rawFetch = window.fetch.bind(window);
+        let adminLogin = null;       // { promise, resolve } while the sign-in dialog is open
+        let adminChallenge = null;   // set once an email code has been requested
+
+        // When an admin change needs sign-in, ask for it and then repeat the request
+        window.fetch = async function(...args) {
+            const res = await rawFetch(...args);
+            if (res.status !== 401) return res;
+            const body = await res.clone().json().catch(() => null);
+            if (!body || body.type !== 'admin_login_required') return res;
+            return (await openAdminLogin()) ? rawFetch(...args) : res;
+        };
+
+        async function refreshAdminStatus() {
+            const btn = document.getElementById('adminAuthBtn');
+            try {
+                const data = await (await rawFetch('/auth/status')).json();
+                btn.style.display = data.login_required ? '' : 'none';
+                btn.dataset.signedIn = data.email ? '1' : '';
+                btn.textContent = data.email ? `Sign out ${data.email}` : '🔐 Admin sign-in';
+                document.getElementById('adminEmailCodeBtn').style.display = data.email_codes_available ? '' : 'none';
+            } catch (err) {
+                btn.style.display = 'none';
+            }
+        }
+
+        function openAdminLogin() {
+            if (adminLogin) return adminLogin.promise;
+            let resolve;
+            const promise = new Promise(r => { resolve = r; });
+            adminLogin = { promise, resolve };
+            adminChallenge = null;
+            document.getElementById('adminLoginCode').value = '';
+            document.getElementById('adminLoginMsg').textContent = ADMIN_LOGIN_HINT;
+            openModal('adminLoginModal');
+            const email = document.getElementById('adminLoginEmail');
+            (email.value ? document.getElementById('adminLoginCode') : email).focus();
+            return promise;
+        }
+
+        function finishAdminLogin(success) {
+            closeModal('adminLoginModal');
+            if (adminLogin) adminLogin.resolve(success);
+            adminLogin = null;
+            refreshAdminStatus();
+        }
+
+        async function adminAuthPost(path, body) {
+            try {
+                const res = await rawFetch(path, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(body)
+                });
+                return await res.json();
+            } catch (err) {
+                return { status: 'error', error: 'Could not reach the server: ' + err.message };
+            }
+        }
+
+        async function submitAdminLogin() {
+            const code = document.getElementById('adminLoginCode').value.trim();
+            const body = { email: document.getElementById('adminLoginEmail').value.trim(), code };
+            // Emailed codes are 8 digits; authenticator and recovery codes still work after requesting one
+            if (adminChallenge && /^\d{8}$/.test(code)) body.challenge = adminChallenge;
+            const data = await adminAuthPost('/auth/login', body);
+            if (data.status === 'success') finishAdminLogin(true);
+            else document.getElementById('adminLoginMsg').textContent = data.error;
+        }
+
+        async function requestAdminEmailCode() {
+            const email = document.getElementById('adminLoginEmail');
+            if (!email.reportValidity()) return;
+            const data = await adminAuthPost('/auth/email-code', { email: email.value.trim() });
+            if (data.status === 'success') adminChallenge = data.challenge;
+            document.getElementById('adminLoginMsg').textContent = data.status === 'success'
+                ? 'If that address is an admin, an 8-digit code is on its way. It expires in 10 minutes.'
+                : data.error;
+            document.getElementById('adminLoginCode').focus();
+        }
+
+        async function toggleAdminSession() {
+            if (!document.getElementById('adminAuthBtn').dataset.signedIn) return openAdminLogin();
+            await adminAuthPost('/auth/logout', {});
+            refreshAdminStatus();
+        }
+
+        refreshAdminStatus();
 
         function openSqlModal() {
             openModal('sqlConsoleModal');
