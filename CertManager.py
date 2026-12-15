@@ -62,12 +62,13 @@ def default_cert_config() -> Dict[str, Any]:
 
 
 def init_cert_tables(get_pg_conn_fn):
-    """Creates PostgreSQL tables for distribution tokens and audit logs."""
+    """Creates PostgreSQL tables for distribution tokens and audit logs in isolated `ca` schema."""
     try:
         with get_pg_conn_fn() as conn:
             with conn.cursor() as cur:
+                cur.execute("CREATE SCHEMA IF NOT EXISTS ca;")
                 cur.execute("""
-                    CREATE TABLE IF NOT EXISTS cert_distribution_tokens (
+                    CREATE TABLE IF NOT EXISTS ca.cert_distribution_tokens (
                         token_hash VARCHAR(64) PRIMARY KEY,
                         label VARCHAR(128) NOT NULL,
                         domains_json JSONB DEFAULT '[]'::jsonb,
@@ -81,7 +82,7 @@ def init_cert_tables(get_pg_conn_fn):
                     );
                 """)
                 cur.execute("""
-                    CREATE TABLE IF NOT EXISTS cert_distribution_logs (
+                    CREATE TABLE IF NOT EXISTS ca.cert_distribution_logs (
                         id SERIAL PRIMARY KEY,
                         action VARCHAR(64) NOT NULL,
                         client_ip VARCHAR(64) DEFAULT '',
@@ -93,7 +94,7 @@ def init_cert_tables(get_pg_conn_fn):
                     );
                 """)
                 cur.execute("""
-                    CREATE TABLE IF NOT EXISTS enrolled_apps (
+                    CREATE TABLE IF NOT EXISTS ca.enrolled_apps (
                         id SERIAL PRIMARY KEY,
                         app_name VARCHAR(128) NOT NULL UNIQUE,
                         subdomain VARCHAR(128) NOT NULL,
@@ -111,6 +112,40 @@ def init_cert_tables(get_pg_conn_fn):
                         created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
                     );
                 """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS ca.local_ca_certs (
+                        id SERIAL PRIMARY KEY,
+                        name VARCHAR(128) NOT NULL UNIQUE,
+                        profile VARCHAR(32) NOT NULL,
+                        common_name VARCHAR(255) NOT NULL,
+                        sans_json JSONB DEFAULT '[]'::jsonb,
+                        key_type VARCHAR(32) DEFAULT 'ecdsa-p256',
+                        valid_days INTEGER DEFAULT 825,
+                        cert_path TEXT NOT NULL,
+                        key_path TEXT NOT NULL,
+                        p12_path TEXT DEFAULT '',
+                        serial_hex VARCHAR(128) DEFAULT '',
+                        sha256_fingerprint VARCHAR(128) DEFAULT '',
+                        not_before VARCHAR(64) DEFAULT '',
+                        not_after VARCHAR(64) DEFAULT '',
+                        revoked BOOLEAN DEFAULT FALSE,
+                        revoked_at TIMESTAMP WITH TIME ZONE,
+                        install_dir TEXT DEFAULT '',
+                        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                    );
+                """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS ca.local_ca_install_tokens (
+                        token_hash VARCHAR(64) PRIMARY KEY,
+                        cert_id INTEGER REFERENCES ca.local_ca_certs(id) ON DELETE CASCADE,
+                        install_dir TEXT DEFAULT '',
+                        expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+                        max_uses INTEGER DEFAULT 3,
+                        uses_count INTEGER DEFAULT 0,
+                        created_by_ip VARCHAR(64) DEFAULT '',
+                        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                    );
+                """)
                 conn.commit()
     except Exception as e:
         logger.warning(f"Failed to initialize certificate tables: {e}")
@@ -122,12 +157,17 @@ class CertManager:
     def __init__(self, config: Dict[str, Any], get_pg_conn_fn):
         self.config = config
         self.get_pg_connection = get_pg_conn_fn
-        self.bundle_dir = Path(config.get("storage", {}).get("db_cache_dir", "/cluster/database")) / "cert_bundles"
+        db_cache_dir = Path(config.get("storage", {}).get("db_cache_dir", "/cluster/database"))
+        self.bundle_dir = db_cache_dir / "cert_bundles"
         os.makedirs(self.bundle_dir, exist_ok=True)
-        try:
-            os.chmod(self.bundle_dir, 0o700)
-        except Exception:
-            pass
+        local_ca_cfg = (config.get("certificates") or {}).get("local_ca_dir")
+        self.local_ca_dir = Path(local_ca_cfg) if local_ca_cfg else (db_cache_dir / "local_ca")
+        os.makedirs(self.local_ca_dir, exist_ok=True)
+        for d in (self.bundle_dir, self.local_ca_dir):
+            try:
+                os.chmod(d, 0o700)
+            except Exception:
+                pass
 
     def _cert_cfg(self) -> Dict[str, Any]:
         defaults = default_cert_config()
@@ -141,7 +181,7 @@ class CertManager:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        INSERT INTO cert_distribution_logs (action, client_ip, target_label, domains, success, detail)
+                        INSERT INTO ca.cert_distribution_logs (action, client_ip, target_label, domains, success, detail)
                         VALUES (%s, %s, %s, %s, %s, %s);
                         """,
                         (action[:64], client_ip[:64], label[:128], domains[:500], bool(success), detail[:1000]),
@@ -320,7 +360,7 @@ class CertManager:
                 with conn.cursor() as cur:
                     cur.execute("""
                         SELECT LEFT(token_hash, 16), token_hash, label, domains_json, encrypted, expires_at, max_uses, uses_count, created_at
-                        FROM cert_distribution_tokens
+                        FROM ca.cert_distribution_tokens
                         WHERE expires_at > CURRENT_TIMESTAMP AND uses_count < max_uses
                         ORDER BY created_at DESC LIMIT 25;
                     """)
@@ -339,7 +379,7 @@ class CertManager:
 
                     cur.execute("""
                         SELECT id, action, client_ip, target_label, domains, success, detail, created_at
-                        FROM cert_distribution_logs
+                        FROM ca.cert_distribution_logs
                         ORDER BY id DESC LIMIT 25;
                     """)
                     for r in cur.fetchall():
@@ -648,7 +688,7 @@ class CertManager:
             with self.get_pg_connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute("""
-                        SELECT token_hash, bundle_path FROM cert_distribution_tokens
+                        SELECT token_hash, bundle_path FROM ca.cert_distribution_tokens
                         WHERE expires_at <= CURRENT_TIMESTAMP OR uses_count >= max_uses;
                     """)
                     rows = cur.fetchall()
@@ -660,7 +700,7 @@ class CertManager:
                                 pass
                     if rows:
                         cur.execute("""
-                            DELETE FROM cert_distribution_tokens
+                            DELETE FROM ca.cert_distribution_tokens
                             WHERE expires_at <= CURRENT_TIMESTAMP OR uses_count >= max_uses;
                         """)
                         conn.commit()
@@ -717,7 +757,7 @@ class CertManager:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        INSERT INTO cert_distribution_tokens
+                        INSERT INTO ca.cert_distribution_tokens
                         (token_hash, label, domains_json, encrypted, bundle_path, expires_at, max_uses, created_by_ip)
                         VALUES (%s, %s, %s::jsonb, %s, %s, %s, %s, %s);
                         """,
@@ -746,14 +786,14 @@ class CertManager:
         try:
             with self.get_pg_connection() as conn:
                 with conn.cursor() as cur:
-                    cur.execute("SELECT bundle_path, label FROM cert_distribution_tokens WHERE token_hash = %s;", (token_hash,))
+                    cur.execute("SELECT bundle_path, label FROM ca.cert_distribution_tokens WHERE token_hash = %s;", (token_hash,))
                     row = cur.fetchone()
                     if not row:
                         return {"status": "error", "error": "Token not found"}, 404
                     bpath, label = row
                     if bpath and Path(bpath).is_file():
                         Path(bpath).unlink()
-                    cur.execute("DELETE FROM cert_distribution_tokens WHERE token_hash = %s;", (token_hash,))
+                    cur.execute("DELETE FROM ca.cert_distribution_tokens WHERE token_hash = %s;", (token_hash,))
                     conn.commit()
             self._log_audit("token_revoked", client_ip, label or "", "", True, "Revoked manually")
             return {"status": "success", "message": "Token revoked"}, 200
@@ -775,7 +815,7 @@ class CertManager:
                     cur.execute(
                         """
                         SELECT label, domains_json, encrypted, bundle_path, expires_at, max_uses, uses_count
-                        FROM cert_distribution_tokens
+                        FROM ca.cert_distribution_tokens
                         WHERE token_hash = %s FOR UPDATE;
                         """,
                         (token_hash,),
@@ -801,12 +841,12 @@ class CertManager:
 
                     new_uses = uses_count + 1
                     if new_uses >= max_uses:
-                        cur.execute("DELETE FROM cert_distribution_tokens WHERE token_hash = %s;", (token_hash,))
+                        cur.execute("DELETE FROM ca.cert_distribution_tokens WHERE token_hash = %s;", (token_hash,))
                         if encrypted and bundle_path and Path(bundle_path).is_file():
                             Path(bundle_path).unlink()
                     else:
                         cur.execute(
-                            "UPDATE cert_distribution_tokens SET uses_count = %s WHERE token_hash = %s;",
+                            "UPDATE ca.cert_distribution_tokens SET uses_count = %s WHERE token_hash = %s;",
                             (new_uses, token_hash),
                         )
                     conn.commit()
@@ -885,7 +925,7 @@ class CertManager:
                         SELECT id, app_name, subdomain, ssh_host, ssh_port, ssh_user, app_type,
                                remote_ssl_dir, app_port, reload_cmd, auto_sync,
                                last_deployed_at, last_status, last_message, created_at
-                        FROM enrolled_apps ORDER BY id ASC;
+                        FROM ca.enrolled_apps ORDER BY id ASC;
                     """)
                     for r in cur.fetchall():
                         sub = r[2]
@@ -954,7 +994,7 @@ class CertManager:
                     if app_id:
                         cur.execute(
                             """
-                            UPDATE enrolled_apps
+                            UPDATE ca.enrolled_apps
                             SET app_name=%s, subdomain=%s, ssh_host=%s, ssh_port=%s, ssh_user=%s,
                                 app_type=%s, remote_ssl_dir=%s, app_port=%s, reload_cmd=%s, auto_sync=%s
                             WHERE id=%s RETURNING id;
@@ -968,7 +1008,7 @@ class CertManager:
                     else:
                         cur.execute(
                             """
-                            INSERT INTO enrolled_apps
+                            INSERT INTO ca.enrolled_apps
                             (app_name, subdomain, ssh_host, ssh_port, ssh_user, app_type, remote_ssl_dir, app_port, reload_cmd, auto_sync)
                             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                             ON CONFLICT (app_name) DO UPDATE SET
@@ -990,7 +1030,7 @@ class CertManager:
         try:
             with self.get_pg_connection() as conn:
                 with conn.cursor() as cur:
-                    cur.execute("DELETE FROM enrolled_apps WHERE id = %s RETURNING app_name;", (int(app_id),))
+                    cur.execute("DELETE FROM ca.enrolled_apps WHERE id = %s RETURNING app_name;", (int(app_id),))
                     row = cur.fetchone()
                     conn.commit()
                     if not row:
@@ -1099,7 +1139,7 @@ chmod 644 "${{TARGET_DIR}}/fullchain.pem"
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        UPDATE enrolled_apps
+                        UPDATE ca.enrolled_apps
                         SET last_deployed_at = CURRENT_TIMESTAMP, last_status = %s, last_message = %s
                         WHERE id = %s;
                         """,
@@ -1140,3 +1180,845 @@ chmod 644 "${{TARGET_DIR}}/fullchain.pem"
             "failed": len(apps) - succeeded,
             "results": results,
         }
+
+    # --------------------------------------------------------------------------
+    # Local Internal CA (PostgreSQL mTLS, App-to-App Auth, Browser .p12, Client Install)
+    # --------------------------------------------------------------------------
+    _LOCAL_CA_PROFILES = {
+        "postgres-client",
+        "postgres-server",
+        "app-auth",
+        "browser-client",
+        "internal-server",
+    }
+
+    def _local_ca_files(self) -> Dict[str, Path]:
+        return {
+            "dir": self.local_ca_dir,
+            "key": self.local_ca_dir / "ca.key",
+            "crt": self.local_ca_dir / "ca.crt",
+            "crl": self.local_ca_dir / "crl.pem",
+            "cnf": self.local_ca_dir / "openssl.cnf",
+            "index": self.local_ca_dir / "index.txt",
+            "index_attr": self.local_ca_dir / "index.txt.attr",
+            "serial": self.local_ca_dir / "serial",
+            "crlnumber": self.local_ca_dir / "crlnumber",
+            "issued_raw": self.local_ca_dir / "issued_raw",
+            "certs": self.local_ca_dir / "certs",
+        }
+
+    def _sync_local_ca_public_copy(self, ca_crt: Path):
+        """Copies public local-ca.crt into configured ssl_dir if writable."""
+        if not ca_crt.is_file():
+            return
+        try:
+            ssl_dir = Path(self._cert_cfg().get("ssl_dir", "/etc/ssl/lab"))
+            if ssl_dir.is_dir():
+                target = ssl_dir / "local-ca.crt"
+                shutil.copy2(ca_crt, target)
+                os.chmod(target, 0o644)
+        except Exception as e:
+            logger.debug(f"Optional copy of local-ca.crt to ssl_dir skipped: {e}")
+
+    def _write_local_ca_openssl_cnf(self, common_name: str):
+        f = self._local_ca_files()
+        os.makedirs(f["issued_raw"], exist_ok=True)
+        os.makedirs(f["certs"], exist_ok=True)
+        if not f["index"].exists():
+            f["index"].write_text("", encoding="utf-8")
+        f["index_attr"].write_text("unique_subject = no\n", encoding="utf-8")
+        if not f["serial"].exists():
+            f["serial"].write_text("1000\n", encoding="utf-8")
+        if not f["crlnumber"].exists():
+            f["crlnumber"].write_text("1000\n", encoding="utf-8")
+
+        safe_cn = re.sub(r"[\r\n=]", "", common_name).strip() or "HomeLab Local Root CA"
+        cnf_text = f"""[ ca ]
+default_ca = CA_default
+
+[ CA_default ]
+dir               = {f['dir']}
+certs             = {f['certs']}
+crl_dir           = {f['dir']}
+new_certs_dir     = {f['issued_raw']}
+database          = {f['index']}
+serial            = {f['serial']}
+crlnumber         = {f['crlnumber']}
+crl               = {f['crl']}
+certificate       = {f['crt']}
+private_key       = {f['key']}
+default_days      = 825
+default_crl_days  = 30
+default_md        = sha256
+preserve          = no
+policy            = policy_loose
+copy_extensions   = copy
+unique_subject    = no
+
+[ policy_loose ]
+countryName            = optional
+stateOrProvinceName    = optional
+organizationName       = optional
+organizationalUnitName = optional
+commonName             = supplied
+emailAddress           = optional
+
+[ req ]
+distinguished_name = req_distinguished_name
+x509_extensions    = v3_ca
+prompt             = no
+
+[ req_distinguished_name ]
+O  = HomeLab Local CA
+CN = {safe_cn}
+
+[ v3_ca ]
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid:always,issuer
+basicConstraints       = critical, CA:true, pathlen:0
+keyUsage               = critical, digitalSignature, cRLSign, keyCertSign
+
+[ crl_ext ]
+authorityKeyIdentifier = keyid:always
+"""
+        f["cnf"].write_text(cnf_text, encoding="utf-8")
+        try:
+            os.chmod(f["cnf"], 0o600)
+        except Exception:
+            pass
+
+    def _generate_private_key(self, key_path: Path, key_type: str = "ecdsa-p256") -> None:
+        if key_type == "rsa-4096":
+            cmd = ["openssl", "genrsa", "-out", str(key_path), "4096"]
+        elif key_type == "rsa-2048":
+            cmd = ["openssl", "genrsa", "-out", str(key_path), "2048"]
+        else:
+            cmd = ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(key_path)]
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.strip() or "Failed generating private key")
+        os.chmod(key_path, 0o600)
+
+    def _regenerate_crl(self) -> None:
+        f = self._local_ca_files()
+        if not (f["key"].is_file() and f["crt"].is_file() and f["cnf"].is_file()):
+            return
+        proc = subprocess.run(
+            ["openssl", "ca", "-batch", "-config", str(f["cnf"]), "-gencrl", "-out", str(f["crl"])],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+        )
+        if proc.returncode == 0 and f["crl"].is_file():
+            try:
+                os.chmod(f["crl"], 0o644)
+            except Exception:
+                pass
+
+    def init_local_ca(
+        self,
+        common_name: Optional[str] = None,
+        valid_days: int = 3650,
+        key_type: str = "ecdsa-p256",
+        force: bool = False,
+        client_ip: str = "127.0.0.1",
+    ) -> Tuple[Dict[str, Any], int]:
+        """Initializes or rotates the internal Local Root CA (never Let's Encrypt)."""
+        f = self._local_ca_files()
+        if not force and f["key"].is_file() and f["crt"].is_file():
+            self._sync_local_ca_public_copy(f["crt"])
+            return {"status": "success", "message": "Local CA is already initialized.", "ca": self._inspect_x509(f["crt"])}, 200
+
+        base_domain = (self._cert_cfg().get("base_domain") or "lab.local").strip().lower()
+        cn = (common_name or f"{base_domain} Local Root CA").strip()[:120]
+        valid_days = max(30, min(7300, int(valid_days or 3650)))
+        if key_type not in {"ecdsa-p256", "rsa-4096", "rsa-2048"}:
+            key_type = "ecdsa-p256"
+
+        try:
+            if force:
+                for p in (f["index"], f["serial"], f["crlnumber"], f["crl"], f["key"], f["crt"]):
+                    if p.exists():
+                        p.unlink()
+                if f["issued_raw"].is_dir():
+                    shutil.rmtree(f["issued_raw"], ignore_errors=True)
+            self._write_local_ca_openssl_cnf(cn)
+            self._generate_private_key(f["key"], key_type=key_type)
+            proc = subprocess.run(
+                [
+                    "openssl",
+                    "req",
+                    "-new",
+                    "-x509",
+                    "-days",
+                    str(valid_days),
+                    "-key",
+                    str(f["key"]),
+                    "-out",
+                    str(f["crt"]),
+                    "-config",
+                    str(f["cnf"]),
+                    "-extensions",
+                    "v3_ca",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=30,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(proc.stderr.strip() or "Failed creating Root CA certificate")
+            os.chmod(f["crt"], 0o644)
+            self._regenerate_crl()
+            self._sync_local_ca_public_copy(f["crt"])
+            self._log_audit("local_ca_init", client_ip, cn, "", True, f"key_type={key_type}, days={valid_days}")
+            return {
+                "status": "success",
+                "message": f"Initialized Local Root CA '{cn}'",
+                "ca": self._inspect_x509(f["crt"]),
+            }, 200
+        except Exception as e:
+            self._log_audit("local_ca_init", client_ip, cn, "", False, str(e))
+            return {"status": "error", "error": str(e)}, 500
+
+    def _normalize_sans(self, raw_sans: Any, common_name: str, profile: str) -> List[str]:
+        items: List[str] = []
+        if isinstance(raw_sans, list):
+            parts = [str(x).strip() for x in raw_sans]
+        else:
+            parts = re.split(r"[\s,;]+", str(raw_sans or "").strip())
+        for part in parts:
+            if not part:
+                continue
+            if part.startswith("DNS:") or part.startswith("IP:"):
+                items.append(part)
+                continue
+            try:
+                ipaddress.ip_address(part)
+                items.append(f"IP:{part}")
+            except ValueError:
+                if _DOMAIN_RE.match(part.lower()) or part.lower() == "localhost":
+                    items.append(f"DNS:{part.lower()}")
+        if profile in {"postgres-server", "internal-server"}:
+            try:
+                ipaddress.ip_address(common_name)
+                entry = f"IP:{common_name}"
+                if entry not in items:
+                    items.insert(0, entry)
+            except ValueError:
+                if _DOMAIN_RE.match(common_name.lower()) or common_name.lower() == "localhost":
+                    entry = f"DNS:{common_name.lower()}"
+                    if entry not in items:
+                        items.insert(0, entry)
+            if profile == "postgres-server":
+                for req in ("DNS:localhost", "IP:127.0.0.1"):
+                    if req not in items:
+                        items.append(req)
+        return items
+
+    def list_local_ca_certs(self) -> List[Dict[str, Any]]:
+        """Lists all issued Local CA certificates from PostgreSQL."""
+        rows: List[Dict[str, Any]] = []
+        try:
+            with self.get_pg_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT id, name, profile, common_name, sans_json, key_type, valid_days,
+                               cert_path, key_path, p12_path, serial_hex, sha256_fingerprint,
+                               not_before, not_after, revoked, revoked_at, install_dir, created_at
+                        FROM ca.local_ca_certs
+                        ORDER BY id DESC;
+                        """
+                    )
+                    for r in cur.fetchall():
+                        rows.append({
+                            "id": r[0],
+                            "name": r[1],
+                            "profile": r[2],
+                            "common_name": r[3],
+                            "sans": r[4] or [],
+                            "key_type": r[5],
+                            "valid_days": r[6],
+                            "cert_path": r[7],
+                            "key_path": r[8],
+                            "has_p12": bool(r[9] and Path(r[9]).is_file()),
+                            "serial_hex": r[10],
+                            "sha256_fingerprint": r[11],
+                            "not_before": r[12],
+                            "not_after": r[13],
+                            "revoked": bool(r[14]),
+                            "revoked_at": r[15].isoformat() if r[15] else None,
+                            "install_dir": r[16] or f"~/.ssl/{r[1]}",
+                            "created_at": r[17].isoformat() if r[17] else None,
+                        })
+        except Exception as e:
+            logger.debug(f"Failed listing local CA certs: {e}")
+        return rows
+
+    def _get_local_ca_cert(self, cert_id: int) -> Optional[Dict[str, Any]]:
+        for c in self.list_local_ca_certs():
+            if c["id"] == int(cert_id):
+                return c
+        return None
+
+    def get_local_ca_status(self, client_ip: str = "127.0.0.1") -> Dict[str, Any]:
+        """Returns Local Root CA status, issued certs, and client IP CIDR status."""
+        f = self._local_ca_files()
+        ca_info = self._inspect_x509(f["crt"])
+        ca_info["initialized"] = bool(f["key"].is_file() and f["crt"].is_file())
+        ca_info["ca_crt_path"] = str(f["crt"])
+        ca_info["crl_present"] = f["crl"].is_file()
+
+        cfg = self._cert_cfg()
+        return {
+            "status": "success",
+            "ca": ca_info,
+            "base_domain": (cfg.get("base_domain") or "lab.holz.one").strip().lower(),
+            "allowed_cidrs": cfg.get("allowed_cidrs", []),
+            "client_ip": client_ip,
+            "client_ip_allowed": self.is_ip_allowed_for_keys(client_ip),
+            "certs": self.list_local_ca_certs(),
+        }
+
+    def issue_local_ca_cert(self, data: Dict[str, Any], client_ip: str = "127.0.0.1") -> Tuple[Dict[str, Any], int]:
+        """Issues a leaf key + cert (and optional .p12) signed by the Local Root CA."""
+        f = self._local_ca_files()
+        if not (f["key"].is_file() and f["crt"].is_file()):
+            _, code = self.init_local_ca(client_ip=client_ip)
+            if code != 200:
+                return {"status": "error", "error": "Failed to auto-initialize Local CA"}, 500
+        elif not f["cnf"].is_file():
+            self._write_local_ca_openssl_cnf("HomeLab Local Root CA")
+
+        profile = str(data.get("profile", "app-auth")).strip().lower()
+        if profile not in self._LOCAL_CA_PROFILES:
+            return {"status": "error", "error": f"Unsupported profile '{profile}'"}, 400
+
+        name = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(data.get("name", "")).strip()).strip("-.")
+        if not name or not _APP_NAME_RE.match(name):
+            return {"status": "error", "error": "Valid slug name is required (letters, digits, ., _, -)"}, 400
+
+        common_name = str(data.get("common_name", "")).strip()
+        if not common_name or len(common_name) > 128 or any(ch in common_name for ch in "\r\n/\\"):
+            return {"status": "error", "error": "Valid Common Name (CN) is required"}, 400
+
+        key_type = str(data.get("key_type", "ecdsa-p256")).strip().lower()
+        if key_type not in {"ecdsa-p256", "rsa-2048", "rsa-4096"}:
+            key_type = "ecdsa-p256"
+        valid_days = max(1, min(3650, int(data.get("valid_days", 825) or 825)))
+        sans = self._normalize_sans(data.get("sans", ""), common_name, profile)
+        default_dir = "~/.postgresql" if profile == "postgres-client" else f"~/.ssl/{name}"
+        install_dir = str(data.get("install_dir") or default_dir).strip()
+        if not _SSL_PATH_RE.match(install_dir):
+            return {"status": "error", "error": "Invalid install_dir path"}, 400
+        p12_passphrase = str(data.get("p12_passphrase", "") or "")
+
+        leaf_dir = f["certs"] / name
+        os.makedirs(leaf_dir, exist_ok=True)
+        os.chmod(leaf_dir, 0o700)
+
+        key_path = leaf_dir / "privkey.pem"
+        csr_path = leaf_dir / "request.csr"
+        cert_path = leaf_dir / "cert.pem"
+        fullchain_path = leaf_dir / "fullchain.pem"
+        ext_path = leaf_dir / "ext.cnf"
+        req_cnf_path = leaf_dir / "req.cnf"
+        p12_path = leaf_dir / "bundle.p12"
+
+        try:
+            self._generate_private_key(key_path, key_type=key_type)
+
+            req_cnf_path.write_text(
+                f"[ req ]\ndistinguished_name = dn\nprompt = no\n\n[ dn ]\nO = HomeLab Local CA\nCN = {common_name}\n",
+                encoding="utf-8",
+            )
+            proc_csr = subprocess.run(
+                ["openssl", "req", "-new", "-key", str(key_path), "-out", str(csr_path), "-config", str(req_cnf_path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=15,
+            )
+            if proc_csr.returncode != 0:
+                raise RuntimeError(proc_csr.stderr.strip() or "Failed generating CSR")
+
+            if profile == "postgres-server" or profile == "internal-server":
+                ku = "critical, digitalSignature, keyEncipherment"
+                eku = "serverAuth"
+            elif profile == "app-auth":
+                ku = "critical, digitalSignature, keyEncipherment"
+                eku = "clientAuth, serverAuth"
+            else:  # postgres-client, browser-client
+                ku = "critical, digitalSignature"
+                eku = "clientAuth"
+
+            ext_lines = [
+                "[ leaf_ext ]",
+                "basicConstraints = CA:FALSE",
+                "subjectKeyIdentifier = hash",
+                "authorityKeyIdentifier = keyid,issuer",
+                f"keyUsage = {ku}",
+                f"extendedKeyUsage = {eku}",
+            ]
+            if sans:
+                ext_lines.append(f"subjectAltName = {','.join(sans)}")
+            ext_path.write_text("\n".join(ext_lines) + "\n", encoding="utf-8")
+
+            proc_sign = subprocess.run(
+                [
+                    "openssl",
+                    "ca",
+                    "-batch",
+                    "-notext",
+                    "-config",
+                    str(f["cnf"]),
+                    "-days",
+                    str(valid_days),
+                    "-in",
+                    str(csr_path),
+                    "-out",
+                    str(cert_path),
+                    "-extfile",
+                    str(ext_path),
+                    "-extensions",
+                    "leaf_ext",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=20,
+            )
+            if proc_sign.returncode != 0:
+                raise RuntimeError(proc_sign.stderr.strip() or "Failed signing certificate with Local CA")
+            os.chmod(cert_path, 0o644)
+
+            fullchain_path.write_text(
+                cert_path.read_text(encoding="utf-8").strip() + "\n" + f["crt"].read_text(encoding="utf-8").strip() + "\n",
+                encoding="utf-8",
+            )
+            os.chmod(fullchain_path, 0o644)
+
+            p12_str = ""
+            if profile == "browser-client" or bool(data.get("create_p12", False)):
+                env = os.environ.copy()
+                env["P12_PASS"] = p12_passphrase
+                proc_p12 = subprocess.run(
+                    [
+                        "openssl",
+                        "pkcs12",
+                        "-export",
+                        "-out",
+                        str(p12_path),
+                        "-inkey",
+                        str(key_path),
+                        "-in",
+                        str(cert_path),
+                        "-certfile",
+                        str(f["crt"]),
+                        "-name",
+                        name,
+                        "-passout",
+                        "env:P12_PASS",
+                    ],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=15,
+                )
+                if proc_p12.returncode != 0:
+                    raise RuntimeError(proc_p12.stderr.strip() or "Failed exporting .p12 bundle")
+                os.chmod(p12_path, 0o600)
+                p12_str = str(p12_path)
+            elif p12_path.exists():
+                p12_path.unlink()
+
+            for tmp_p in (csr_path, ext_path, req_cnf_path):
+                if tmp_p.exists():
+                    tmp_p.unlink()
+
+            meta = self._inspect_x509(cert_path)
+            serial_proc = subprocess.run(
+                ["openssl", "x509", "-in", str(cert_path), "-noout", "-serial"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=5,
+            )
+            serial_hex = serial_proc.stdout.strip().split("=", 1)[1] if "=" in serial_proc.stdout else ""
+
+            with self.get_pg_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO ca.local_ca_certs
+                            (name, profile, common_name, sans_json, key_type, valid_days,
+                             cert_path, key_path, p12_path, serial_hex, sha256_fingerprint,
+                             not_before, not_after, revoked, revoked_at, install_dir)
+                        VALUES (%s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, FALSE, NULL, %s)
+                        ON CONFLICT (name) DO UPDATE SET
+                            profile=EXCLUDED.profile,
+                            common_name=EXCLUDED.common_name,
+                            sans_json=EXCLUDED.sans_json,
+                            key_type=EXCLUDED.key_type,
+                            valid_days=EXCLUDED.valid_days,
+                            cert_path=EXCLUDED.cert_path,
+                            key_path=EXCLUDED.key_path,
+                            p12_path=EXCLUDED.p12_path,
+                            serial_hex=EXCLUDED.serial_hex,
+                            sha256_fingerprint=EXCLUDED.sha256_fingerprint,
+                            not_before=EXCLUDED.not_before,
+                            not_after=EXCLUDED.not_after,
+                            revoked=FALSE,
+                            revoked_at=NULL,
+                            install_dir=EXCLUDED.install_dir
+                        RETURNING id;
+                        """,
+                        (
+                            name,
+                            profile,
+                            common_name,
+                            json.dumps(sans),
+                            key_type,
+                            valid_days,
+                            str(cert_path),
+                            str(key_path),
+                            p12_str,
+                            serial_hex,
+                            meta.get("sha256_fingerprint", ""),
+                            meta.get("not_before", ""),
+                            meta.get("not_after", ""),
+                            install_dir,
+                        ),
+                    )
+                    cert_id = cur.fetchone()[0]
+                    conn.commit()
+
+            self._log_audit("local_ca_issue", client_ip, f"{name} ({profile})", common_name, True, ",".join(sans))
+            return {"status": "success", "cert": self._get_local_ca_cert(cert_id)}, 200
+        except Exception as e:
+            self._log_audit("local_ca_issue", client_ip, f"{name} ({profile})", common_name, False, str(e))
+            return {"status": "error", "error": str(e)}, 500
+
+    def revoke_local_ca_cert(self, cert_id: int, client_ip: str = "127.0.0.1") -> Tuple[Dict[str, Any], int]:
+        """Revokes an issued Local CA certificate and regenerates CRL."""
+        cert = self._get_local_ca_cert(cert_id)
+        if not cert:
+            return {"status": "error", "error": "Certificate not found"}, 404
+        f = self._local_ca_files()
+        try:
+            cert_path = Path(cert["cert_path"])
+            if cert_path.is_file() and f["cnf"].is_file():
+                subprocess.run(
+                    ["openssl", "ca", "-batch", "-config", str(f["cnf"]), "-revoke", str(cert_path)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=15,
+                )
+                self._regenerate_crl()
+            with self.get_pg_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE ca.local_ca_certs SET revoked=TRUE, revoked_at=CURRENT_TIMESTAMP WHERE id=%s;",
+                        (int(cert_id),),
+                    )
+                    conn.commit()
+            self._log_audit("local_ca_revoke", client_ip, cert["name"], cert["common_name"], True, "")
+            return {"status": "success", "cert": self._get_local_ca_cert(cert_id)}, 200
+        except Exception as e:
+            return {"status": "error", "error": str(e)}, 500
+
+    def delete_local_ca_cert(self, cert_id: int, client_ip: str = "127.0.0.1") -> Tuple[Dict[str, Any], int]:
+        """Revokes (if active) and deletes a Local CA certificate record and files."""
+        cert = self._get_local_ca_cert(cert_id)
+        if not cert:
+            return {"status": "error", "error": "Certificate not found"}, 404
+        if not cert.get("revoked"):
+            self.revoke_local_ca_cert(cert_id, client_ip=client_ip)
+        try:
+            with self.get_pg_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM ca.local_ca_certs WHERE id=%s;", (int(cert_id),))
+                    conn.commit()
+            leaf_dir = self._local_ca_files()["certs"] / cert["name"]
+            if leaf_dir.is_dir():
+                shutil.rmtree(leaf_dir, ignore_errors=True)
+            self._log_audit("local_ca_delete", client_ip, cert["name"], cert["common_name"], True, "")
+            return {"status": "success", "deleted": cert["name"]}, 200
+        except Exception as e:
+            return {"status": "error", "error": str(e)}, 500
+
+    def get_local_ca_bundle(self, cert_id: int, fmt: str = "targz", client_ip: str = "127.0.0.1") -> Tuple[Optional[bytes], Dict[str, Any], int]:
+        """Builds a CIDR-gated download archive (.tar.gz or .p12) for an issued Local CA cert."""
+        if not self.is_ip_allowed_for_keys(client_ip):
+            self._log_audit("local_ca_denied", client_ip, f"cert#{cert_id}", "", False, "Client IP outside certificates.allowed_cidrs")
+            return None, {"status": "error", "error": f"Client IP ({client_ip}) outside certificates.allowed_cidrs"}, 403
+
+        cert = self._get_local_ca_cert(cert_id)
+        if not cert:
+            return None, {"status": "error", "error": "Certificate not found"}, 404
+
+        f = self._local_ca_files()
+        leaf_dir = f["certs"] / cert["name"]
+        if fmt == "p12":
+            p12_file = leaf_dir / "bundle.p12"
+            if not p12_file.is_file():
+                return None, {"status": "error", "error": "No .p12 bundle generated for this certificate"}, 404
+            self._log_audit("local_ca_download", client_ip, cert["name"], cert["common_name"], True, "format=p12")
+            return p12_file.read_bytes(), {"filename": f"{cert['name']}.p12", "mime": "application/x-pkcs12"}, 200
+
+        cert_path = Path(cert["cert_path"])
+        key_path = Path(cert["key_path"])
+        fullchain_path = leaf_dir / "fullchain.pem"
+        if not (cert_path.is_file() and key_path.is_file() and f["crt"].is_file()):
+            return None, {"status": "error", "error": "Certificate files missing on disk"}, 404
+
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            for arc_name, src_path, mode in (
+                ("ca.crt", f["crt"], 0o644),
+                ("cert.pem", cert_path, 0o644),
+                ("fullchain.pem", fullchain_path if fullchain_path.is_file() else cert_path, 0o644),
+                ("privkey.pem", key_path, 0o600),
+            ):
+                data_bytes = src_path.read_bytes()
+                ti = tarfile.TarInfo(name=arc_name)
+                ti.size = len(data_bytes)
+                ti.mode = mode
+                ti.mtime = int(time.time())
+                tar.addfile(ti, io.BytesIO(data_bytes))
+
+        self._log_audit("local_ca_download", client_ip, cert["name"], cert["common_name"], True, "format=targz")
+        return buf.getvalue(), {"filename": f"{cert['name']}-localca.tar.gz", "mime": "application/gzip"}, 200
+
+    def create_local_ca_install_token(
+        self,
+        cert_id: int,
+        install_dir: str = "",
+        ttl_seconds: int = 600,
+        max_uses: int = 3,
+        client_ip: str = "127.0.0.1",
+    ) -> Tuple[Dict[str, Any], int]:
+        """Creates a short-lived install token for `curl <url>/local-ca/install.sh?token=... | bash`."""
+        cert = self._get_local_ca_cert(cert_id)
+        if not cert:
+            return {"status": "error", "error": "Certificate not found"}, 404
+        if cert.get("revoked"):
+            return {"status": "error", "error": "Cannot create install command for a revoked certificate"}, 400
+
+        ttl_seconds = max(60, min(86400, int(ttl_seconds or 600)))
+        max_uses = max(1, min(20, int(max_uses or 3)))
+        target_dir = (install_dir or cert.get("install_dir") or f"~/.ssl/{cert['name']}").strip()
+        if not _SSL_PATH_RE.match(target_dir):
+            return {"status": "error", "error": "Invalid install_dir path"}, 400
+
+        raw_token = secrets.token_urlsafe(32)
+        token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        expires_at = datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)
+
+        try:
+            with self.get_pg_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM ca.local_ca_install_tokens WHERE expires_at <= CURRENT_TIMESTAMP OR uses_count >= max_uses;")
+                    cur.execute(
+                        """
+                        INSERT INTO ca.local_ca_install_tokens
+                            (token_hash, cert_id, install_dir, expires_at, max_uses, created_by_ip)
+                        VALUES (%s, %s, %s, %s, %s, %s);
+                        """,
+                        (token_hash, int(cert_id), target_dir, expires_at, max_uses, client_ip[:64]),
+                    )
+                    conn.commit()
+            self._log_audit("local_ca_token", client_ip, cert["name"], cert["common_name"], True, f"ttl={ttl_seconds}s")
+            return {
+                "status": "success",
+                "token": raw_token,
+                "install_dir": target_dir,
+                "expires_at": expires_at.isoformat(),
+                "cert": cert,
+            }, 200
+        except Exception as e:
+            return {"status": "error", "error": str(e)}, 500
+
+    def render_client_install_script(
+        self,
+        server_base_url: str,
+        token: str = "",
+        client_ip: str = "127.0.0.1",
+    ) -> Tuple[str, int]:
+        """Renders a self-contained bash installer for `curl <url> | bash`."""
+        f = self._local_ca_files()
+        if not f["crt"].is_file():
+            return "#!/usr/bin/env bash\necho '[ERROR] Local CA is not initialized on the server yet.' >&2\nexit 1\n", 404
+
+        ca_b64 = base64.b64encode(f["crt"].read_bytes()).decode("ascii")
+        cert_meta: Optional[Dict[str, Any]] = None
+        cert_b64 = ""
+        fullchain_b64 = ""
+        key_b64 = ""
+        default_dir = "~/.ssl/local-ca"
+        cert_profile = "ca-only"
+        cert_name = "local-ca"
+        cert_cn = ""
+
+        tok = (token or "").strip()
+        if tok:
+            if not self.is_ip_allowed_for_keys(client_ip):
+                self._log_audit("local_ca_install_denied", client_ip, "install.sh", "", False, "Outside certificates.allowed_cidrs")
+                return (
+                    f"#!/usr/bin/env bash\necho '[ERROR] Client IP ({client_ip}) is outside certificates.allowed_cidrs.' >&2\nexit 1\n",
+                    403,
+                )
+            token_hash = hashlib.sha256(tok.encode("utf-8")).hexdigest()
+            try:
+                with self.get_pg_connection() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            SELECT cert_id, install_dir, expires_at, max_uses, uses_count
+                            FROM ca.local_ca_install_tokens
+                            WHERE token_hash = %s;
+                            """,
+                            (token_hash,),
+                        )
+                        row = cur.fetchone()
+                        if not row:
+                            return "#!/usr/bin/env bash\necho '[ERROR] Invalid or expired install token.' >&2\nexit 1\n", 404
+                        cert_id, tok_dir, expires_at, max_uses, uses_count = row
+                        if expires_at <= datetime.now(timezone.utc) or uses_count >= max_uses:
+                            return "#!/usr/bin/env bash\necho '[ERROR] Install token expired or already consumed.' >&2\nexit 1\n", 410
+                        cert_meta = self._get_local_ca_cert(cert_id)
+                        if not cert_meta or cert_meta.get("revoked"):
+                            return "#!/usr/bin/env bash\necho '[ERROR] Target certificate missing or revoked.' >&2\nexit 1\n", 404
+                        cur.execute(
+                            "UPDATE ca.local_ca_install_tokens SET uses_count = uses_count + 1 WHERE token_hash = %s;",
+                            (token_hash,),
+                        )
+                        conn.commit()
+            except Exception as e:
+                return f"#!/usr/bin/env bash\necho '[ERROR] Server token lookup failed: {shlex.quote(str(e))}' >&2\nexit 1\n", 500
+
+            leaf_dir = f["certs"] / cert_meta["name"]
+            cert_path = Path(cert_meta["cert_path"])
+            key_path = Path(cert_meta["key_path"])
+            fullchain_path = leaf_dir / "fullchain.pem"
+            if not (cert_path.is_file() and key_path.is_file()):
+                return "#!/usr/bin/env bash\necho '[ERROR] Certificate files missing on CA host.' >&2\nexit 1\n", 404
+
+            cert_b64 = base64.b64encode(cert_path.read_bytes()).decode("ascii")
+            fullchain_b64 = base64.b64encode((fullchain_path if fullchain_path.is_file() else cert_path).read_bytes()).decode("ascii")
+            key_b64 = base64.b64encode(key_path.read_bytes()).decode("ascii")
+            default_dir = tok_dir or cert_meta.get("install_dir") or f"~/.ssl/{cert_meta['name']}"
+            cert_profile = cert_meta["profile"]
+            cert_name = cert_meta["name"]
+            cert_cn = cert_meta["common_name"]
+            self._log_audit("local_ca_install", client_ip, cert_name, cert_cn, True, f"profile={cert_profile}")
+
+        has_bundle = "1" if tok else "0"
+        auto_pg = "1" if cert_profile == "postgres-client" else "0"
+        script = f"""#!/usr/bin/env bash
+set -euo pipefail
+
+# DuckLake Local CA Client Installer
+# Generated by: {server_base_url}
+# Profile     : {cert_profile} ({cert_name})
+
+TARGET_DIR={shlex.quote(default_dir)}
+INSTALL_SYSTEM=0
+INSTALL_POSTGRES={auto_pg}
+HAS_BUNDLE={has_bundle}
+CERT_NAME={shlex.quote(cert_name)}
+CERT_PROFILE={shlex.quote(cert_profile)}
+CERT_CN={shlex.quote(cert_cn)}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dir)      TARGET_DIR="$2"; shift 2 ;;
+        --system)   INSTALL_SYSTEM=1; shift ;;
+        --postgres) INSTALL_POSTGRES=1; shift ;;
+        -h|--help)
+            echo "Usage: curl -fsSL {server_base_url}/local-ca/install.sh | bash -s -- [--dir ~/.ssl/app] [--system] [--postgres]"
+            exit 0
+            ;;
+        *) echo "[WARN] Ignoring unknown option: $1" >&2; shift ;;
+    esac
+done
+
+expand_dir() {{
+    local p="$1"
+    case "$p" in
+        "~/"*) printf '%s/%s' "$HOME" "${{p#'~/'}}" ;;
+        "~")   printf '%s' "$HOME" ;;
+        *)     printf '%s' "$p" ;;
+    esac
+}}
+
+DEST="$(expand_dir "$TARGET_DIR")"
+mkdir -p "$DEST"
+chmod 700 "$DEST" || true
+
+CA_B64={shlex.quote(ca_b64)}
+printf '%s' "$CA_B64" | base64 -d > "${{DEST}}/ca.crt"
+chmod 644 "${{DEST}}/ca.crt"
+echo "[OK] Installed Local Root CA certificate -> ${{DEST}}/ca.crt"
+
+if [[ "$HAS_BUNDLE" == "1" ]]; then
+    umask 077
+    printf '%s' {shlex.quote(key_b64)} | base64 -d > "${{DEST}}/privkey.pem.tmp"
+    mv -f "${{DEST}}/privkey.pem.tmp" "${{DEST}}/privkey.pem"
+    chmod 600 "${{DEST}}/privkey.pem"
+    umask 022
+    printf '%s' {shlex.quote(cert_b64)} | base64 -d > "${{DEST}}/cert.pem"
+    chmod 644 "${{DEST}}/cert.pem"
+    printf '%s' {shlex.quote(fullchain_b64)} | base64 -d > "${{DEST}}/fullchain.pem"
+    chmod 644 "${{DEST}}/fullchain.pem"
+    echo "[OK] Installed certificate & private key (0600) -> ${{DEST}}/"
+fi
+
+if [[ "$INSTALL_POSTGRES" == "1" ]]; then
+    PG_DIR="$HOME/.postgresql"
+    mkdir -p "$PG_DIR"
+    chmod 700 "$PG_DIR"
+    cp -f "${{DEST}}/ca.crt" "${{PG_DIR}}/root.crt"
+    chmod 644 "${{PG_DIR}}/root.crt"
+    if [[ "$HAS_BUNDLE" == "1" ]]; then
+        cp -f "${{DEST}}/cert.pem" "${{PG_DIR}}/postgresql.crt"
+        chmod 644 "${{PG_DIR}}/postgresql.crt"
+        umask 077
+        cp -f "${{DEST}}/privkey.pem" "${{PG_DIR}}/postgresql.key"
+        chmod 600 "${{PG_DIR}}/postgresql.key"
+        umask 022
+        echo "[OK] Linked PostgreSQL libpq mTLS client files -> $PG_DIR/{{root.crt,postgresql.crt,postgresql.key}}"
+    else
+        echo "[OK] Installed PostgreSQL root CA -> $PG_DIR/root.crt"
+    fi
+fi
+
+if [[ "$INSTALL_SYSTEM" == "1" ]]; then
+    install_sys_ca() {{
+        if [[ -d /usr/local/share/ca-certificates ]]; then
+            cp -f "${{DEST}}/ca.crt" /usr/local/share/ca-certificates/homelab-local-ca.crt
+            update-ca-certificates
+        elif [[ -d /etc/pki/ca-trust/source/anchors ]]; then
+            cp -f "${{DEST}}/ca.crt" /etc/pki/ca-trust/source/anchors/homelab-local-ca.crt
+            update-ca-trust extract
+        else
+            echo "[WARN] Unsupported system CA store directory; ca.crt remains in ${{DEST}}/ca.crt" >&2
+        fi
+    }}
+    if [[ "$(id -u)" -eq 0 ]]; then
+        install_sys_ca
+        echo "[OK] Added Local Root CA to system trust store."
+    elif command -v sudo >/dev/null 2>&1 && [[ -r /dev/tty ]]; then
+        sudo bash -c "$(declare -f install_sys_ca); DEST=\\"\\$1\\"; install_sys_ca" _ "$DEST" < /dev/tty
+        echo "[OK] Added Local Root CA to system trust store."
+    else
+        echo "[INFO] Run as root to trust system-wide: sudo cp ${{DEST}}/ca.crt /usr/local/share/ca-certificates/homelab-local-ca.crt && sudo update-ca-certificates"
+    fi
+fi
+"""
+        return script, 200
+

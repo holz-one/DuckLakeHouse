@@ -188,7 +188,7 @@ class DuckLakeClient:
         return res.get("projects", [])
 
     def create_project(self, project_id: str, display_name: Optional[str] = None, description: str = "") -> Dict[str, Any]:
-        """Creates a new isolated project partition under /srv/DuckLake and /srv/Warehouse."""
+        """Creates a new project schema in Silver/Gold DuckLake and Bronze Warehouse."""
         payload = {
             "project_id": project_id,
             "display_name": display_name or project_id,
@@ -211,17 +211,38 @@ class DuckLakeClient:
     # ==========================================================================
     # 4. DuckLake Parquet Table Operations (RESTful)
     # ==========================================================================
+    def list_sources(self) -> Dict[str, Any]:
+        """Lists Bronze warehouse sources (and mounts) and Silver/Gold DuckLake sources."""
+        return self._http_request("GET", "/ducklake/sources")
+
+    def promote_to_gold(
+        self,
+        source_table: str,
+        target_table: Optional[str] = None,
+        project_id: Optional[str] = None,
+        sql_select: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Promotes a Silver DuckLake table into Gold via DuckDB SQL."""
+        payload = {
+            "source_table": source_table,
+            "target_table": target_table,
+            "project_id": project_id or self.project,
+            "sql_select": sql_select,
+        }
+        return self._http_request("POST", "/ducklake/promote", json_data=payload)
+
     def write_table(
         self,
         table_name: str,
         records: List[Dict[str, Any]],
         mode: str = "append",
         project_id: Optional[str] = None,
+        tier: str = "silver",
     ) -> Dict[str, Any]:
         """
-        Writes JSON records to a DuckLake table.
+        Writes JSON records to a DuckLake table (`tier='silver'` or `'gold'`).
         Uses PUT (mode="replace") or PATCH (mode="append").
-        Small inserts automatically leverage DuckLake's Data Inlining feature.
+        Small inserts automatically leverage DuckLake's native Data Inlining feature.
         """
         pid = project_id or self.project
         if pid and pid != "default":
@@ -230,7 +251,7 @@ class DuckLakeClient:
             path = f"/ducklake/tables/{table_name}"
 
         method = "PATCH" if mode.lower() == "append" else "PUT"
-        return self._http_request(method, path, json_data=records)
+        return self._http_request(method, path, json_data=records, params={"tier": tier})
 
     def upload_table_file(
         self,
@@ -238,6 +259,7 @@ class DuckLakeClient:
         file_path_or_buffer: Union[str, bytes],
         mode: str = "replace",
         project_id: Optional[str] = None,
+        tier: str = "silver",
     ) -> Dict[str, Any]:
         """
         Uploads a local CSV, TSV, JSON, or Parquet file directly to create or replace a DuckLake table.
@@ -265,7 +287,7 @@ class DuckLakeClient:
         }
         ct = content_types.get(ext, "application/octet-stream")
         method = "PATCH" if mode.lower() == "append" else "PUT"
-        return self._http_request(method, path, data=content, headers={"Content-Type": ct})
+        return self._http_request(method, path, data=content, headers={"Content-Type": ct}, params={"tier": tier})
 
     def read_table(
         self,
@@ -274,18 +296,21 @@ class DuckLakeClient:
         offset: int = 0,
         columns: Optional[str] = None,
         project_id: Optional[str] = None,
+        tier: str = "silver",
     ) -> Dict[str, Any]:
         """Reads schema, statistics, and preview records for a DuckLake table."""
         pid = project_id or self.project
         path = f"/ducklake/tables/{table_name}"
-        params = {"limit": limit, "offset": offset, "columns": columns, "project_id": pid}
+        params = {"limit": limit, "offset": offset, "columns": columns, "project_id": pid, "tier": tier}
         return self._http_request("GET", path, params=params)
 
-    def delete_table(self, table_name: str, project_id: Optional[str] = None) -> Dict[str, Any]:
-        """Deletes a DuckLake table, removes underlying Parquet files, and cleans metadata."""
+    def delete_table(self, table_name: str, project_id: Optional[str] = None, tier: str = "silver") -> Dict[str, Any]:
+        """Drops a DuckLake table via SQL DROP TABLE."""
         pid = project_id or self.project
         path = f"/ducklake/tables/{table_name}"
-        params = {"project_id": pid} if pid else None
+        params = {"tier": tier}
+        if pid:
+            params["project_id"] = pid
         return self._http_request("DELETE", path, params=params)
 
     # ==========================================================================

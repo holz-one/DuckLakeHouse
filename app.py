@@ -7,8 +7,8 @@ Features:
       * DuckDB in-memory / attached analytical query engine.
       * PostgreSQL as central metadata catalog (dataset schemas, table registry,
         warehouse inventory, model registry, chat logs, query history).
-      * Parquet files hosted in /srv/DuckLake.
-      * Raw data files hosted in /srv/Warehouse (CSV, TSV, JSON, SQLite, Excel, etc.).
+      * Native DuckLake Silver & Gold Parquet lakes hosted in /srv/DuckLakeSilver & /srv/DuckLakeGold.
+      * Raw Bronze data files hosted in /srv/Warehouse (CSV, TSV, JSON, SQLite, Excel, etc.).
   - AI Inference (via aisrv.py module):
       * ONNX Runtime GenAI local LLM inference engine.
       * OpenAI-compatible /v1/models and /v1/chat/completions (streaming & standard).
@@ -40,12 +40,19 @@ from typing import Any, Dict, List, Optional, Tuple
 import duckdb
 from flask import Flask, Response, jsonify, render_template, request, send_file, send_from_directory, stream_with_context
 import pandas as pd
-import psycopg
 from werkzeug.utils import secure_filename
 import yaml
 
 # Import dedicated DuckLake, Local AI, and Certificate Manager modules
-from DuckLake import DuckLakeEngine, get_pg_connection, init_postgres_metadata, resolve_safe_path
+from DuckLake import (
+    DuckLakeEngine,
+    close_pg_pool,
+    get_pg_connection,
+    init_postgres_metadata,
+    normalize_storage_config,
+    resolve_safe_path,
+    validate_storage_sources,
+)
 import aisrv
 from aisrv import AIEngine, OG_AVAILABLE
 from CertManager import CertManager, default_cert_config, init_cert_tables
@@ -92,7 +99,8 @@ load_dotenv_file()
 def load_server_config(filepath: Optional[Path] = None) -> Dict[str, Any]:
     """Loads server.yaml and merges environment variable overrides."""
     if filepath is None:
-        filepath = BASE_DIR / "server.yaml"
+        env_cfg = os.getenv("SERVER_CONFIG")
+        filepath = Path(env_cfg) if env_cfg else (BASE_DIR / "server.yaml")
     
     cfg: Dict[str, Any] = {
         "server": {
@@ -107,10 +115,20 @@ def load_server_config(filepath: Optional[Path] = None) -> Dict[str, Any]:
             "dbname": "orangepi",
             "user": "orangepi",
             "password": "",
+            "network_mode": "trusted_network",
+            "allowed_cidrs": ["127.0.0.1/32", "::1/128", "10.0.2.0/24"],
+            "sslmode": "prefer",
+            "sslrootcert": "",
+            "sslcert": "",
+            "sslkey": "",
+            "pgbouncer_pool_mode": "session",
             "connect_timeout": 10,
+            "min_connections": 1,
+            "max_connections": 5,
         },
         "storage": {
-            "ducklake_dir": "/srv/DuckLake",
+            "ducklake_silver_dir": "/srv/DuckLakeSilver",
+            "ducklake_gold_dir": "/srv/DuckLakeGold",
             "warehouse_dir": "/srv/Warehouse",
             "models_dir": "/cluster/RV2-AI",
             "db_cache_dir": "/cluster/database",
@@ -167,12 +185,26 @@ def load_server_config(filepath: Optional[Path] = None) -> Dict[str, Any]:
         cfg["postgres"]["user"] = os.getenv("PG_USER")
     if os.getenv("PG_PASSWORD") is not None:
         cfg["postgres"]["password"] = os.getenv("PG_PASSWORD")
+    if os.getenv("PG_NETWORK_MODE"):
+        cfg["postgres"]["network_mode"] = os.getenv("PG_NETWORK_MODE")
+    if os.getenv("PG_SSLMODE"):
+        cfg["postgres"]["sslmode"] = os.getenv("PG_SSLMODE")
+    if os.getenv("PG_SSLROOTCERT"):
+        cfg["postgres"]["sslrootcert"] = os.getenv("PG_SSLROOTCERT")
+    if os.getenv("PG_SSLCERT"):
+        cfg["postgres"]["sslcert"] = os.getenv("PG_SSLCERT")
+    if os.getenv("PG_SSLKEY"):
+        cfg["postgres"]["sslkey"] = os.getenv("PG_SSLKEY")
     if os.getenv("DUCKLAKE_MEMORY_LIMIT"):
         cfg["ducklake"]["memory_limit"] = os.getenv("DUCKLAKE_MEMORY_LIMIT")
     if os.getenv("DUCKLAKE_THREADS"):
         cfg["ducklake"]["threads"] = int(os.getenv("DUCKLAKE_THREADS"))
 
-    # Cleanup legacy symlink /srv/Wearhouse if detected
+    # Backwards compatibility if legacy storage.ducklake_dir is specified in older server.yaml
+    if "ducklake_dir" in cfg["storage"] and not cfg["storage"].get("ducklake_silver_dir"):
+        cfg["storage"]["ducklake_silver_dir"] = cfg["storage"]["ducklake_dir"]
+
+    # Cleanup legacy typo symlink /srv/Wearhouse if detected (valid symlinks inside /srv/Warehouse are preserved)
     if os.path.islink("/srv/Wearhouse"):
         try:
             os.unlink("/srv/Wearhouse")
@@ -209,10 +241,24 @@ def save_server_config(updates: Dict[str, Any], filepath: Optional[Path] = None)
 
 CONFIG = load_server_config()
 
-# Ensure directories exist
-os.makedirs(CONFIG["storage"]["ducklake_dir"], exist_ok=True)
-os.makedirs(CONFIG["storage"]["warehouse_dir"], exist_ok=True)
-os.makedirs(CONFIG["storage"]["db_cache_dir"], exist_ok=True)
+# Ensure Medallion directories exist (gracefully skip if running unprivileged outside /srv)
+_wh_srcs, _dl_srcs = normalize_storage_config(CONFIG)
+validate_storage_sources(_wh_srcs, _dl_srcs)
+for _wh in _wh_srcs:
+    try:
+        os.makedirs(_wh["path"], exist_ok=True)
+    except PermissionError:
+        logger.warning(f"Cannot create Bronze warehouse dir {_wh['path']} (permission denied)")
+for _dl in _dl_srcs:
+    if not _dl["data_path"].startswith("s3://"):
+        try:
+            os.makedirs(_dl["data_path"], exist_ok=True)
+        except PermissionError:
+            logger.warning(f"Cannot create DuckLake dir {_dl['data_path']} (permission denied)")
+try:
+    os.makedirs(CONFIG["storage"]["db_cache_dir"], exist_ok=True)
+except PermissionError:
+    logger.warning(f"Cannot create db_cache_dir {CONFIG['storage']['db_cache_dir']} (permission denied)")
 
 # Security & Network Access Control
 # ==============================================================================
@@ -460,8 +506,8 @@ def get_status():
     ai_allowed = is_ip_allowed_for_ai(client_ip)
 
     # Disk usage
-    lake_stat = shutil.disk_usage(CONFIG["storage"]["ducklake_dir"])
-    
+    lake_stat = shutil.disk_usage(str(ducklake_engine.silver_dir))
+
     # PostgreSQL health & counts
     pg_ok = False
     project_count = 0
@@ -471,17 +517,20 @@ def get_status():
     try:
         with get_pg_connection() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT count(*) FROM ducklake_projects;")
+                cur.execute("SELECT count(*) FROM warehouse.projects;")
                 project_count = cur.fetchone()[0]
-                cur.execute("SELECT count(*) FROM ducklake_tables;")
-                table_count = cur.fetchone()[0]
-                cur.execute("SELECT count(*) FROM ducklake_raw_files;")
+                cur.execute("SELECT count(*) FROM warehouse.raw_files;")
                 raw_count = cur.fetchone()[0]
-                cur.execute("SELECT count(*) FROM ai_models;")
+                cur.execute("SELECT count(*) FROM ai.models;")
                 model_count = cur.fetchone()[0]
                 pg_ok = True
     except Exception as e:
         logger.debug(f"Status check PG error: {e}")
+
+    try:
+        table_count = len(ducklake_engine.list_ducklake_tables())
+    except Exception:
+        pass
 
     return jsonify({
         "status": "online",
@@ -490,6 +539,8 @@ def get_status():
         "duckdb_version": duckdb.__version__,
         "onnx_available": ai_engine.is_available,
         "postgres_connected": pg_ok,
+        "postgres_network_mode": CONFIG["postgres"].get("network_mode", "trusted_network"),
+        "postgres_sslmode": CONFIG["postgres"].get("sslmode", "prefer"),
         "client": {
             "ip": client_ip,
             "ai_inference_allowed": ai_allowed,
@@ -497,8 +548,10 @@ def get_status():
             "required_ai_network": CONFIG["security"]["ai_allowed_cidrs"],
         },
         "storage": {
-            "ducklake_dir": CONFIG["storage"]["ducklake_dir"],
-            "warehouse_dir": CONFIG["storage"]["warehouse_dir"],
+            "ducklake_dir": str(ducklake_engine.silver_dir),
+            "ducklake_silver_dir": str(ducklake_engine.silver_dir),
+            "ducklake_gold_dir": str(ducklake_engine.gold_dir),
+            "warehouse_dir": str(ducklake_engine.warehouse_dir),
             "projects_count": project_count,
             "parquet_tables_count": table_count,
             "raw_warehouse_files_count": raw_count,
@@ -568,7 +621,17 @@ def server_config_endpoint():
             del body["postgres"]["password"]
 
         try:
+            candidate_cfg = json.loads(json.dumps(CONFIG))
+            for section, values in body.items():
+                if isinstance(values, dict) and section in candidate_cfg and isinstance(candidate_cfg[section], dict):
+                    candidate_cfg[section].update(values)
+                else:
+                    candidate_cfg[section] = values
+            wh_srcs, dl_srcs = normalize_storage_config(candidate_cfg)
+            validate_storage_sources(wh_srcs, dl_srcs)
+
             CONFIG = save_server_config(body)
+            close_pg_pool()
             # Reapply engine pragmas
             ducklake_engine.config = CONFIG
             ducklake_engine._apply_pragmas()
@@ -739,6 +802,97 @@ def certs_apps_deploy_all():
     res = cert_manager.deploy_to_all_apps(client_ip=get_client_ip())
     return jsonify({"status": "success", **res})
 
+
+# ------------------------------------------------------------------------------
+# Local Internal CA (PostgreSQL mTLS, App Auth, Browser .p12, curl | bash)
+# ------------------------------------------------------------------------------
+@app.route("/local-ca/status", methods=["GET"])
+def local_ca_status_endpoint():
+    """Returns Local Root CA status, issued internal certs, and CIDR permission state."""
+    return jsonify(cert_manager.get_local_ca_status(client_ip=get_client_ip()))
+
+
+@app.route("/local-ca/init", methods=["POST"])
+def local_ca_init_endpoint():
+    """Initializes or rotates the internal Local Root CA."""
+    body = request.get_json(silent=True) or {}
+    res, code = cert_manager.init_local_ca(
+        common_name=body.get("common_name"),
+        valid_days=int(body.get("valid_days", 3650) or 3650),
+        key_type=str(body.get("key_type", "ecdsa-p256")),
+        force=bool(body.get("force", False)),
+        client_ip=get_client_ip(),
+    )
+    return jsonify(res), code
+
+
+@app.route("/local-ca/ca.crt", methods=["GET"])
+def local_ca_cert_download():
+    """Downloads the public Local Root CA certificate (no private key)."""
+    ca_crt = cert_manager._local_ca_files()["crt"]
+    if not ca_crt.is_file():
+        return jsonify({"status": "error", "error": "Local CA is not initialized yet."}), 404
+    return send_file(str(ca_crt), as_attachment=True, download_name="local-ca.crt", mimetype="application/x-pem-file")
+
+
+@app.route("/local-ca/certs", methods=["GET", "POST"])
+def local_ca_certs_collection():
+    """List or issue Local CA signed certificates for Postgres, App Auth, or Browser .p12."""
+    if request.method == "GET":
+        return jsonify({"status": "success", "certs": cert_manager.list_local_ca_certs()})
+    body = request.get_json(silent=True) or {}
+    res, code = cert_manager.issue_local_ca_cert(body, client_ip=get_client_ip())
+    return jsonify(res), code
+
+
+@app.route("/local-ca/certs/<int:cert_id>/download", methods=["GET"])
+def local_ca_cert_download_bundle(cert_id):
+    """CIDR-gated download of a Local CA certificate bundle (.tar.gz or .p12)."""
+    fmt = request.args.get("format", "targz").strip().lower()
+    payload, meta, code = cert_manager.get_local_ca_bundle(cert_id, fmt=fmt, client_ip=get_client_ip())
+    if code != 200 or payload is None:
+        return jsonify(meta), code
+    return send_file(io.BytesIO(payload), as_attachment=True, download_name=meta["filename"], mimetype=meta["mime"])
+
+
+@app.route("/local-ca/certs/<int:cert_id>/revoke", methods=["POST"])
+def local_ca_cert_revoke(cert_id):
+    """Revokes a Local CA certificate and updates crl.pem."""
+    res, code = cert_manager.revoke_local_ca_cert(cert_id, client_ip=get_client_ip())
+    return jsonify(res), code
+
+
+@app.route("/local-ca/certs/<int:cert_id>", methods=["DELETE"])
+def local_ca_cert_delete(cert_id):
+    """Revokes and deletes a Local CA certificate."""
+    res, code = cert_manager.delete_local_ca_cert(cert_id, client_ip=get_client_ip())
+    return jsonify(res), code
+
+
+@app.route("/local-ca/certs/<int:cert_id>/install-token", methods=["POST"])
+def local_ca_cert_install_token(cert_id):
+    """Creates a short-lived install token for `curl <url>/local-ca/install.sh?token=... | bash`."""
+    body = request.get_json(silent=True) or {}
+    res, code = cert_manager.create_local_ca_install_token(
+        cert_id,
+        install_dir=str(body.get("install_dir", "") or ""),
+        ttl_seconds=int(body.get("ttl_seconds", 600) or 600),
+        max_uses=int(body.get("max_uses", 3) or 3),
+        client_ip=get_client_ip(),
+    )
+    return jsonify(res), code
+
+
+@app.route("/local-ca/install.sh", methods=["GET"])
+def local_ca_install_script():
+    """Serves a self-contained bash script for `curl <url> | bash` client installation."""
+    scheme = (request.headers.get("X-Forwarded-Proto") or request.scheme or "http").split(",")[0].strip()
+    host = (request.headers.get("X-Forwarded-Host") or request.host).split(",")[0].strip()
+    base_url = f"{scheme}://{host}"
+    token = request.args.get("token", "")
+    script, code = cert_manager.render_client_install_script(base_url, token=token, client_ip=get_client_ip())
+    return Response(script, status=code, mimetype="text/x-shellscript")
+
 # ------------------------------------------------------------------------------
 # Projects Partition Management API
 # ------------------------------------------------------------------------------
@@ -786,33 +940,45 @@ def project_upload(project_id):
         return jsonify({"status": "error", "error": "Uploaded file has no filename"}), 400
         
     target = request.form.get("target", "lake").lower()
+    tier = request.form.get("tier", "silver").lower()
+    warehouse_mount = request.form.get("warehouse_mount", "default").strip() or "default"
     table_name = request.form.get("table_name", "").strip() or None
     mode = request.form.get("mode", "replace").lower()
-    
+
     ducklake_engine.create_project(project_id)
-    
+
     if target == "warehouse":
-        res = ducklake_engine.save_warehouse_file(file_storage, file_storage.filename, subfolder=project_id, overwrite=True, project_id=project_id)
+        res = ducklake_engine.save_warehouse_file(
+            file_storage,
+            file_storage.filename,
+            subfolder=f"{warehouse_mount}/{project_id}",
+            overwrite=True,
+            project_id=project_id,
+            warehouse_mount=warehouse_mount,
+        )
     else:
-        res = ducklake_engine.ingest_file_to_ducklake(file_storage, file_storage.filename, table_name=table_name, mode=mode, project_id=project_id)
-        
+        res = ducklake_engine.ingest_file_to_ducklake(
+            file_storage, file_storage.filename, table_name=table_name, mode=mode, project_id=project_id, tier=tier
+        )
+
     code = 200 if res.get("status") == "success" else 400
     return jsonify(res), code
 
 @app.route("/projects/<project_id>/tables/<table_name>", methods=["PUT", "PATCH"])
 def project_table_endpoint(project_id, table_name):
     """RESTful upload/replace (PUT) or append records (PATCH) for a project table."""
+    tier = (request.args.get("tier") or "silver").lower()
     ducklake_engine.create_project(project_id)
     if request.method == "PUT":
         if "file" in request.files:
             file_storage = request.files["file"]
-            res = ducklake_engine.ingest_file_to_ducklake(file_storage, file_storage.filename, table_name=table_name, mode="replace", project_id=project_id)
+            res = ducklake_engine.ingest_file_to_ducklake(file_storage, file_storage.filename, table_name=table_name, mode="replace", project_id=project_id, tier=tier)
             code = 200 if res.get("status") == "success" else 400
             return jsonify(res), code
         else:
             body = request.get_json(silent=True)
             if isinstance(body, list):
-                res = ducklake_engine.insert_records(table_name, body, mode="replace", project_id=project_id)
+                res = ducklake_engine.insert_records(table_name, body, mode="replace", project_id=project_id, tier=tier)
                 code = 200 if res.get("status") == "success" else 400
                 return jsonify(res), code
             return jsonify({"status": "error", "error": "Provide multipart 'file' or JSON array of records"}), 400
@@ -821,27 +987,32 @@ def project_table_endpoint(project_id, table_name):
         body = request.get_json(silent=True)
         if not isinstance(body, list):
             return jsonify({"status": "error", "error": "Body must be a JSON array of record objects"}), 400
-        res = ducklake_engine.insert_records(table_name, body, mode="append", project_id=project_id)
+        res = ducklake_engine.insert_records(table_name, body, mode="append", project_id=project_id, tier=tier)
         code = 200 if res.get("status") == "success" else 400
         return jsonify(res), code
 
 @app.route("/projects/<project_id>/files/<path:filename>", methods=["PUT", "DELETE"])
 def project_file_endpoint(project_id, filename):
-    """RESTful upload (PUT) or delete (DELETE) a raw warehouse file in a project partition."""
+    """RESTful upload (PUT) or delete (DELETE) a raw Bronze warehouse file in a project partition."""
     ducklake_engine.create_project(project_id)
+    mount = (request.args.get("mount") or "default").strip() or "default"
     if request.method == "PUT":
         if "file" in request.files:
             file_storage = request.files["file"]
-            res = ducklake_engine.save_warehouse_file(file_storage, filename, subfolder=project_id, overwrite=True, project_id=project_id)
+            res = ducklake_engine.save_warehouse_file(
+                file_storage, filename, subfolder=f"{mount}/{project_id}", overwrite=True, project_id=project_id, warehouse_mount=mount
+            )
             code = 200 if res.get("status") == "success" else 400
             return jsonify(res), code
         else:
             raw_data = request.get_data(as_text=True)
-            res = ducklake_engine.write_warehouse_text(f"{project_id}/{filename}", raw_data, mode="overwrite")
+            res = ducklake_engine.write_warehouse_text(f"{mount}/{project_id}/{filename}", raw_data, mode="overwrite")
             code = 200 if res.get("status") == "success" else 400
             return jsonify(res), code
     elif request.method == "DELETE":
-        res, code = ducklake_engine.delete_warehouse_file(f"{project_id}/{filename}")
+        res, code = ducklake_engine.delete_warehouse_file(f"{mount}/{project_id}/{filename}")
+        if code == 404:
+            res, code = ducklake_engine.delete_warehouse_file(f"{project_id}/{filename}")
         return jsonify(res), code
 
 # ------------------------------------------------------------------------------
@@ -992,32 +1163,19 @@ def chat_completions():
 @app.route("/ducklake/catalog", methods=["GET"])
 @app.route("/ducklake/tables", methods=["GET"])
 def ducklake_catalog():
-    """Lists registered Parquet tables in DuckLake, raw files in Warehouse, and categories."""
-    tables = []
+    """Lists registered native DuckLake Silver/Gold tables, Bronze files, and categories."""
+    tier = (request.args.get("tier") or "").strip().lower() or None
+    project_id = (request.args.get("project_id") or "").strip() or None
+    tables = ducklake_engine.list_ducklake_tables(tier=tier, project_id=project_id)
     raw_files = []
     categories = ducklake_engine.get_warehouse_categories()
     try:
         with get_pg_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute("""
-                    SELECT table_name, source_path, format, row_count, file_size_bytes, schema_info, updated_at, project_id
-                    FROM ducklake_tables ORDER BY table_name ASC;
-                """)
-                for r in cur.fetchall():
-                    tables.append({
-                        "table_name": r[0],
-                        "source_path": r[1],
-                        "format": r[2],
-                        "row_count": r[3],
-                        "file_size_bytes": r[4],
-                        "schema": r[5],
-                        "updated_at": r[6].isoformat() if r[6] else None,
-                        "project_id": r[7] if len(r) > 7 else "default"
-                    })
-
-                cur.execute("""
-                    SELECT file_name, file_path, file_format, file_size_bytes, status, schema_info, last_scanned, relative_path, category, project_id
-                    FROM ducklake_raw_files ORDER BY category ASC, relative_path ASC, file_name ASC;
+                    SELECT file_name, file_path, file_format, file_size_bytes, status, schema_info,
+                           last_scanned, relative_path, category, project_id, warehouse_mount
+                    FROM warehouse.raw_files ORDER BY category ASC, relative_path ASC, file_name ASC;
                 """)
                 for r in cur.fetchall():
                     raw_files.append({
@@ -1029,24 +1187,34 @@ def ducklake_catalog():
                         "schema": r[5] if isinstance(r[5], list) else (json.loads(r[5]) if r[5] else []),
                         "last_scanned": r[6].isoformat() if r[6] else None,
                         "relative_path": r[7] or r[0],
-                        "category": r[8] or "general",
-                        "project_id": r[9] or "default"
+                        "category": r[8] or "default/general",
+                        "project_id": r[9] or "default",
+                        "warehouse_mount": r[10] or "default",
                     })
     except Exception as e:
         return jsonify({"status": "error", "message": f"Database catalog error: {e}"}), 500
 
     return jsonify({
         "status": "success",
-        "ducklake_directory": CONFIG["storage"]["ducklake_dir"],
-        "warehouse_directory": CONFIG["storage"]["warehouse_dir"],
+        "ducklake_directory": str(ducklake_engine.silver_dir),
+        "ducklake_silver_directory": str(ducklake_engine.silver_dir),
+        "ducklake_gold_directory": str(ducklake_engine.gold_dir),
+        "warehouse_directory": str(ducklake_engine.warehouse_dir),
+        "sources": ducklake_engine.list_sources(),
         "tables": tables,
         "raw_files": raw_files,
         "categories": categories
     })
 
+@app.route("/ducklake/sources", methods=["GET"])
+@app.route("/warehouse/sources", methods=["GET"])
+def medallion_sources():
+    """Lists configured Bronze warehouse sources (with mounts/symlinks) and Silver/Gold DuckLake sources."""
+    return jsonify({"status": "success", **ducklake_engine.list_sources()})
+
 @app.route("/ducklake/query", methods=["POST"])
 def ducklake_query():
-    """Executes analytical SQL query on DuckDB across Parquet lake and Warehouse datasets."""
+    """Executes analytical SQL query on DuckDB across DuckLake catalogs and Bronze datasets."""
     body = request.get_json(silent=True) or {}
     sql = body.get("query", "").strip()
     if not sql:
@@ -1059,27 +1227,54 @@ def ducklake_query():
 
 @app.route("/ducklake/sync", methods=["POST", "GET"])
 def ducklake_sync():
-    """Forces rescanning and cataloging of /srv/DuckLake and /srv/Warehouse."""
+    """Forces rescanning of Bronze /srv/Warehouse mounts and synchronization of DuckLake catalogs."""
     stats = ducklake_engine.scan_and_sync()
     return jsonify({"status": "success", "synced": stats})
 
 @app.route("/ducklake/convert", methods=["POST"])
 def ducklake_convert():
-    """Converts a raw warehouse dataset (e.g. CSV) to high-speed Parquet in DuckLake."""
+    """Promotes a raw Bronze warehouse dataset (CSV/JSON/Parquet) into Silver or Gold via DuckDB SQL."""
     body = request.get_json(silent=True) or {}
     source_file = body.get("source_file", "").strip()
     table_name = body.get("table_name", "").strip() or None
+    project_id = body.get("project_id", "").strip() or None
+    tier = (body.get("tier") or "silver").strip().lower()
 
     if not source_file:
         return jsonify({"status": "error", "error": "source_file parameter is required"}), 400
 
-    res = ducklake_engine.convert_raw_to_parquet(source_file, table_name)
+    res = ducklake_engine.convert_raw_to_parquet(source_file, table_name, project_id=project_id, tier=tier)
+    status_code = 200 if res.get("status") == "success" else 400
+    return jsonify(res), status_code
+
+@app.route("/ducklake/promote", methods=["POST"])
+def ducklake_promote():
+    """Promotes a Silver DuckLake table into Gold via DuckDB SQL."""
+    body = request.get_json(silent=True) or {}
+    source_table = (body.get("source_table") or "").strip()
+    target_table = (body.get("target_table") or "").strip() or None
+    project_id = (body.get("project_id") or "").strip() or None
+    source_tier = (body.get("source_tier") or "silver").strip().lower()
+    target_tier = (body.get("target_tier") or "gold").strip().lower()
+    sql_select = (body.get("sql_select") or "").strip() or None
+
+    if not source_table and not sql_select:
+        return jsonify({"status": "error", "error": "source_table or sql_select is required"}), 400
+
+    res = ducklake_engine.promote_to_gold(
+        source_table=source_table or (target_table or "promoted"),
+        target_table=target_table,
+        project_id=project_id,
+        source_tier=source_tier,
+        target_tier=target_tier,
+        sql_select=sql_select,
+    )
     status_code = 200 if res.get("status") == "success" else 400
     return jsonify(res), status_code
 
 @app.route("/ducklake/queries", methods=["GET"])
 def ducklake_queries_history():
-    """Returns recent query logs from PostgreSQL."""
+    """Returns recent query logs from PostgreSQL warehouse.query_history."""
     limit = min(int(request.args.get("limit", 50)), 200)
     history = []
     try:
@@ -1087,7 +1282,7 @@ def ducklake_queries_history():
             with conn.cursor() as cur:
                 cur.execute("""
                     SELECT id, query_text, client_ip, execution_time_ms, row_count, status, error_message, created_at
-                    FROM ducklake_queries ORDER BY id DESC LIMIT %s;
+                    FROM warehouse.query_history ORDER BY id DESC LIMIT %s;
                 """, (limit,))
                 for r in cur.fetchall():
                     history.append({
@@ -1124,11 +1319,12 @@ def download_python_client():
 
 @app.route("/ducklake/flush", methods=["POST"])
 def ducklake_flush():
-    """Flushes inlined records buffer into Parquet storage (Chapter 3: CALL ducklake_flush_inlined_data)."""
+    """Flushes inlined records buffer into Parquet storage via native CALL ducklake_flush_inlined_data."""
     body = request.get_json(silent=True) or {}
     t_name = body.get("table_name")
     p_id = body.get("project_id")
-    res = ducklake_engine.flush_inlined_data(t_name, p_id)
+    tier = body.get("tier")
+    res = ducklake_engine.flush_inlined_data(t_name, p_id, tier=tier)
     return jsonify(res)
 
 @app.route("/projects/<project_id>/flush", methods=["POST"])
@@ -1136,16 +1332,18 @@ def project_flush(project_id):
     """Flushes inlined records for a specific project partition."""
     body = request.get_json(silent=True) or {}
     t_name = body.get("table_name")
-    res = ducklake_engine.flush_inlined_data(t_name, project_id)
+    tier = body.get("tier")
+    res = ducklake_engine.flush_inlined_data(t_name, project_id, tier=tier)
     return jsonify(res)
 
 @app.route("/ducklake/compact", methods=["POST"])
 def ducklake_compact():
-    """Compacts Parquet tables to optimize row group sizing and compression (Chapter 5: CALL ducklake_merge_adjacent_files)."""
+    """Compacts Parquet tables via native CALL ducklake_merge_adjacent_files."""
     body = request.get_json(silent=True) or {}
     t_name = body.get("table_name")
     p_id = body.get("project_id")
-    res = ducklake_engine.merge_adjacent_files(t_name, p_id)
+    tier = body.get("tier")
+    res = ducklake_engine.merge_adjacent_files(t_name, p_id, tier=tier)
     return jsonify(res)
 
 @app.route("/projects/<project_id>/compact", methods=["POST"])
@@ -1153,42 +1351,54 @@ def project_compact(project_id):
     """Compacts Parquet tables for a specific project partition."""
     body = request.get_json(silent=True) or {}
     t_name = body.get("table_name")
-    res = ducklake_engine.merge_adjacent_files(t_name, project_id)
+    tier = body.get("tier")
+    res = ducklake_engine.merge_adjacent_files(t_name, project_id, tier=tier)
+    return jsonify(res)
+
+@app.route("/ducklake/expire", methods=["POST"])
+def ducklake_expire():
+    """Expires old snapshots via native CALL ducklake_expire_snapshots."""
+    body = request.get_json(silent=True) or {}
+    days = body.get("older_than_days")
+    tier = body.get("tier")
+    res = ducklake_engine.expire_snapshots(older_than_days=days, tier=tier)
     return jsonify(res)
 
 @app.route("/ducklake/cleanup", methods=["POST"])
 def ducklake_cleanup():
-    """Physically removes unreferenced/orphaned storage files (Chapter 5: CALL ducklake_cleanup_old_files)."""
-    res = ducklake_engine.cleanup_old_files()
+    """Physically removes unreferenced/orphaned storage files via CALL ducklake_cleanup_old_files."""
+    body = request.get_json(silent=True) or {}
+    tier = body.get("tier")
+    cleanup_all = bool(body.get("cleanup_all", False))
+    res = ducklake_engine.cleanup_old_files(tier=tier, cleanup_all=cleanup_all)
     return jsonify(res)
 
 @app.route("/ducklake/snapshots", methods=["GET"])
 def ducklake_snapshots():
-    """Returns transactional snapshot history (Chapter 4: FROM snapshots())."""
+    """Returns transactional snapshot history from native <catalog>.snapshots()."""
     limit = int(request.args.get("limit", 100))
-    snaps = ducklake_engine.get_snapshots(limit=limit)
+    tier = (request.args.get("tier") or "").strip().lower() or None
+    snaps = ducklake_engine.get_snapshots(limit=limit, tier=tier)
     return jsonify({"status": "success", "snapshots": snaps})
 
 @app.route("/ducklake/options", methods=["GET", "POST"])
 def ducklake_options():
-    """Get or set DuckLake configuration options (Chapter 5: CALL set_option)."""
+    """Get or set native DuckLake configuration options (<catalog>.options() / set_option)."""
+    tier = (request.args.get("tier") or "").strip().lower() or None
     if request.method == "GET":
         try:
-            with get_pg_connection() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("SELECT option_name, option_value, updated_at FROM ducklake_options ORDER BY option_name;")
-                    rows = cur.fetchall()
-                    opts = {r[0]: r[1] for r in rows}
-                    return jsonify({"status": "success", "options": opts})
+            opts = ducklake_engine.get_options(tier=tier)
+            return jsonify({"status": "success", "options": opts})
         except Exception as e:
             return jsonify({"status": "error", "error": str(e)}), 500
     else:
         body = request.get_json(silent=True) or {}
         name = body.get("option_name")
         val = body.get("option_value")
+        tier = (body.get("tier") or tier or "").strip().lower() or None
         if not name or val is None:
             return jsonify({"status": "error", "error": "option_name and option_value required"}), 400
-        ducklake_engine.set_option(name, str(val))
+        ducklake_engine.set_option(name, str(val), tier=tier)
         return jsonify({"status": "success", "updated": {name: str(val)}})
 
 # ------------------------------------------------------------------------------
@@ -1203,6 +1413,9 @@ def ducklake_table_resource(table_name):
       - PATCH  : Append new records or dataset rows to the existing table.
       - DELETE : Delete the table and remove its Parquet file and catalog metadata.
     """
+    project_id = (request.args.get("project_id") or "").strip() or None
+    tier = (request.args.get("tier") or "silver").strip().lower()
+
     if request.method in {"GET", "HEAD"}:
         accept_header = request.headers.get("Accept", "").lower()
         if "application/octet-stream" in accept_header or "application/x-parquet" in accept_header:
@@ -1216,7 +1429,7 @@ def ducklake_table_resource(table_name):
 
         cols_arg = request.args.get("columns")
         columns = [c.strip() for c in cols_arg.split(",") if c.strip()] if cols_arg else None
-        result = ducklake_engine.get_table_preview(table_name, limit, offset, columns)
+        result = ducklake_engine.get_table_preview(table_name, limit, offset, columns, project_id=project_id, tier=tier)
         status_code = 200 if result.get("status") == "success" else 404
         return jsonify(result), status_code
 
@@ -1229,7 +1442,7 @@ def ducklake_table_resource(table_name):
             file_storage = request.files["file"]
             if not file_storage or not file_storage.filename:
                 return jsonify({"status": "error", "error": "Uploaded file has no filename"}), 400
-            result = ducklake_engine.ingest_file_to_ducklake(file_storage, file_storage.filename, table_name, mode)
+            result = ducklake_engine.ingest_file_to_ducklake(file_storage, file_storage.filename, table_name, mode, project_id=project_id, tier=tier)
             status_code = 201 if (request.method == "PUT" and result.get("status") == "success") else (200 if result.get("status") == "success" else 400)
             return jsonify(result), status_code
 
@@ -1242,13 +1455,15 @@ def ducklake_table_resource(table_name):
                 records = body
             elif isinstance(body, dict):
                 records = body.get("records") or body.get("data")
+                project_id = project_id or body.get("project_id")
+                tier = (body.get("tier") or tier).strip().lower()
             else:
                 records = None
 
             if not records or not isinstance(records, list):
                 return jsonify({"status": "error", "error": "JSON payload must be an array of objects or contain a 'records' list"}), 400
 
-            result = ducklake_engine.insert_records(table_name, records, mode)
+            result = ducklake_engine.insert_records(table_name, records, mode, project_id=project_id, tier=tier)
             status_code = 201 if (request.method == "PUT" and result.get("status") == "success") else (200 if result.get("status") == "success" else 400)
             return jsonify(result), status_code
 
@@ -1279,7 +1494,7 @@ def ducklake_table_resource(table_name):
                     def save(self, dst):
                         shutil.copy2(self.p, dst)
 
-                result = ducklake_engine.ingest_file_to_ducklake(MockStorage(temp_path), f"{table_name}{ext}", table_name, mode)
+                result = ducklake_engine.ingest_file_to_ducklake(MockStorage(temp_path), f"{table_name}{ext}", table_name, mode, project_id=project_id, tier=tier)
                 status_code = 201 if (request.method == "PUT" and result.get("status") == "success") else (200 if result.get("status") == "success" else 400)
                 return jsonify(result), status_code
             finally:
@@ -1287,18 +1502,20 @@ def ducklake_table_resource(table_name):
                     os.remove(temp_path)
 
     elif request.method == "DELETE":
-        result, status_code = ducklake_engine.delete_table(table_name)
+        result, status_code = ducklake_engine.delete_table(table_name, project_id=project_id, tier=tier)
         return jsonify(result), status_code
 
 @app.route("/ducklake/tables/<table_name>/download", methods=["GET"])
 def ducklake_table_download(table_name):
-    """Downloads the raw .parquet file for a DuckLake table."""
+    """Exports a DuckLake table snapshot to Parquet via DuckDB SQL and streams it."""
     sanitized = ducklake_engine.sanitize_table_name(table_name)
-    target = ducklake_engine.ducklake_dir / f"{sanitized}.parquet"
-    if not target.exists():
-        return jsonify({"status": "error", "error": f"Table '{table_name}' does not exist in DuckLake"}), 404
+    project_id = (request.args.get("project_id") or "").strip() or None
+    tier = (request.args.get("tier") or "silver").strip().lower()
+    payload, err = ducklake_engine.export_table_parquet(sanitized, project_id=project_id, tier=tier)
+    if err or payload is None:
+        return jsonify({"status": "error", "error": err or f"Table '{table_name}' not found"}), 404
     return send_file(
-        str(target.resolve()),
+        io.BytesIO(payload),
         as_attachment=True,
         download_name=f"{sanitized}.parquet",
         mimetype="application/octet-stream"
@@ -1339,8 +1556,9 @@ def warehouse_files_list():
         with get_pg_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute("""
-                    SELECT file_name, file_path, file_format, file_size_bytes, status, schema_info, last_scanned, relative_path, category, project_id
-                    FROM ducklake_raw_files ORDER BY category ASC, relative_path ASC, file_name ASC;
+                    SELECT file_name, file_path, file_format, file_size_bytes, status, schema_info,
+                           last_scanned, relative_path, category, project_id, warehouse_mount
+                    FROM warehouse.raw_files ORDER BY category ASC, relative_path ASC, file_name ASC;
                 """)
                 for r in cur.fetchall():
                     files.append({
@@ -1352,8 +1570,9 @@ def warehouse_files_list():
                         "schema": r[5] if isinstance(r[5], list) else (json.loads(r[5]) if r[5] else []),
                         "last_scanned": r[6].isoformat() if r[6] else None,
                         "relative_path": r[7] or r[0],
-                        "category": r[8] or "general",
-                        "project_id": r[9] or "default"
+                        "category": r[8] or "default/general",
+                        "project_id": r[9] or "default",
+                        "warehouse_mount": r[10] or "default",
                     })
     except Exception as e:
         return jsonify({"status": "error", "error": str(e)}), 500
@@ -1381,17 +1600,13 @@ def warehouse_file_resource(filename):
             status_code = 200 if res.get("status") == "success" else 404
             return jsonify(res), status_code
         else:
-            safe_path = resolve_safe_path(ducklake_engine.warehouse_dir, filename)
-            if not safe_path or not safe_path.exists() or safe_path.is_dir():
-                matches = list(ducklake_engine.warehouse_dir.rglob(filename))
-                if matches and matches[0].is_file():
-                    safe_path = matches[0]
-                else:
-                    return jsonify({"status": "error", "error": f"File '{filename}' not found in Warehouse"}), 404
+            safe_path = ducklake_engine._find_warehouse_file(filename)
+            if not safe_path or not safe_path.is_file():
+                return jsonify({"status": "error", "error": f"File '{filename}' not found in Warehouse"}), 404
             return send_file(str(safe_path.resolve()), as_attachment=True, download_name=safe_path.name)
 
     elif request.method == "PUT":
-        safe_path = resolve_safe_path(ducklake_engine.warehouse_dir, filename)
+        safe_path = resolve_safe_path(ducklake_engine.warehouse_dir, filename, allow_mounted_symlinks=True)
         if not safe_path:
             return jsonify({"status": "error", "error": "Invalid filename or path traversal detected"}), 400
 
@@ -1414,11 +1629,12 @@ def warehouse_file_resource(filename):
 
         ducklake_engine.scan_and_sync()
         status_code = 201 if is_new else 200
+        rel_out = str(safe_path.relative_to(Path(os.path.normpath(os.path.abspath(str(ducklake_engine.warehouse_dir))))))
         return jsonify({
             "status": "success",
             "message": "File created" if is_new else "File replaced",
             "file_name": safe_path.name,
-            "relative_path": str(safe_path.relative_to(ducklake_engine.warehouse_dir)),
+            "relative_path": rel_out,
             "file_path": str(safe_path),
             "file_size_bytes": safe_path.stat().st_size,
             "format": safe_path.suffix.lower().lstrip(".")
@@ -1442,11 +1658,12 @@ def ducklake_upload():
 
     table_name = request.form.get("table_name")
     project_id = request.form.get("project_id") or request.args.get("project_id")
+    tier = (request.form.get("tier") or request.args.get("tier") or "silver").strip().lower()
     mode = request.form.get("mode", "replace").lower()
     if mode not in {"replace", "append"}:
         mode = "replace"
 
-    result = ducklake_engine.ingest_file_to_ducklake(file_storage, file_storage.filename, table_name, mode, project_id=project_id)
+    result = ducklake_engine.ingest_file_to_ducklake(file_storage, file_storage.filename, table_name, mode, project_id=project_id, tier=tier)
     status_code = 200 if result.get("status") == "success" else 400
     return jsonify(result), status_code
 
@@ -1456,6 +1673,7 @@ def ducklake_insert():
     body = request.get_json(silent=True) or {}
     table_name = body.get("table_name")
     project_id = body.get("project_id") or request.args.get("project_id")
+    tier = (body.get("tier") or request.args.get("tier") or "silver").strip().lower()
     records = body.get("records")
     mode = body.get("mode", "append").lower()
 
@@ -1466,13 +1684,13 @@ def ducklake_insert():
     if mode not in {"append", "replace"}:
         mode = "append"
 
-    result = ducklake_engine.insert_records(table_name, records, mode, project_id=project_id)
+    result = ducklake_engine.insert_records(table_name, records, mode, project_id=project_id, tier=tier)
     status_code = 200 if result.get("status") == "success" else 400
     return jsonify(result), status_code
 
 @app.route("/warehouse/upload", methods=["POST"])
 def warehouse_upload():
-    """Uploads file into Warehouse (Convenience POST alias for PUT /warehouse/files/<path>)."""
+    """Uploads file into Bronze Warehouse (Convenience POST alias for PUT /warehouse/files/<path>)."""
     if "file" not in request.files:
         return jsonify({"status": "error", "error": "No 'file' field in multipart/form-data payload"}), 400
     file_storage = request.files["file"]
@@ -1481,9 +1699,12 @@ def warehouse_upload():
 
     dest_subfolder = request.form.get("destination_path", "")
     project_id = request.form.get("project_id") or request.args.get("project_id")
+    warehouse_mount = request.form.get("warehouse_mount", "default").strip() or "default"
     overwrite = request.form.get("overwrite", "true").lower() in {"true", "1", "yes"}
 
-    result = ducklake_engine.save_warehouse_file(file_storage, file_storage.filename, dest_subfolder, overwrite, project_id=project_id)
+    result = ducklake_engine.save_warehouse_file(
+        file_storage, file_storage.filename, dest_subfolder, overwrite, project_id=project_id, warehouse_mount=warehouse_mount
+    )
     status_code = 200 if result.get("status") == "success" else 400
     return jsonify(result), status_code
 
@@ -1516,25 +1737,24 @@ def generate_service_manifest(client_ip: str) -> Dict[str, Any]:
     parquet_tables = []
     warehouse_files = []
     try:
+        for t in ducklake_engine.list_ducklake_tables():
+            parquet_tables.append({
+                "catalog": t["catalog"],
+                "tier": t["tier"],
+                "table_name": t["table_name"],
+                "full_name": t["full_name"],
+                "source_path": t["source_path"],
+                "row_count": t["row_count"],
+                "file_size_bytes": t["file_size_bytes"],
+                "columns": t["schema"],
+                "sql_query_example": f"SELECT * FROM {t['full_name']} LIMIT 10;",
+            })
+
         with get_pg_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute("""
-                    SELECT table_name, source_path, row_count, file_size_bytes, schema_info, updated_at
-                    FROM ducklake_tables ORDER BY table_name ASC;
-                """)
-                for r in cur.fetchall():
-                    parquet_tables.append({
-                        "table_name": r[0],
-                        "source_path": r[1],
-                        "row_count": r[2],
-                        "file_size_bytes": r[3],
-                        "columns": r[4] if isinstance(r[4], list) else json.loads(r[4] or "[]"),
-                        "sql_query_example": f'SELECT * FROM "{r[0]}" LIMIT 10;'
-                    })
-
-                cur.execute("""
-                    SELECT file_name, file_path, file_format, file_size_bytes, status, schema_info
-                    FROM ducklake_raw_files ORDER BY file_name ASC;
+                    SELECT file_name, file_path, file_format, file_size_bytes, status, schema_info, relative_path, warehouse_mount
+                    FROM warehouse.raw_files ORDER BY file_name ASC;
                 """)
                 for r in cur.fetchall():
                     warehouse_files.append({
@@ -1543,7 +1763,9 @@ def generate_service_manifest(client_ip: str) -> Dict[str, Any]:
                         "file_format": r[2],
                         "file_size_bytes": r[3],
                         "status": r[4],
-                        "schema": r[5] if isinstance(r[5], list) else json.loads(r[5] or "[]")
+                        "schema": r[5] if isinstance(r[5], list) else json.loads(r[5] or "[]"),
+                        "relative_path": r[6] or r[0],
+                        "warehouse_mount": r[7] or "default",
                     })
     except Exception as e:
         logger.warning(f"Error reading catalog for manifest: {e}")
@@ -1696,11 +1918,11 @@ def generate_service_manifest(client_ip: str) -> Dict[str, Any]:
     ]
 
     system_prompt = (
-        "You are an intelligent data assistant connected to an Orange Pi RV2 DuckLake Server.\n"
-        "- DuckLake (/srv/DuckLake) contains high-speed columnar Parquet datasets queried via embedded DuckDB.\n"
-        "- Warehouse (/srv/Warehouse) contains raw unstructured and semi-structured files (CSV, JSON, SQLite, text).\n"
-        "- Dedicated project partitions allow archiving datasets under /srv/DuckLake/<project> and /srv/Warehouse/<project>.\n"
-        "- Metadata, schemas, and catalog inventory are tracked in PostgreSQL.\n\n"
+        "You are an intelligent data assistant connected to an Orange Pi RV2 DuckLake Server (Medallion Architecture).\n"
+        "- Bronze (/srv/Warehouse/<mount>/<project>) contains raw unstructured and semi-structured files (CSV, JSON, SQLite, text).\n"
+        "- Silver (/srv/DuckLakeSilver) and Gold (/srv/DuckLakeGold) are native DuckLake catalogs queried via DuckDB.\n"
+        "- Dedicated project schemas isolate tables under silver.<project>.<table> and gold.<project>.<table>.\n"
+        "- Metadata is partitioned in PostgreSQL schemas (`ducklake_silver`, `ducklake_gold`, `warehouse`, `ai`, `ca`).\n\n"
         "URL Prefix Convention:\n"
         "- The '/v1/' prefix is strictly reserved for OpenAI-compatible AI endpoints (/v1/models, /v1/chat/completions).\n"
         "- Analytical DuckLake, raw Warehouse, Projects, and Management endpoints reside at clean root paths (/ducklake/*, /warehouse/*, /projects/*, /config, /status, /manifest).\n\n"
@@ -1920,8 +2142,10 @@ def generate_service_manifest(client_ip: str) -> Dict[str, Any]:
             "ducklake_services_allowed": True
         },
         "storage": {
-            "ducklake_dir": CONFIG["storage"]["ducklake_dir"],
-            "warehouse_dir": CONFIG["storage"]["warehouse_dir"],
+            "ducklake_dir": str(ducklake_engine.silver_dir),
+            "ducklake_silver_dir": str(ducklake_engine.silver_dir),
+            "ducklake_gold_dir": str(ducklake_engine.gold_dir),
+            "warehouse_dir": str(ducklake_engine.warehouse_dir),
             "models_dir": CONFIG["storage"]["models_dir"]
         },
         "system_prompt": system_prompt,
@@ -2341,6 +2565,19 @@ def generate_openapi_spec() -> Dict[str, Any]:
             "/certs/apps/deploy-all": {
                 "post": {"summary": "Push SSL cert & key to all auto-sync enrolled apps", "responses": {"200": {"description": "Sync summary"}}}
             },
+            "/local-ca/status": {
+                "get": {"summary": "Inspect internal Local Root CA and issued certificates", "responses": {"200": {"description": "Local CA status"}}}
+            },
+            "/local-ca/init": {
+                "post": {"summary": "Initialize or recreate the internal Local Root CA", "responses": {"200": {"description": "Local CA initialized"}}}
+            },
+            "/local-ca/certs": {
+                "get": {"summary": "List certificates issued by the Local CA", "responses": {"200": {"description": "Issued certificates"}}},
+                "post": {"summary": "Issue a Postgres, App Auth, Browser .p12, or internal server cert", "responses": {"200": {"description": "Certificate issued"}}}
+            },
+            "/local-ca/install.sh": {
+                "get": {"summary": "Self-contained bash installer for `curl <url> | bash` client trust/key setup", "responses": {"200": {"description": "Shell script"}}}
+            },
             "/ducklake_client.py": {
                 "get": {
                     "summary": "Download standalone Python Client SDK module",
@@ -2424,8 +2661,9 @@ def main():
 
     logger.info("=" * 60)
     logger.info(f"Orange Pi RV2 DuckLake & AI Server starting on http://{host}:{port}")
-    logger.info(f"DuckLake Parquet Dir : {CONFIG['storage']['ducklake_dir']}")
-    logger.info(f"Warehouse Raw Dir   : {CONFIG['storage']['warehouse_dir']}")
+    logger.info(f"DuckLake Silver Dir : {ducklake_engine.silver_dir}")
+    logger.info(f"DuckLake Gold Dir   : {ducklake_engine.gold_dir}")
+    logger.info(f"Bronze Warehouse    : {ducklake_engine.warehouse_dir}")
     logger.info(f"AI Allowed Networks : {CONFIG['security']['ai_allowed_cidrs']}")
     logger.info("=" * 60)
 

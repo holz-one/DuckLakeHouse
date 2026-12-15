@@ -636,6 +636,14 @@ def create_pg_connection(args):
         conn_kwargs["host"] = args.host
     if args.port:
         conn_kwargs["port"] = args.port
+    if getattr(args, "sslmode", None):
+        conn_kwargs["sslmode"] = args.sslmode
+    if getattr(args, "sslrootcert", None):
+        conn_kwargs["sslrootcert"] = args.sslrootcert
+    if getattr(args, "sslcert", None):
+        conn_kwargs["sslcert"] = args.sslcert
+    if getattr(args, "sslkey", None):
+        conn_kwargs["sslkey"] = args.sslkey
 
     return psycopg.connect(**conn_kwargs), sql
 
@@ -738,11 +746,15 @@ Examples:
     # PostgreSQL Connection Options
     conn_grp = parser.add_argument_group("PostgreSQL Connection")
     conn_grp.add_argument("-d", "--dbname", "--database", default=os.getenv("PGDATABASE", "orangepi"), help="Target database name (default: orangepi)")
-    conn_grp.add_argument("-s", "--schema", default="public", help="Target schema name (default: public)")
+    conn_grp.add_argument("-s", "--schema", default="warehouse", help="Target schema name (default: warehouse; ducklake* schemas are reserved)")
     conn_grp.add_argument("-H", "--host", default=os.getenv("PGHOST"), help="PostgreSQL host (default: local UNIX socket)")
     conn_grp.add_argument("-p", "--port", type=int, default=int(os.getenv("PGPORT", "5432")), help="PostgreSQL port (default: 5432)")
     conn_grp.add_argument("-U", "--user", default=os.getenv("PGUSER", "orangepi"), help="Database user (default: orangepi)")
     conn_grp.add_argument("-W", "--password", default=os.getenv("PGPASSWORD"), help="Database password")
+    conn_grp.add_argument("--sslmode", default=os.getenv("PGSSLMODE"), help="PostgreSQL SSL mode (prefer, verify-ca, verify-full)")
+    conn_grp.add_argument("--sslrootcert", default=os.getenv("PGSSLROOTCERT"), help="Path to PostgreSQL root CA cert")
+    conn_grp.add_argument("--sslcert", default=os.getenv("PGSSLCERT"), help="Path to PostgreSQL client cert")
+    conn_grp.add_argument("--sslkey", default=os.getenv("PGSSLKEY"), help="Path to PostgreSQL client private key")
     conn_grp.add_argument("--url", help="Complete PostgreSQL connection URI (e.g. postgresql://user:pass@host/db)")
 
     # Target Mapping
@@ -769,6 +781,10 @@ Examples:
     exec_grp.add_argument("-q", "--quiet", action="store_true", help="Quiet mode (suppress progress output)")
 
     args = parser.parse_args()
+
+    if args.schema.strip().lower().startswith("ducklake"):
+        log_error(f"Refusing to import directly into reserved DuckLake catalog schema '{args.schema}'.")
+        sys.exit(1)
 
     # 1. Initialize Adapter
     try:

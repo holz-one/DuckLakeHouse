@@ -194,12 +194,15 @@ uv run python run_chat.py
 uv pip install flask
 ```
 
-**Install DuckDB:**
+**Install / Rebuild DuckDB (>= 2.0.0) & Extensions:**
 
-- You need to add a swap file or partition to build this, it fails to build with only 4GB ram.
+- You need an active 8 GB swap file/partition to build DuckDB 2.0.0 from source on 4 GB RAM RISC-V (`riscv64`) boards.
 
 ```bash
-uv pip install duckdb
+uv pip install --upgrade "duckdb>=2.0.0"
+
+# Verify DuckDB version and pre-install ducklake + postgres extensions:
+python3 -c "import duckdb; print(duckdb.__version__); c=duckdb.connect(':memory:'); c.execute('INSTALL ducklake; INSTALL postgres; LOAD ducklake; LOAD postgres;')"
 ```
 
 *duckdb-cli* is not avalable on RISC-V yet.

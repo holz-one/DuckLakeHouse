@@ -43,11 +43,14 @@ APP_HOME="$(eval echo "~$APP_USER")"
 INSTALL_SERVICE=true
 SERVER_PORT=5000
 SERVER_HOST="0.0.0.0"
-DUCKLAKE_DIR="/srv/DuckLake"
+DUCKLAKE_SILVER_DIR="/srv/DuckLakeSilver"
+DUCKLAKE_GOLD_DIR="/srv/DuckLakeGold"
 WAREHOUSE_DIR="/srv/Warehouse"
 MODELS_DIR="${APP_HOME}/RV2-AI"
 DB_USER="$APP_USER"
 DB_NAME="$APP_USER"
+PG_NETWORK_MODE="trusted_network"
+PG_ALLOWED_CIDR="10.0.2.0/24"
 WITH_ADGUARD=false
 ADGUARD_DOMAIN=""
 WITH_CA=false
@@ -61,17 +64,21 @@ Orange Pi RV2 DuckLake & Local AI Server Installer
 Usage: $0 [OPTIONS]
 
 Options:
-  --user <name>            Target Linux & Postgres user (default: $APP_USER)
-  --db-name <name>         Postgres metadata database name (default: $DB_NAME)
-  --port <port>            HTTP server listening port (default: $SERVER_PORT)
-  --ducklake-dir <path>    DuckLake Parquet storage directory (default: $DUCKLAKE_DIR)
-  --warehouse-dir <path>   Raw warehouse directory (default: $WAREHOUSE_DIR)
-  --with-adguard           Also install & configure AdGuard Home (optional DNS blocker/cache)
-  --adguard-domain <dom>   Optional home lab domain for AdGuard DNS rewrites (implies --with-adguard)
-  --with-ca                Also install & configure CA/TLS reverse proxy (Caddy + acme.sh)
-  --ca-domain <dom>        Base lab domain for wildcard certs (implies --with-ca)
-  --no-service             Skip creating & starting systemd aisrv.service
-  --help                   Display this help message
+  --user <name>               Target Linux & Postgres user (default: $APP_USER)
+  --db-name <name>            Postgres metadata database name (default: $DB_NAME)
+  --port <port>               HTTP server listening port (default: $SERVER_PORT)
+  --ducklake-silver-dir <p>   DuckLake Silver Parquet dir (default: $DUCKLAKE_SILVER_DIR)
+  --ducklake-gold-dir <p>     DuckLake Gold Parquet dir (default: $DUCKLAKE_GOLD_DIR)
+  --ducklake-dir <p>          Alias for --ducklake-silver-dir
+  --warehouse-dir <path>      Bronze raw warehouse directory (default: $WAREHOUSE_DIR)
+  --pg-mode <mode>            PostgreSQL access mode: local | trusted_network | mtls (default: $PG_NETWORK_MODE)
+  --pg-cidr <cidr>            Trusted cluster CIDR for PostgreSQL (default: $PG_ALLOWED_CIDR)
+  --with-adguard              Also install & configure AdGuard Home (optional DNS blocker/cache)
+  --adguard-domain <dom>      Optional home lab domain for AdGuard DNS rewrites (implies --with-adguard)
+  --with-ca                   Also install & configure CA/TLS reverse proxy (Caddy + acme.sh)
+  --ca-domain <dom>           Base lab domain for wildcard certs (implies --with-ca)
+  --no-service                Skip creating & starting systemd aisrv.service
+  --help                      Display this help message
 EOF
 }
 
@@ -87,11 +94,20 @@ while [[ $# -gt 0 ]]; do
         --port)
             SERVER_PORT="$2"
             shift 2 ;;
-        --ducklake-dir)
-            DUCKLAKE_DIR="$2"
+        --ducklake-silver-dir|--ducklake-dir)
+            DUCKLAKE_SILVER_DIR="$2"
+            shift 2 ;;
+        --ducklake-gold-dir)
+            DUCKLAKE_GOLD_DIR="$2"
             shift 2 ;;
         --warehouse-dir)
             WAREHOUSE_DIR="$2"
+            shift 2 ;;
+        --pg-mode)
+            PG_NETWORK_MODE="$2"
+            shift 2 ;;
+        --pg-cidr)
+            PG_ALLOWED_CIDR="$2"
             shift 2 ;;
         --with-adguard)
             WITH_ADGUARD=true
@@ -127,9 +143,10 @@ echo "=================================================================="
 echo -e "${C_RESET}"
 log_info "Target User     : ${C_BOLD}${APP_USER}:${APP_GROUP}${C_RESET}"
 log_info "Project Root    : ${C_BOLD}${SCRIPT_DIR}${C_RESET}"
-log_info "DuckLake Path   : ${C_BOLD}${DUCKLAKE_DIR}${C_RESET}"
-log_info "Warehouse Path  : ${C_BOLD}${WAREHOUSE_DIR}${C_RESET}"
-log_info "Database Target : ${C_BOLD}${DB_USER}@localhost/${DB_NAME}${C_RESET}"
+log_info "Silver Path     : ${C_BOLD}${DUCKLAKE_SILVER_DIR}${C_RESET}"
+log_info "Gold Path       : ${C_BOLD}${DUCKLAKE_GOLD_DIR}${C_RESET}"
+log_info "Bronze Path     : ${C_BOLD}${WAREHOUSE_DIR}${C_RESET}"
+log_info "Database Target : ${C_BOLD}${DB_USER}@localhost/${DB_NAME} (mode=${PG_NETWORK_MODE})${C_RESET}"
 log_info "Service Port    : ${C_BOLD}${SERVER_PORT}${C_RESET}"
 echo ""
 
@@ -140,8 +157,11 @@ if [ "$(id -u)" -ne 0 ]; then
         --user "$APP_USER" \
         --db-name "$DB_NAME" \
         --port "$SERVER_PORT" \
-        --ducklake-dir "$DUCKLAKE_DIR" \
+        --ducklake-silver-dir "$DUCKLAKE_SILVER_DIR" \
+        --ducklake-gold-dir "$DUCKLAKE_GOLD_DIR" \
         --warehouse-dir "$WAREHOUSE_DIR" \
+        --pg-mode "$PG_NETWORK_MODE" \
+        --pg-cidr "$PG_ALLOWED_CIDR" \
         $([ "$WITH_ADGUARD" = true ] && echo "--with-adguard") \
         $([ -n "$ADGUARD_DOMAIN" ] && echo "--adguard-domain" "$ADGUARD_DOMAIN") \
         $([ "$WITH_CA" = true ] && echo "--with-ca") \
@@ -187,21 +207,28 @@ apt-get install -y -qq \
 log_success "System packages installed successfully."
 
 # ==============================================================================
-# Step 3: Setup Storage Directories
+# Step 3: Setup Medallion Storage Directories (Bronze / Silver / Gold)
 # ==============================================================================
-log_info "Configuring storage directories..."
+log_info "Configuring Medallion storage directories..."
 
-mkdir -p "$DUCKLAKE_DIR" "$WAREHOUSE_DIR" "${SCRIPT_DIR}/database"
-chown -R "${APP_USER}:${APP_GROUP}" "$DUCKLAKE_DIR" "$WAREHOUSE_DIR" "${SCRIPT_DIR}/database"
-chmod 775 "$DUCKLAKE_DIR" "$WAREHOUSE_DIR" "${SCRIPT_DIR}/database"
+# Safely rename legacy /srv/DuckLake -> /srv/DuckLakeSilver if Silver does not exist yet
+if [ -d "/srv/DuckLake" ] && [ ! -e "$DUCKLAKE_SILVER_DIR" ]; then
+    mv /srv/DuckLake "$DUCKLAKE_SILVER_DIR"
+    log_success "Renamed legacy /srv/DuckLake -> ${DUCKLAKE_SILVER_DIR}"
+fi
 
-# Clean up legacy symlink /srv/Wearhouse if present
+mkdir -p "$DUCKLAKE_SILVER_DIR" "$DUCKLAKE_GOLD_DIR" "${WAREHOUSE_DIR}/default" "${SCRIPT_DIR}/database"
+chown -R "${APP_USER}:${APP_GROUP}" "$DUCKLAKE_SILVER_DIR" "$DUCKLAKE_GOLD_DIR" "${WAREHOUSE_DIR}/default" "${SCRIPT_DIR}/database"
+chown "${APP_USER}:${APP_GROUP}" "$WAREHOUSE_DIR"
+chmod 775 "$DUCKLAKE_SILVER_DIR" "$DUCKLAKE_GOLD_DIR" "$WAREHOUSE_DIR" "${WAREHOUSE_DIR}/default" "${SCRIPT_DIR}/database"
+
+# Clean up legacy typo symlink /srv/Wearhouse if present (preserve valid drive mounts/symlinks inside /srv/Warehouse)
 if [ -L "/srv/Wearhouse" ]; then
     rm -f /srv/Wearhouse
     log_info "Removed legacy /srv/Wearhouse symlink."
 fi
 
-log_success "Storage directories initialized: ${DUCKLAKE_DIR} and ${WAREHOUSE_DIR}"
+log_success "Medallion storage initialized: Silver=${DUCKLAKE_SILVER_DIR}, Gold=${DUCKLAKE_GOLD_DIR}, Bronze=${WAREHOUSE_DIR}"
 
 # ==============================================================================
 # Step 4: Configure PostgreSQL Metadata Store (Local-Only / DuckLake Exclusive)
@@ -228,41 +255,80 @@ else
     log_info "PostgreSQL database '${DB_NAME}' already exists."
 fi
 
-# Lock down PostgreSQL to local-only access (no external/LAN network access)
+# Configure PostgreSQL access mode (local | trusted_network | mtls)
 PG_CONF_DIR=$(find /etc/postgresql -maxdepth 2 -type d -name main 2>/dev/null | sort -V | tail -n 1 || true)
 if [ -n "$PG_CONF_DIR" ] && [ -f "${PG_CONF_DIR}/postgresql.conf" ] && [ -f "${PG_CONF_DIR}/pg_hba.conf" ]; then
-    if grep -qE "^#*listen_addresses\s*=" "${PG_CONF_DIR}/postgresql.conf"; then
-        sed -i "s|^#*listen_addresses\s*=.*|listen_addresses = 'localhost'|" "${PG_CONF_DIR}/postgresql.conf"
+    if [ "$PG_NETWORK_MODE" = "local" ]; then
+        PG_LISTEN="localhost"
     else
-        echo "listen_addresses = 'localhost'" >> "${PG_CONF_DIR}/postgresql.conf"
+        PG_LISTEN="*"
+    fi
+
+    if grep -qE "^#*listen_addresses\s*=" "${PG_CONF_DIR}/postgresql.conf"; then
+        sed -i "s|^#*listen_addresses\s*=.*|listen_addresses = '${PG_LISTEN}'|" "${PG_CONF_DIR}/postgresql.conf"
+    else
+        echo "listen_addresses = '${PG_LISTEN}'" >> "${PG_CONF_DIR}/postgresql.conf"
+    fi
+
+    if [ "$PG_NETWORK_MODE" = "mtls" ] && [ -f "/etc/postgresql/ssl/cert.pem" ] && [ -f "/etc/postgresql/ssl/privkey.pem" ]; then
+        sed -i "s|^#*ssl\s*=.*|ssl = on|" "${PG_CONF_DIR}/postgresql.conf"
+        grep -qE "^ssl_ca_file" "${PG_CONF_DIR}/postgresql.conf" || echo "ssl_ca_file = '/etc/postgresql/ssl/ca.crt'" >> "${PG_CONF_DIR}/postgresql.conf"
+        grep -qE "^ssl_cert_file" "${PG_CONF_DIR}/postgresql.conf" || echo "ssl_cert_file = '/etc/postgresql/ssl/cert.pem'" >> "${PG_CONF_DIR}/postgresql.conf"
+        grep -qE "^ssl_key_file" "${PG_CONF_DIR}/postgresql.conf" || echo "ssl_key_file = '/etc/postgresql/ssl/privkey.pem'" >> "${PG_CONF_DIR}/postgresql.conf"
     fi
 
     if [ ! -f "${PG_CONF_DIR}/pg_hba.conf.orig" ]; then
         cp "${PG_CONF_DIR}/pg_hba.conf" "${PG_CONF_DIR}/pg_hba.conf.orig"
     fi
 
-    cat << EOF > "${PG_CONF_DIR}/pg_hba.conf"
-# PostgreSQL Client Authentication (Local-Only / DuckLake Exclusive)
-# Network access is disabled. Only local DuckLake Unix socket (${DB_USER} peer)
-# and local loopback Adminer (127.0.0.1 / ::1 SCRAM-SHA-256) are allowed.
+    if [ "$PG_NETWORK_MODE" = "mtls" ]; then
+        cat << EOF > "${PG_CONF_DIR}/pg_hba.conf"
+# PostgreSQL Client Authentication (mTLS Mode)
+# Note: If PgBouncer is used in front of PostgreSQL, configure pool_mode = session.
+# TYPE  DATABASE        USER            ADDRESS                 METHOD
+local   all             postgres                                peer
+local   all             ${DB_USER}                              peer
+hostssl all             ${DB_USER}      127.0.0.1/32            cert
+hostssl all             ${DB_USER}      ::1/128                 cert
+hostssl all             ${DB_USER}      ${PG_ALLOWED_CIDR}      cert
+EOF
+    elif [ "$PG_NETWORK_MODE" = "trusted_network" ]; then
+        cat << EOF > "${PG_CONF_DIR}/pg_hba.conf"
+# PostgreSQL Client Authentication (Trusted Network Mode - pre-SSL certs)
+# Note: If PgBouncer is used in front of PostgreSQL, configure pool_mode = session.
+# TYPE  DATABASE        USER            ADDRESS                 METHOD
+local   all             postgres                                peer
+local   all             ${DB_USER}                              peer
+host    all             ${DB_USER}      127.0.0.1/32            scram-sha-256
+host    all             ${DB_USER}      ::1/128                 scram-sha-256
+host    all             ${DB_USER}      ${PG_ALLOWED_CIDR}      scram-sha-256
+EOF
+    else
+        cat << EOF > "${PG_CONF_DIR}/pg_hba.conf"
+# PostgreSQL Client Authentication (Local-Only Mode)
 # TYPE  DATABASE        USER            ADDRESS                 METHOD
 local   all             postgres                                peer
 local   all             ${DB_USER}                              peer
 host    all             ${DB_USER}      127.0.0.1/32            scram-sha-256
 host    all             ${DB_USER}      ::1/128                 scram-sha-256
 EOF
+    fi
     chmod 640 "${PG_CONF_DIR}/pg_hba.conf"
     chown postgres:postgres "${PG_CONF_DIR}/pg_hba.conf"
 
     systemctl restart postgresql
-    log_success "PostgreSQL restricted to localhost/Unix socket only (${PG_CONF_DIR})."
+    log_success "PostgreSQL configured (${PG_CONF_DIR}, mode=${PG_NETWORK_MODE})."
 fi
 
-# Harden firewall if iptables is present (drop port 5432 on all non-loopback interfaces)
+# Harden firewall if iptables is present
 if command -v iptables >/dev/null 2>&1; then
+    iptables -D INPUT ! -i lo -p tcp --dport 5432 -j DROP 2>/dev/null || true
     iptables -D INPUT -i wlan0 -p tcp --dport 5432 -j DROP 2>/dev/null || true
-    if ! iptables -C INPUT ! -i lo -p tcp --dport 5432 -j DROP 2>/dev/null; then
+    if [ "$PG_NETWORK_MODE" = "local" ]; then
         iptables -I INPUT ! -i lo -p tcp --dport 5432 -j DROP 2>/dev/null || true
+    else
+        # Allow trusted cluster subnet / loopback and drop WAN (wlan0) port 5432
+        iptables -I INPUT -i wlan0 -p tcp --dport 5432 -j DROP 2>/dev/null || true
     fi
     if command -v netfilter-persistent >/dev/null 2>&1; then
         netfilter-persistent save >/dev/null 2>&1 || true
@@ -302,8 +368,8 @@ if [ ! -d "$VENV_DIR" ]; then
     fi
 fi
 
-# Install dependencies
-log_info "Installing Python dependencies (DuckDB, Flask, Gunicorn, psycopg, pandas)..."
+# Install dependencies (DuckDB >= 2.0.0; on riscv64 ensure swap is active if building from source)
+log_info "Installing Python dependencies (DuckDB>=2.0.0, Flask, Gunicorn, psycopg, pandas)..."
 if [ "$USE_UV" = true ]; then
     sudo -u "${APP_USER}" uv pip install --python "${VENV_DIR}/bin/python" -r "${SCRIPT_DIR}/requirements.txt"
 else
@@ -311,6 +377,19 @@ else
     sudo -u "${APP_USER}" "${VENV_DIR}/bin/pip" install -r "${SCRIPT_DIR}/requirements.txt" -q
 fi
 log_success "Python dependencies installed successfully."
+
+# Ensure DuckDB ducklake & postgres extensions are installed for APP_USER
+log_info "Verifying DuckDB extensions (ducklake, postgres)..."
+sudo -u "${APP_USER}" "${VENV_DIR}/bin/python" -c "
+import duckdb
+c = duckdb.connect(':memory:')
+for ext in ('ducklake', 'postgres'):
+    try:
+        c.execute(f'INSTALL {ext}; LOAD {ext};')
+        print(f'[OK] DuckDB extension {ext} ready (duckdb {duckdb.__version__})')
+    except Exception as e:
+        print(f'[WARN] Could not auto-install DuckDB extension {ext}: {e}')
+" || true
 
 # Check ONNX Runtime GenAI
 if sudo -u "${APP_USER}" "${VENV_DIR}/bin/python" -c "import onnxruntime_genai" 2>/dev/null; then
@@ -348,12 +427,16 @@ postgres:
   dbname: "orangepi"
   user: "orangepi"
   password: ""
+  network_mode: "trusted_network"
+  sslmode: "prefer"
+  pgbouncer_pool_mode: "session"
   connect_timeout: 10
   min_connections: 1
   max_connections: 5
 
 storage:
-  ducklake_dir: "/srv/DuckLake"
+  ducklake_silver_dir: "/srv/DuckLakeSilver"
+  ducklake_gold_dir: "/srv/DuckLakeGold"
   warehouse_dir: "/srv/Warehouse"
   models_dir: "/cluster/RV2-AI"
   db_cache_dir: "/cluster/database"
@@ -382,10 +465,16 @@ security:
   trust_forwarded_for: true
 EOF
     fi
-    # Substitute customized user & database
+    # Substitute customized user, database & Medallion paths
     sed -i "s/user: \"orangepi\"/user: \"${DB_USER}\"/g" "${SCRIPT_DIR}/server.yaml"
     sed -i "s/dbname: \"orangepi\"/dbname: \"${DB_NAME}\"/g" "${SCRIPT_DIR}/server.yaml"
-    sed -i "s|ducklake_dir: \"/srv/DuckLake\"|ducklake_dir: \"${DUCKLAKE_DIR}\"|g" "${SCRIPT_DIR}/server.yaml"
+    sed -i "s|network_mode: \"trusted_network\"|network_mode: \"${PG_NETWORK_MODE}\"|g" "${SCRIPT_DIR}/server.yaml"
+    sed -i "s|ducklake_silver_dir: \"/srv/DuckLakeSilver\"|ducklake_silver_dir: \"${DUCKLAKE_SILVER_DIR}\"|g" "${SCRIPT_DIR}/server.yaml"
+    sed -i "s|ducklake_gold_dir: \"/srv/DuckLakeGold\"|ducklake_gold_dir: \"${DUCKLAKE_GOLD_DIR}\"|g" "${SCRIPT_DIR}/server.yaml"
+    sed -i "s|data_path: \"/srv/DuckLakeSilver\"|data_path: \"${DUCKLAKE_SILVER_DIR}\"|g" "${SCRIPT_DIR}/server.yaml"
+    sed -i "s|data_path: \"/srv/DuckLakeGold\"|data_path: \"${DUCKLAKE_GOLD_DIR}\"|g" "${SCRIPT_DIR}/server.yaml"
+    sed -i "s|warehouse_dir: \"/srv/Warehouse\"|warehouse_dir: \"${WAREHOUSE_DIR}\"|g" "${SCRIPT_DIR}/server.yaml"
+    sed -i "s|path: \"/srv/Warehouse\"|path: \"${WAREHOUSE_DIR}\"|g" "${SCRIPT_DIR}/server.yaml"
     sed -i "s|port: 5000|port: ${SERVER_PORT}|g" "${SCRIPT_DIR}/server.yaml"
     chown "${APP_USER}:${APP_GROUP}" "${SCRIPT_DIR}/server.yaml"
     log_success "Generated customized server.yaml"
@@ -401,6 +490,11 @@ PG_PORT=5432
 PG_DBNAME=${DB_NAME}
 PG_USER=${DB_USER}
 PG_PASSWORD=
+PG_NETWORK_MODE=${PG_NETWORK_MODE}
+PG_SSLMODE=prefer
+PG_SSLROOTCERT=
+PG_SSLCERT=
+PG_SSLKEY=
 SERVER_HOST=${SERVER_HOST}
 SERVER_PORT=${SERVER_PORT}
 SECRET_KEY=${RANDOM_KEY}
@@ -443,9 +537,9 @@ WantedBy=multi-user.target
 EOF
 
     systemctl daemon-reload
-    systemctl enable aisrv.service
+    systemctl disable aisrv.service >/dev/null 2>&1 || true
     systemctl restart aisrv.service
-    log_success "aisrv.service installed, enabled, and started."
+    log_success "aisrv.service installed and started (disabled on boot by default)."
 
     # ==============================================================================
     # Step 8: Service Health Check Verification
@@ -517,12 +611,15 @@ echo -e "${C_RESET}"
 echo -e "Web Analytics Console   : ${C_BOLD}http://${PRIMARY_IP}:${SERVER_PORT}/${C_RESET}"
 echo -e "REST API Manifest       : ${C_BOLD}http://${PRIMARY_IP}:${SERVER_PORT}/manifest${C_RESET}"
 echo -e "OpenAPI 3.0 JSON Spec   : ${C_BOLD}http://${PRIMARY_IP}:${SERVER_PORT}/openapi.json${C_RESET}"
-echo -e "Parquet Lake Directory  : ${C_BOLD}${DUCKLAKE_DIR}${C_RESET}"
-echo -e "Raw Warehouse Directory : ${C_BOLD}${WAREHOUSE_DIR}${C_RESET}"
+echo -e "Silver Lake Directory   : ${C_BOLD}${DUCKLAKE_SILVER_DIR}${C_RESET}"
+echo -e "Gold Lake Directory     : ${C_BOLD}${DUCKLAKE_GOLD_DIR}${C_RESET}"
+echo -e "Bronze Raw Warehouse    : ${C_BOLD}${WAREHOUSE_DIR}${C_RESET}"
 echo ""
 echo -e "Service Management Commands:"
 echo -e "  sudo systemctl status aisrv"
+echo -e "  sudo systemctl start aisrv"
 echo -e "  sudo systemctl restart aisrv"
+echo -e "  sudo systemctl enable aisrv     # optional: enable auto-start on boot"
 echo -e "  journalctl -u aisrv -f"
 echo ""
 echo -e "Example analytical query:"

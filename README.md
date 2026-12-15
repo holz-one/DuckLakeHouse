@@ -34,24 +34,24 @@ Combines an embedded **DuckDB** analytical query engine with **PostgreSQL 16** m
                                                      |
                                    +-----------------+-----------------+
                                    |                                   |
-                             DuckDB Engine                    PostgreSQL 16
-                             (Analytical)                      (Metadata)
+                             DuckDB (>=2.0)                   PostgreSQL 16
+                         (ducklake + postgres)            (Isolated Schemas)
                                    |                                   |
-                    +--------------+--------------+             ducklake_projects
-                    |                             |             ducklake_tables
-             /srv/DuckLake                 /srv/Warehouse       ducklake_raw_files
-            (*.parquet lake)              (Raw CSV/JSON/DB)     ai_models
-            ├── default/                  ├── default/          ai_chat_logs
-            ├── iot_telemetry/            ├── configs/          ducklake_queries
-            └── <project_id>/             └── <project_id>/
+             +---------------------+---------------------+             ├── ducklake_silver (Native DuckLake)
+             |                     |                     |             ├── ducklake_gold   (Native DuckLake)
+      /srv/DuckLakeSilver   /srv/DuckLakeGold    /srv/Warehouse        ├── warehouse (sources, raw_files, projects)
+       (Silver Parquet)      (Gold Parquet)       (Bronze Raw)         ├── ai        (models, chat_logs)
+       ├── main/             ├── main/           ├── default/app/      └── ca        (local_ca_*, enrolled_apps)
+       └── <project>/        └── <project>/      ├── cluster/<proj>/
+                                                 └── usb3/tvshows/
 ```
 
-### Core Capabilities:
-1. **DuckLake Engine (`DuckDB`):** Analytical query processor executing across Parquet files and raw warehouse files with vectorization and ZSTD compression.
-2. **Metadata Store (`PostgreSQL 16`):** Central catalog holding table schemas, dataset inventory, project partitions, AI model registry, query telemetry, and chat interaction logs.
-3. **Parquet Lake (`/srv/DuckLake`):** Storage for optimized, compressed columnar Parquet datasets.
-4. **Authoritative Raw Warehouse (`/srv/Warehouse`):** Sole physical ingestion zone for CSV, TSV, JSON, SQLite, and Excel files (no symlinks, correct spelling).
-5. **Dedicated Project Partitions (`/projects`):** Isolated storage zones (`/srv/DuckLake/<project>` and `/srv/Warehouse/<project>`) for external applications to archive their structured data and raw logs.
+### Core Capabilities (Medallion Architecture):
+1. **Native DuckLake Engine (`DuckDB >= 2.0.0`):** Analytical query processor using official `ducklake` + `postgres` extensions with immutable Parquet, deletion vectors, and native data inlining.
+2. **Metadata Store (`PostgreSQL 16`):** Isolated schemas for Silver (`ducklake_silver`), Gold (`ducklake_gold`), Bronze inventory (`warehouse`), AI registry (`ai`), and Certificate Manager (`ca`).
+3. **Silver & Gold Lakes (`/srv/DuckLakeSilver`, `/srv/DuckLakeGold`):** Managed exclusively via DuckDB SQL (`DATA_PATH` persisted in `ducklake_metadata` so re-`ATTACH` requires only `META_SCHEMA`).
+4. **Multi-Drive Bronze Warehouse (`/srv/Warehouse`):** Raw ingestion zone supporting local folders plus mounted/symlinked SSD and USB drives (`/srv/Warehouse/default/<app>`, `/srv/Warehouse/cluster/<project>`, `/srv/Warehouse/usb3/tvshows`).
+5. **Dedicated Project Schemas (`/projects`):** Projects map to DuckLake schemas (`silver.<project>`, `gold.<project>`) and Bronze folders (`/srv/Warehouse/default/<project>`).
 6. **Local AI Engine (`onnxruntime-genai`):** OpenAI-compatible chat completions (`/v1/chat/completions`) and model registry for quantized local models (Qwen2, Llama, MiniCPM). Gated to `10.0.2.0/24`.
 7. **Web Management Console:** Unified web interface for managing projects, executing SQL queries, inspecting tables/files, testing AI models, toggling AI/Adminer memory, and configuring server parameters.
 8. **Self-Discovery Manifest (`/manifest`):** Real-time service manifest and OpenAI-compatible tool schemas for local LLMs and agent frameworks.
@@ -87,8 +87,8 @@ sudo ./install.sh
 # Custom user and database:
 sudo ./install.sh --user myuser --db-name mydb
 
-# Custom port & storage paths:
-sudo ./install.sh --port 8000 --ducklake-dir /mnt/nvme/DuckLake --warehouse-dir /mnt/nvme/Warehouse
+# Custom port & Medallion storage paths:
+sudo ./install.sh --port 8000 --ducklake-silver-dir /mnt/nvme/DuckLakeSilver --ducklake-gold-dir /mnt/nvme/DuckLakeGold --warehouse-dir /mnt/nvme/Warehouse
 
 # Setup environment without creating systemd service:
 sudo ./install.sh --no-service
@@ -271,14 +271,17 @@ curl -X PUT "http://192.168.18.15:5000/projects/iot_sensors/files/sensor_dump.ta
   -F "file=@sensor_dump.tar.gz"
 ```
 
-#### 3. Direct DuckDB Attachment (`ATTACH`, Local on RV2)
-Per O'Reilly *DuckLake: The Definitive Guide* (Chapters 2 & 3), run locally on the RV2 board (PostgreSQL is restricted to local DuckLake access with no network exposure):
+#### 3. Direct DuckDB Attachment (`ATTACH`, without specifying `DATA_PATH`)
+Because `DATA_PATH` is persisted in PostgreSQL (`ducklake_silver.ducklake_metadata` and `ducklake_gold.ducklake_metadata`), subsequent `ATTACH` statements omit `DATA_PATH`:
 ```sql
--- Connect DuckDB locally on the RV2 to the PostgreSQL metadata catalog and Parquet data files:
-ATTACH 'ducklake:postgres:dbname=orangepi host=localhost' AS iot_sensors
-  (DATA_PATH '/srv/DuckLake/iot_sensors');
+LOAD ducklake;
+LOAD postgres;
 
-SELECT * FROM iot_sensors.readings WHERE temp > 23.0 LIMIT 10;
+-- Trusted network mode (or add sslmode=verify-full sslrootcert=... when mTLS is enabled):
+ATTACH 'ducklake:postgres:dbname=orangepi host=10.0.2.1' AS silver (META_SCHEMA 'ducklake_silver');
+ATTACH 'ducklake:postgres:dbname=orangepi host=10.0.2.1' AS gold   (META_SCHEMA 'ducklake_gold');
+
+SELECT * FROM silver.iot_sensors.readings WHERE temp > 23.0 LIMIT 10;
 ```
 
 ---

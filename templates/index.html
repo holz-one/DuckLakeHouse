@@ -67,6 +67,7 @@
         }
         .tab-btn:hover { color: var(--text-heading); }
         .tab-btn.active { color: var(--accent-blue); border-bottom-color: var(--accent-blue); font-weight: 600; }
+        .local-ca-preset-btn.active { border-color: var(--accent-blue); background: rgba(88, 166, 255, 0.16); color: #f0f6fc; font-weight: 600; }
 
         .tab-content { display: none; }
         .tab-content.active { display: block; }
@@ -401,6 +402,7 @@
             <button class="tab-btn" onclick="switchTab('warehouse-tab')">📦 Warehouse</button>
             <button class="tab-btn" onclick="switchTab('import-tab')">📥 Import</button>
             <button class="tab-btn" onclick="switchTab('ai-tab')">🍊🥧 AI</button>
+            <button class="tab-btn" onclick="switchTab('local-ca-tab')">🔏 Local CA</button>
             <button class="tab-btn" onclick="switchTab('config-tab')">⚙️ Settings</button>
             <button class="tab-btn" onclick="switchTab('manifest-tab')">📜 Manifest</button>
             <button class="tab-btn" onclick="switchTab('status-tab')">📊 Status</button>
@@ -420,7 +422,7 @@
                 </div>
                 <p style="font-size: 0.86rem; color: #8b949e; margin-bottom: 14px;">
                     Register dedicated project partitions for your applications (e.g. <code>iot_telemetry</code>, <code>ecommerce</code>, <code>analytics</code>).
-                    Each project gets isolated storage zones in <code>/srv/DuckLake/&lt;project&gt;/</code> (columnar Parquet) and <code>/srv/Warehouse/&lt;project&gt;/</code> (raw files).
+                    Each project gets isolated schemas in DuckLake Silver/Gold (<code>/srv/DuckLakeSilver/&lt;project&gt;/</code> &amp; <code>/srv/DuckLakeGold/&lt;project&gt;/</code>) and Bronze storage in <code>/srv/Warehouse/&lt;mount&gt;/&lt;project&gt;/</code>.
                 </p>
 
                 <div id="projectsListContainer" class="project-grid">
@@ -447,7 +449,7 @@
                 </div>
 
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; flex-wrap: wrap; gap: 10px;">
-                    <h3 style="font-size: 0.95rem; color: var(--accent-blue); margin: 0;">DuckLake Parquet Tables (/srv/DuckLake)</h3>
+                    <h3 style="font-size: 0.95rem; color: var(--accent-blue); margin: 0;">DuckLake Silver &amp; Gold Tables (/srv/DuckLakeSilver, /srv/DuckLakeGold)</h3>
                     <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
                         <input type="text" id="parquetSearchInput" class="form-input" style="padding: 4px 10px; font-size: 0.8rem; width: 220px;" placeholder="🔍 Filter tables (name, path)..." oninput="renderParquetTables()">
                         <select id="parquetProjectSelect" class="form-input" style="padding: 4px 8px; font-size: 0.8rem; width: 190px;" onchange="renderParquetTables()">
@@ -571,7 +573,7 @@
                     <!-- 1. Upload to DuckLake -->
                     <div class="ingest-card">
                         <h4>🦆 Ingest to DuckLake</h4>
-                        <p>Upload CSV, JSON, or Parquet file directly into /srv/DuckLake (auto-converts with ZSTD compression).</p>
+                        <p>Upload CSV, JSON, or Parquet file directly into DuckLake Silver (/srv/DuckLakeSilver via DuckDB SQL).</p>
                         <input type="file" id="ducklakeFileInput" class="form-input" accept=".parquet,.pq,.csv,.tsv,.json,.jsonl">
                         <input type="text" id="ducklakeTableInput" class="form-input" placeholder="Custom table name (optional)">
                         <select id="ducklakeProjectSelect" class="form-input">
@@ -799,6 +801,161 @@
         </div>
 
         <!-- ============================================================== -->
+        <!-- TAB: Local Internal CA                                         -->
+        <!-- ============================================================== -->
+        <div id="local-ca-tab" class="tab-content">
+            <div class="panel">
+                <div class="panel-header">
+                    <h2>🔏 Local Internal CA (Private Signing Authority)</h2>
+                    <div class="btn-group">
+                        <button class="btn" onclick="fetchLocalCaStatus()">🔄 Refresh</button>
+                        <a href="/local-ca/ca.crt" class="btn" style="text-decoration:none;">⬇ Download ca.crt</a>
+                        <button class="btn" onclick="copyLocalCaRootInstallCmd()">📜 Copy curl | bash (CA Trust)</button>
+                        <button class="btn btn-primary" onclick="openInitLocalCaModal()">🛡️ Initialize / Rotate Root CA</button>
+                    </div>
+                </div>
+                <div style="padding:10px 14px; border-radius:6px; background:rgba(88,166,255,0.08); border:1px solid rgba(88,166,255,0.28); font-size:0.84rem; color:#c9d1d9; margin-bottom:12px;">
+                    <b>Let's Encrypt vs. Local CA:</b> Public HTTPS certificates (<code>*.lab...</code> under <b>⚙️ Settings</b>) come from Let's Encrypt and only identify servers. Let's Encrypt never provides a signing CA key — this separate <b>Local CA</b> signs private certificates for <b>PostgreSQL TLS &amp; cert auth</b>, <b>service-to-service App mTLS</b>, <b>browser <code>.p12</code> auth</b>, and <b>internal LAN IPs</b>.
+                </div>
+                <div id="localCaStatusBar" style="padding: 10px 14px; border-radius: 6px; background: #0d1117; border: 1px solid var(--border-color); font-size: 0.84rem; color: #c9d1d9;">
+                    Loading Local CA status...
+                </div>
+                <div id="localCaCidrWarn" style="display:none; margin-top:10px; padding:10px 14px; border-radius:6px; background:rgba(210,153,34,0.12); border:1px solid rgba(210,153,34,0.4); font-size:0.83rem; color:#e3b341; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+                    <span id="localCaCidrWarnText"></span>
+                    <button class="btn btn-primary" style="padding:4px 10px; font-size:0.78rem;" onclick="allowClientSubnetInCidrs()">➕ Allow My Subnet</button>
+                </div>
+            </div>
+
+            <!-- Simplified Key & Certificate Generator -->
+            <div class="panel">
+                <div class="panel-header">
+                    <h2>🔑 Issue Local CA Key &amp; Certificate</h2>
+                </div>
+                <div class="btn-group" style="margin-bottom: 14px;">
+                    <button class="btn local-ca-preset-btn active" data-preset="postgres-client" onclick="selectLocalCaPreset('postgres-client', this)">🐘 Postgres Client Auth</button>
+                    <button class="btn local-ca-preset-btn" data-preset="postgres-server" onclick="selectLocalCaPreset('postgres-server', this)">🗄️ Postgres Server TLS</button>
+                    <button class="btn local-ca-preset-btn" data-preset="app-auth" onclick="selectLocalCaPreset('app-auth', this)">🔐 App / Service mTLS</button>
+                    <button class="btn local-ca-preset-btn" data-preset="browser-client" onclick="selectLocalCaPreset('browser-client', this)">🌐 Browser Client (.p12)</button>
+                    <button class="btn local-ca-preset-btn" data-preset="internal-server" onclick="selectLocalCaPreset('internal-server', this)">🖥️ Internal Server TLS</button>
+                </div>
+
+                <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap:12px;">
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label class="form-label">Key / Cert Name (slug)</label>
+                        <input type="text" id="localCertName" class="form-input" placeholder="e.g. pg-client-orangepi" oninput="syncLocalCaDirFromName()">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label class="form-label" id="localCertCnLabel">Common Name (PostgreSQL Role / User)</label>
+                        <input type="text" id="localCertCn" class="form-input" placeholder="e.g. orangepi" oninput="refreshLocalCaSnippets()">
+                    </div>
+                    <div class="form-group" id="localCertSansGroup" style="margin-bottom:0; display:none;">
+                        <label class="form-label">SANs (Hosts / IPs, comma-separated)</label>
+                        <input type="text" id="localCertSans" class="form-input" placeholder="e.g. localhost, 127.0.0.1, 10.0.2.1">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label class="form-label">Client Target Directory</label>
+                        <input type="text" id="localCertInstallDir" class="form-input" style="font-family:monospace;" value="~/.postgresql" oninput="this.dataset.manual='1'; refreshLocalCaSnippets();">
+                    </div>
+                    <div class="form-group" id="localCertP12Group" style="margin-bottom:0; display:none;">
+                        <label class="form-label">.p12 Import Passphrase (optional)</label>
+                        <input type="password" id="localCertP12Pass" class="form-input" placeholder="Leave blank for empty password">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label class="form-label">Key Type &amp; Validity (Days)</label>
+                        <div style="display:flex; gap:8px;">
+                            <select id="localCertKeyType" class="form-input">
+                                <option value="ecdsa-p256" selected>ECDSA P-256 (Fast)</option>
+                                <option value="rsa-2048">RSA 2048</option>
+                                <option value="rsa-4096">RSA 4096</option>
+                            </select>
+                            <input type="number" id="localCertDays" class="form-input" style="width:95px;" value="825" min="1" max="3650">
+                        </div>
+                    </div>
+                </div>
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-top:14px;">
+                    <span id="localCertPresetHint" style="font-size:0.8rem; color:#8b949e;">
+                        PostgreSQL <code>cert</code> auth matches the certificate CN directly to the PostgreSQL username.
+                    </span>
+                    <button class="btn btn-primary" onclick="issueLocalCaCert()">🔏 Issue Key &amp; Certificate</button>
+                </div>
+            </div>
+
+            <!-- Issued Local CA Certificates Table -->
+            <div class="panel">
+                <div class="panel-header">
+                    <h2>📜 Issued Local CA Certificates</h2>
+                </div>
+                <div class="table-responsive">
+                    <table class="data-table">
+                        <thead>
+                            <tr>
+                                <th>Name &amp; Identity (CN)</th>
+                                <th>Profile</th>
+                                <th>SANs / Target Dir</th>
+                                <th>Expires &amp; Status</th>
+                                <th>Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody id="localCaCertsBody">
+                            <tr><td colspan="5" style="color:#8b949e;">Loading issued certificates...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <!-- Integration Code Snippets & curl | bash Client Installer -->
+            <div class="panel">
+                <div class="panel-header">
+                    <h2>💻 Integration Snippets &amp; <code>curl | bash</code> Client Installer</h2>
+                    <span style="font-size:0.8rem; color:#8b949e;">Click <b>💻 Snippets</b> on any cert row above to customize paths &amp; CN</span>
+                </div>
+                <div class="tabs" style="margin-bottom:12px;">
+                    <button id="btnLocalSnippetCurl" class="tab-btn active local-ca-snippet-btn" onclick="switchLocalCaSnippetTab('local-snippet-curl', this)">💻 curl | bash Client</button>
+                    <button id="btnLocalSnippetPgSrv" class="tab-btn local-ca-snippet-btn" onclick="switchLocalCaSnippetTab('local-snippet-pg-server', this)">🐘 Postgres Server &amp; pg_hba</button>
+                    <button id="btnLocalSnippetDuckPg" class="tab-btn local-ca-snippet-btn" onclick="switchLocalCaSnippetTab('local-snippet-duckdb-pg', this)">🦆 DuckDB / psql Client</button>
+                    <button id="btnLocalSnippetPyAuth" class="tab-btn local-ca-snippet-btn" onclick="switchLocalCaSnippetTab('local-snippet-python-mtls', this)">🐍 Python / Flask mTLS</button>
+                    <button id="btnLocalSnippetCaddy" class="tab-btn local-ca-snippet-btn" onclick="switchLocalCaSnippetTab('local-snippet-caddy-mtls', this)">🛡️ Caddy Browser mTLS</button>
+                </div>
+
+                <div id="local-snippet-curl" class="local-ca-snippet-content">
+                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                        <span style="font-size:0.82rem; color:#8b949e;">One-liner to install Local Root CA (<code>ca.crt</code>) into <code>~/.ssl/local-ca</code> or tokenized cert bundle:</span>
+                        <button class="btn" style="padding:3px 10px; font-size:0.76rem;" onclick="copyCodeBlock('localSnippetCurlCode')">📋 Copy</button>
+                    </div>
+                    <pre id="localSnippetCurlCode" class="code-block"></pre>
+                </div>
+                <div id="local-snippet-pg-server" class="local-ca-snippet-content" style="display:none;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                        <span style="font-size:0.82rem; color:#8b949e;">Enable PostgreSQL server TLS and passwordless <code>cert</code> public-key client authentication:</span>
+                        <button class="btn" style="padding:3px 10px; font-size:0.76rem;" onclick="copyCodeBlock('localSnippetPgServerCode')">📋 Copy</button>
+                    </div>
+                    <pre id="localSnippetPgServerCode" class="code-block"></pre>
+                </div>
+                <div id="local-snippet-duckdb-pg" class="local-ca-snippet-content" style="display:none;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                        <span style="font-size:0.82rem; color:#8b949e;">Connect with <code>psql</code>, <code>psycopg</code>, or DuckDB <code>postgres</code> extension using Local CA client cert auth:</span>
+                        <button class="btn" style="padding:3px 10px; font-size:0.76rem;" onclick="copyCodeBlock('localSnippetDuckPgCode')">📋 Copy</button>
+                    </div>
+                    <pre id="localSnippetDuckPgCode" class="code-block"></pre>
+                </div>
+                <div id="local-snippet-python-mtls" class="local-ca-snippet-content" style="display:none;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                        <span style="font-size:0.82rem; color:#8b949e;">Mutual TLS (mTLS) between Python / Flask / Requests services using <code>~/.ssl/</code>:</span>
+                        <button class="btn" style="padding:3px 10px; font-size:0.76rem;" onclick="copyCodeBlock('localSnippetPythonCode')">📋 Copy</button>
+                    </div>
+                    <pre id="localSnippetPythonCode" class="code-block"></pre>
+                </div>
+                <div id="local-snippet-caddy-mtls" class="local-ca-snippet-content" style="display:none;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                        <span style="font-size:0.82rem; color:#8b949e;">Keep Let's Encrypt HTTPS for browsers while requiring a Local CA <code>.p12</code> client cert in Caddy:</span>
+                        <button class="btn" style="padding:3px 10px; font-size:0.76rem;" onclick="copyCodeBlock('localSnippetCaddyCode')">📋 Copy</button>
+                    </div>
+                    <pre id="localSnippetCaddyCode" class="code-block"></pre>
+                </div>
+            </div>
+        </div>
+
+        <!-- ============================================================== -->
         <!-- TAB 5: LLM & Agent Manifest (Self-Discovery)                  -->
         <!-- ============================================================== -->
         <div id="manifest-tab" class="tab-content">
@@ -894,7 +1051,7 @@
                 <button class="modal-close" onclick="closeModal('createProjectModal')">&times;</button>
             </div>
             <p style="font-size:0.85rem; color:#8b949e;">
-                This initializes dedicated subdirectories in <code>/srv/DuckLake/&lt;project_id&gt;</code> and <code>/srv/Warehouse/&lt;project_id&gt;</code> and registers the project in PostgreSQL.
+                This initializes dedicated project schemas in Silver/Gold DuckLake and Bronze <code>/srv/Warehouse/default/&lt;project_id&gt;</code>, and registers the project in PostgreSQL.
             </p>
             <div class="form-group">
                 <label class="form-label">Project Identifier (Slug)</label>
@@ -1122,8 +1279,8 @@
             <div class="btn-group" style="justify-content: space-between;">
                 <div class="btn-group">
                     <button class="btn" onclick="setQuery('SHOW TABLES;')">Show Tables</button>
-                    <button class="btn" onclick="setQuery('SELECT * FROM ducklake_tables;')">Metadata Catalog</button>
-                    <button class="btn" onclick="setQuery('SELECT * FROM ducklake_raw_files LIMIT 50;')">Warehouse Files</button>
+                    <button class="btn" onclick="setQuery('SELECT database_name, schema_name, table_name FROM duckdb_tables();')">DuckLake Catalog</button>
+                    <button class="btn" onclick="setQuery('FROM silver.snapshots();')">Silver Snapshots</button>
                 </div>
                 <button class="btn btn-primary" onclick="runQuery()">▶ Run SQL Query</button>
             </div>
@@ -1416,6 +1573,58 @@
         </div>
     </div>
 
+    <!-- 12. Initialize / Rotate Local CA Modal -->
+    <div id="initLocalCaModal" class="modal-backdrop">
+        <div class="modal-box" style="max-width: 560px;">
+            <div class="modal-header">
+                <h3>🛡️ Initialize / Rotate Local Root CA</h3>
+                <button class="modal-close" onclick="closeModal('initLocalCaModal')">&times;</button>
+            </div>
+            <div class="form-group">
+                <label class="form-label">Root CA Common Name (CN)</label>
+                <input type="text" id="initLocalCaCn" class="form-input" placeholder="e.g. lab.holz.one Local Root CA">
+            </div>
+            <div class="config-grid">
+                <div class="form-group" style="margin-bottom:0;">
+                    <label class="form-label">CA Key Algorithm</label>
+                    <select id="initLocalCaKeyType" class="form-input">
+                        <option value="ecdsa-p256" selected>ECDSA P-256</option>
+                        <option value="rsa-4096">RSA 4096</option>
+                    </select>
+                </div>
+                <div class="form-group" style="margin-bottom:0;">
+                    <label class="form-label">Root Validity (Days)</label>
+                    <input type="number" id="initLocalCaDays" class="form-input" value="3650" min="30" max="7300">
+                </div>
+            </div>
+            <div class="form-group" style="margin-top:10px;">
+                <label style="font-size:0.82rem; color:#e3b341; display:flex; align-items:center; gap:8px;">
+                    <input type="checkbox" id="initLocalCaForce"> Force recreate (replaces existing Root CA; existing client certs must be re-issued)
+                </label>
+            </div>
+            <div class="btn-group" style="justify-content:flex-end;">
+                <button class="btn" onclick="closeModal('initLocalCaModal')">Cancel</button>
+                <button class="btn btn-primary" onclick="submitInitLocalCa()">🛡️ Initialize Local CA</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 13. Local CA curl | bash Install Command Modal -->
+    <div id="localCaInstallModal" class="modal-backdrop">
+        <div class="modal-box" style="max-width: 780px;">
+            <div class="modal-header">
+                <h3>⚡ Client Install Command (<code>curl | bash</code>): <span id="localCaInstallTitle" style="color:var(--accent-blue)"></span></h3>
+                <button class="modal-close" onclick="closeModal('localCaInstallModal')">&times;</button>
+            </div>
+            <p style="font-size:0.83rem; color:#8b949e;" id="localCaInstallDesc"></p>
+            <pre id="localCaInstallCmd" class="code-block" style="white-space: pre-wrap; word-break: break-all;"></pre>
+            <div class="btn-group" style="justify-content:flex-end;">
+                <button class="btn btn-primary" onclick="copyCodeBlock('localCaInstallCmd')">📋 Copy Install Command</button>
+                <button class="btn" onclick="closeModal('localCaInstallModal')">Close</button>
+            </div>
+        </div>
+    </div>
+
     <script>
         let cachedManifest = null;
         let cachedConfig = null;
@@ -1448,6 +1657,7 @@
             }
             if (tabId === 'projects-tab') fetchProjects();
             if (tabId === 'ai-tab') fetchAiModels();
+            if (tabId === 'local-ca-tab') fetchLocalCaStatus();
         }
 
         function openModal(id) {
@@ -1532,8 +1742,9 @@
                             <span class="project-stat-pill">💾 <b>${(p.total_bytes / (1024 * 1024)).toFixed(2)} MB</b> total</span>
                         </div>
                         <div class="project-paths-box">
-                            <div><b>Lake:</b> /srv/DuckLake/${!isDefault ? p.project_id : ''}</div>
-                            <div><b>Warehouse:</b> /srv/Warehouse/${!isDefault ? p.project_id : ''}</div>
+                            <div><b>Silver:</b> ${escapeHtml(p.silver_dir || ('/srv/DuckLakeSilver/' + (isDefault ? 'main' : p.project_id)))}</div>
+                            <div><b>Gold:</b> ${escapeHtml(p.gold_dir || ('/srv/DuckLakeGold/' + (isDefault ? 'main' : p.project_id)))}</div>
+                            <div><b>Bronze:</b> ${escapeHtml(p.warehouse_dir || ('/srv/Warehouse/default/' + p.project_id))}</div>
                         </div>
                         <div class="btn-group" style="margin-top:auto;">
                             <button class="btn btn-primary" style="font-size:0.8rem; padding:5px 10px;" onclick="openArchiveModal('${p.project_id}', '${escapeHtml(p.display_name)}')">📤 Archive Data</button>
@@ -1590,7 +1801,7 @@
         }
 
         async function deleteProject(pid) {
-            if (!confirm(`Are you sure you want to delete project '${pid}'?\nFiles in /srv/DuckLake and /srv/Warehouse will be unassigned to default.`)) return;
+            if (!confirm(`Are you sure you want to delete project '${pid}'?\nBronze files in /srv/Warehouse will be unassigned to default.`)) return;
             try {
                 const res = await fetch(`/projects/${pid}`, { method: 'DELETE' });
                 const data = await res.json();
@@ -1773,15 +1984,15 @@ print("Upload result:", res.json())`;
   -H "Content-Type: application/json" \\
   -d '{"query": "SELECT * FROM <table_name> LIMIT 10;"}'`;
 
-            // 4. DuckDB Direct ATTACH
+            // 4. DuckDB Direct ATTACH (DATA_PATH is loaded automatically from PostgreSQL ducklake_metadata)
+            const schemaName = pid === 'default' ? 'main' : pid;
             document.getElementById('snippetDuckdbDirect').textContent = 
-`-- Local DuckDB Lakehouse Attachment (run on Orange Pi RV2 board; PostgreSQL has no network access)
--- External apps on other machines should use the Python SDK or REST API above.
-ATTACH 'ducklake:postgres:dbname=orangepi host=localhost' AS ${pid}
-  (DATA_PATH '/srv/DuckLake/${pid}');
+`-- Native DuckDB Lakehouse Attachment (DATA_PATH is stored in ducklake_silver/ducklake_gold metadata)
+ATTACH 'ducklake:postgres:dbname=orangepi host=10.0.2.1' AS silver (META_SCHEMA 'ducklake_silver');
+ATTACH 'ducklake:postgres:dbname=orangepi host=10.0.2.1' AS gold   (META_SCHEMA 'ducklake_gold');
 
 -- Run analytics with partition pruning & projection pushdown:
-SELECT * FROM ${pid}.<table_name> LIMIT 10;`;
+SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
 
             // Reset to SDK tab by default
             switchSnippetTab('snippet-tab-python-sdk', document.getElementById('btnSnippetSdk'));
@@ -2009,7 +2220,7 @@ SELECT * FROM ${pid}.<table_name> LIMIT 10;`;
                     document.getElementById('cfgAiRepPenalty').value = c.ai.repetition_penalty || 1.1;
 
                     document.getElementById('cfgMaxUpload').value = c.storage.max_upload_size_mb || 250;
-                    document.getElementById('cfgDucklakePath').value = c.storage.ducklake_dir || '/srv/DuckLake';
+                    document.getElementById('cfgDucklakePath').value = c.storage.ducklake_silver_dir || c.storage.ducklake_dir || '/srv/DuckLakeSilver';
                     document.getElementById('cfgWarehousePath').value = c.storage.warehouse_dir || '/srv/Warehouse';
                 }
             } catch (err) {
@@ -2642,8 +2853,8 @@ SELECT * FROM ${pid}.<table_name> LIMIT 10;`;
                         <td>${((t.file_size_bytes || 0) / 1024).toFixed(1)} KB</td>
                         <td style="font-family:monospace; font-size:0.75rem;">${escapeHtml(t.source_path)}</td>
                         <td>
-                            <button class="btn" style="padding:2px 8px; font-size:0.75rem;" onclick="setQuery('SELECT * FROM \\'${t.table_name}\\' LIMIT 10;')">Query</button>
-                            <a href="/ducklake/tables/${encodeURIComponent(t.table_name)}/download" class="btn" style="padding:2px 8px; font-size:0.75rem; text-decoration:none;">Download</a>
+                            <button class="btn" style="padding:2px 8px; font-size:0.75rem;" onclick="setQuery('SELECT * FROM ${t.full_name || t.table_name} LIMIT 10;')">Query</button>
+                            <a href="/ducklake/tables/${encodeURIComponent(t.table_name)}/download?project_id=${encodeURIComponent(t.project_id || 'default')}&tier=${encodeURIComponent(t.tier || 'silver')}" class="btn" style="padding:2px 8px; font-size:0.75rem; text-decoration:none;">Download</a>
                         </td>
                     `;
                     pBody.appendChild(tr);
@@ -2651,7 +2862,7 @@ SELECT * FROM ${pid}.<table_name> LIMIT 10;`;
             } else {
                 pBody.innerHTML = cachedParquetTables.length > 0
                     ? '<tr><td colspan="7" style="color:#8b949e;">No Parquet tables match the selected project or search filter.</td></tr>'
-                    : '<tr><td colspan="7" style="color:#8b949e;">No Parquet tables in /srv/DuckLake yet.</td></tr>';
+                    : '<tr><td colspan="7" style="color:#8b949e;">No Parquet tables in /srv/DuckLakeSilver or /srv/DuckLakeGold yet.</td></tr>';
             }
         }
 
@@ -2926,7 +3137,7 @@ SELECT * FROM ${pid}.<table_name> LIMIT 10;`;
         }
 
         async function convertToParquet(filename) {
-            if (!confirm(`Convert raw file '${filename}' to high-speed Parquet in /srv/DuckLake?`)) return;
+            if (!confirm(`Ingest Bronze raw file '${filename}' into DuckLake Silver (/srv/DuckLakeSilver) via DuckDB SQL?`)) return;
             try {
                 const res = await fetch('/ducklake/convert', {
                     method: 'POST',
@@ -3360,6 +3571,436 @@ SELECT * FROM ${pid}.<table_name> LIMIT 10;`;
             } catch (e) {
                 alert("Failed to toggle Remote AI setting: " + e.message);
             }
+        }
+
+        // ==================== Local Internal CA Tab ====================
+        let cachedLocalCaStatus = null;
+        let cachedLocalCaCerts = [];
+        let activeLocalCaPreset = 'postgres-client';
+        let selectedSnippetCert = null;
+
+        async function fetchLocalCaStatus() {
+            try {
+                const res = await fetch('/local-ca/status');
+                const data = await res.json();
+                if (data.status !== 'success') return;
+                cachedLocalCaStatus = data;
+                cachedLocalCaCerts = data.certs || [];
+                const ca = data.ca || {};
+
+                const bar = document.getElementById('localCaStatusBar');
+                if (bar) {
+                    if (ca.initialized) {
+                        bar.innerHTML = `
+                            <span class="badge badge-green">✓ Local Root CA Active</span>
+                            &nbsp; <b>Subject:</b> <code>${escapeHtml(ca.subject || '')}</code>
+                            &nbsp;&bull;&nbsp; <b>Expires:</b> ${escapeHtml(ca.not_after || '')}
+                            &nbsp;&bull;&nbsp; <b>Issued Certs:</b> ${cachedLocalCaCerts.filter(c => !c.revoked).length} active
+                            <div style="font-size:0.75rem; color:#8b949e; margin-top:4px;">
+                                <b>CA SHA-256:</b> <code>${escapeHtml(ca.sha256_fingerprint || '')}</code>
+                            </div>
+                        `;
+                    } else {
+                        bar.innerHTML = `
+                            <span class="badge badge-amber">⚠ Local Root CA Not Initialized Yet</span>
+                            &nbsp; Click <b>Initialize / Rotate Root CA</b> above (or issuing your first certificate below initializes it automatically).
+                        `;
+                    }
+                }
+
+                const warnEl = document.getElementById('localCaCidrWarn');
+                const warnTxt = document.getElementById('localCaCidrWarnText');
+                if (warnEl && warnTxt) {
+                    if (data.client_ip && data.client_ip_allowed === false) {
+                        const prefix = data.client_ip.includes('.') ? data.client_ip.split('.').slice(0, 3).join('.') + '.0/24' : data.client_ip;
+                        warnTxt.innerHTML = `Your browser IP (<code>${escapeHtml(data.client_ip)}</code>) is outside <code>certificates.allowed_cidrs</code>, so tokenized bundle downloads and <code>curl | bash</code> key installs from this subnet will return 403 until allowed.`;
+                        warnEl.style.display = 'flex';
+                        warnEl.dataset.subnet = prefix;
+                    } else {
+                        warnEl.style.display = 'none';
+                    }
+                }
+
+                const initCn = document.getElementById('initLocalCaCn');
+                if (initCn && !initCn.value) {
+                    initCn.value = `${data.base_domain || 'lab.holz.one'} Local Root CA`;
+                }
+
+                renderLocalCaCertsTable();
+                if (!document.getElementById('localCertName').value) {
+                    selectLocalCaPreset(activeLocalCaPreset, document.querySelector(`.local-ca-preset-btn[data-preset="${activeLocalCaPreset}"]`));
+                } else {
+                    refreshLocalCaSnippets();
+                }
+            } catch (err) {
+                console.error("Failed fetching Local CA status:", err);
+            }
+        }
+
+        async function allowClientSubnetInCidrs() {
+            const warnEl = document.getElementById('localCaCidrWarn');
+            const subnet = (warnEl && warnEl.dataset.subnet) || '';
+            if (!subnet) return;
+            const current = (cachedLocalCaStatus && cachedLocalCaStatus.allowed_cidrs) || [];
+            if (current.includes(subnet)) return;
+            const updated = [...current, subnet];
+            try {
+                const res = await fetch('/certs/config', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ allowed_cidrs: updated })
+                });
+                const data = await res.json();
+                if (data.status === 'success' || data.status === 'warning') {
+                    fetchLocalCaStatus();
+                    fetchCertStatus();
+                } else {
+                    alert("Failed to update allowed_cidrs: " + (data.error || 'Unknown error'));
+                }
+            } catch (err) {
+                alert("Failed to update allowed_cidrs: " + err.message);
+            }
+        }
+
+        function openInitLocalCaModal() {
+            const base = (cachedLocalCaStatus && cachedLocalCaStatus.base_domain) || cachedCertBaseDomain || 'lab.holz.one';
+            const cnEl = document.getElementById('initLocalCaCn');
+            if (cnEl && !cnEl.value) cnEl.value = `${base} Local Root CA`;
+            document.getElementById('initLocalCaForce').checked = false;
+            openModal('initLocalCaModal');
+        }
+
+        async function submitInitLocalCa() {
+            const payload = {
+                common_name: document.getElementById('initLocalCaCn').value.trim(),
+                key_type: document.getElementById('initLocalCaKeyType').value,
+                valid_days: parseInt(document.getElementById('initLocalCaDays').value) || 3650,
+                force: document.getElementById('initLocalCaForce').checked
+            };
+            if (payload.force && !confirm("Replace existing Local Root CA? Existing clients and Postgres servers will need updated certs.")) return;
+            try {
+                const res = await fetch('/local-ca/init', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                const data = await res.json();
+                if (data.status === 'success') {
+                    closeModal('initLocalCaModal');
+                    alert("✓ " + data.message);
+                    fetchLocalCaStatus();
+                } else {
+                    alert("Local CA initialization failed: " + (data.error || 'Unknown error'));
+                }
+            } catch (err) {
+                alert("Local CA init error: " + err.message);
+            }
+        }
+
+        function selectLocalCaPreset(preset, btn) {
+            activeLocalCaPreset = preset;
+            document.querySelectorAll('.local-ca-preset-btn').forEach(b => b.classList.remove('active'));
+            if (btn) btn.classList.add('active');
+
+            const base = (cachedLocalCaStatus && cachedLocalCaStatus.base_domain) || cachedCertBaseDomain || 'lab.holz.one';
+            const cnLabel = document.getElementById('localCertCnLabel');
+            const sansGroup = document.getElementById('localCertSansGroup');
+            const p12Group = document.getElementById('localCertP12Group');
+            const hint = document.getElementById('localCertPresetHint');
+            const nameEl = document.getElementById('localCertName');
+            const cnEl = document.getElementById('localCertCn');
+            const sansEl = document.getElementById('localCertSans');
+            const dirEl = document.getElementById('localCertInstallDir');
+            dirEl.dataset.manual = '';
+
+            if (preset === 'postgres-client') {
+                cnLabel.textContent = 'Common Name (PostgreSQL Username / Role)';
+                sansGroup.style.display = 'none';
+                p12Group.style.display = 'none';
+                nameEl.value = 'pg-client-orangepi';
+                cnEl.value = 'orangepi';
+                sansEl.value = '';
+                dirEl.value = '~/.postgresql';
+                hint.innerHTML = 'PostgreSQL <code>cert</code> authentication maps the certificate <b>CN</b> directly to the database role (e.g. <code>orangepi</code> or <code>ducklake</code>).';
+            } else if (preset === 'postgres-server') {
+                cnLabel.textContent = 'Common Name (PostgreSQL Host / FQDN)';
+                sansGroup.style.display = 'block';
+                p12Group.style.display = 'none';
+                nameEl.value = 'postgres-server';
+                cnEl.value = `postgres.${base}`;
+                sansEl.value = `localhost, 127.0.0.1, postgres.${base}, 10.0.2.1`;
+                dirEl.value = '~/.ssl/postgres-server';
+                hint.innerHTML = 'Used by PostgreSQL server (<code>ssl_cert_file</code> / <code>ssl_key_file</code>) to enable <code>verify-full</code> TLS verification.';
+            } else if (preset === 'app-auth') {
+                cnLabel.textContent = 'Common Name (App / Service Identity)';
+                sansGroup.style.display = 'block';
+                p12Group.style.display = 'none';
+                nameEl.value = 'service-mtls';
+                cnEl.value = `app.${base}`;
+                sansEl.value = `app.${base}, 127.0.0.1`;
+                dirEl.value = '~/.ssl/service-mtls';
+                hint.innerHTML = 'Dual <code>clientAuth + serverAuth</code> certificate for internal Flask/Gunicorn/Python service-to-service mTLS.';
+            } else if (preset === 'browser-client') {
+                cnLabel.textContent = 'Common Name (User / Device Identity)';
+                sansGroup.style.display = 'none';
+                p12Group.style.display = 'block';
+                nameEl.value = 'browser-admin';
+                cnEl.value = `admin@${base}`;
+                sansEl.value = '';
+                dirEl.value = '~/.ssl/browser-admin';
+                hint.innerHTML = 'Generates a PKCS#12 (<code>.p12</code>) certificate bundle to import into Firefox/Chrome/macOS for Caddy client-cert login.';
+            } else {
+                cnLabel.textContent = 'Common Name (Internal Hostname or IP)';
+                sansGroup.style.display = 'block';
+                p12Group.style.display = 'none';
+                nameEl.value = 'internal-node';
+                cnEl.value = 'node.internal';
+                sansEl.value = 'node.internal, 10.0.2.20';
+                dirEl.value = '~/.ssl/internal-node';
+                hint.innerHTML = 'Private server certificate signed by your Local CA (works with raw LAN IPs and private hostnames Let\'s Encrypt cannot sign).';
+            }
+            refreshLocalCaSnippets();
+        }
+
+        function syncLocalCaDirFromName() {
+            if (activeLocalCaPreset === 'postgres-client') return;
+            const dirEl = document.getElementById('localCertInstallDir');
+            if (dirEl.dataset.manual === '1') return;
+            const clean = document.getElementById('localCertName').value.trim().replace(/[^a-zA-Z0-9._-]+/g, '-') || 'app';
+            dirEl.value = `~/.ssl/${clean}`;
+            refreshLocalCaSnippets();
+        }
+
+        async function issueLocalCaCert() {
+            const payload = {
+                profile: activeLocalCaPreset,
+                name: document.getElementById('localCertName').value.trim(),
+                common_name: document.getElementById('localCertCn').value.trim(),
+                sans: document.getElementById('localCertSans').value.trim(),
+                install_dir: document.getElementById('localCertInstallDir').value.trim(),
+                key_type: document.getElementById('localCertKeyType').value,
+                valid_days: parseInt(document.getElementById('localCertDays').value) || 825,
+                p12_passphrase: document.getElementById('localCertP12Pass').value
+            };
+            if (!payload.name || !payload.common_name) {
+                alert("Please provide both Key/Cert Name and Common Name (CN).");
+                return;
+            }
+            try {
+                const res = await fetch('/local-ca/certs', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                const data = await res.json();
+                if (data.status === 'success') {
+                    selectedSnippetCert = data.cert;
+                    document.getElementById('localCertP12Pass').value = '';
+                    fetchLocalCaStatus();
+                    refreshLocalCaSnippets();
+                } else {
+                    alert("Certificate issuance error: " + (data.error || 'Unknown error'));
+                }
+            } catch (err) {
+                alert("Certificate issuance request failed: " + err.message);
+            }
+        }
+
+        function renderLocalCaCertsTable() {
+            const tbody = document.getElementById('localCaCertsBody');
+            if (!tbody) return;
+            if (!cachedLocalCaCerts.length) {
+                tbody.innerHTML = '<tr><td colspan="5" style="color:#8b949e;">No Local CA certificates issued yet. Choose a preset above and click <b>Issue Key &amp; Certificate</b>.</td></tr>';
+                return;
+            }
+            tbody.innerHTML = cachedLocalCaCerts.map(c => {
+                const sansStr = (c.sans || []).join(', ') || '—';
+                const statusBadge = c.revoked
+                    ? `<span class="badge badge-amber" style="color:#f85149;border-color:rgba(248,81,73,0.4);">Revoked</span>`
+                    : `<span class="badge badge-green">Active</span>`;
+                return `
+                    <tr>
+                        <td>
+                            <b>${escapeHtml(c.name)}</b>
+                            <div style="font-family:monospace; font-size:0.76rem; color:var(--accent-blue);">CN=${escapeHtml(c.common_name)}</div>
+                        </td>
+                        <td><span class="badge badge-purple">${escapeHtml(c.profile)}</span></td>
+                        <td style="font-size:0.76rem;">
+                            <div style="color:#c9d1d9;"><code>${escapeHtml(c.install_dir)}</code></div>
+                            <div style="color:#8b949e;">${escapeHtml(sansStr)}</div>
+                        </td>
+                        <td style="font-size:0.76rem;">
+                            ${statusBadge}
+                            <div style="color:#8b949e; margin-top:2px;">${escapeHtml(c.not_after || '')}</div>
+                        </td>
+                        <td style="white-space:nowrap;">
+                            ${!c.revoked ? `<button class="btn btn-primary" style="padding:2px 8px; font-size:0.75rem;" onclick="generateLocalCaInstallCmd(${c.id})">⚡ curl | bash</button>` : ''}
+                            ${c.has_p12 ? `<a class="btn" style="padding:2px 8px; font-size:0.75rem; text-decoration:none;" href="/local-ca/certs/${c.id}/download?format=p12">⬇ .p12</a>` : ''}
+                            <a class="btn" style="padding:2px 8px; font-size:0.75rem; text-decoration:none;" href="/local-ca/certs/${c.id}/download?format=targz">⬇ .tar.gz</a>
+                            <button class="btn" style="padding:2px 8px; font-size:0.75rem;" onclick="useCertInSnippets(${c.id})">💻 Snippets</button>
+                            ${!c.revoked ? `<button class="btn" style="padding:2px 8px; font-size:0.75rem;" onclick="revokeLocalCaCert(${c.id}, '${escapeHtml(c.name)}')">⛔ Revoke</button>` : ''}
+                            <button class="btn btn-danger" style="padding:2px 8px; font-size:0.75rem;" onclick="deleteLocalCaCert(${c.id}, '${escapeHtml(c.name)}')">🗑</button>
+                        </td>
+                    </tr>
+                `;
+            }).join('');
+        }
+
+        function copyLocalCaRootInstallCmd() {
+            const origin = window.location.origin;
+            const cmd = `curl -fsSL "${origin}/local-ca/install.sh" | bash`;
+            copyTextToClipboard(cmd, "Copied Local CA curl | bash installer:\n\n" + cmd);
+        }
+
+        async function generateLocalCaInstallCmd(certId) {
+            try {
+                const res = await fetch(`/local-ca/certs/${certId}/install-token`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ ttl_seconds: 600, max_uses: 3 })
+                });
+                const data = await res.json();
+                if (data.status !== 'success') {
+                    alert("Could not generate install command: " + (data.error || 'Unknown error'));
+                    return;
+                }
+                const c = data.cert || {};
+                const origin = window.location.origin;
+                const url = `${origin}/local-ca/install.sh?token=${data.token}`;
+                const fullCmd = `curl -fsSL "${url}" | bash`;
+                document.getElementById('localCaInstallTitle').textContent = `${c.name} (${c.profile})`;
+                document.getElementById('localCaInstallDesc').innerHTML =
+                    `Run on the target client machine to install <code>ca.crt</code>, <code>cert.pem</code>, and <code>privkey.pem</code> (<code>0600</code>) into <code>${escapeHtml(data.install_dir)}</code>` +
+                    (c.profile === 'postgres-client' ? ` and <code>~/.postgresql/{root.crt,postgresql.crt,postgresql.key}</code>` : '') +
+                    `. Token expires in 10 minutes (max 3 uses) and requires client IP inside <code>allowed_cidrs</code>.`;
+                document.getElementById('localCaInstallCmd').textContent = fullCmd;
+                openModal('localCaInstallModal');
+            } catch (err) {
+                alert("Install token error: " + err.message);
+            }
+        }
+
+        async function revokeLocalCaCert(certId, name) {
+            if (!confirm(`Revoke certificate '${name}' and update crl.pem?`)) return;
+            try {
+                const res = await fetch(`/local-ca/certs/${certId}/revoke`, { method: 'POST' });
+                const data = await res.json();
+                if (data.status === 'success') fetchLocalCaStatus();
+                else alert("Revoke failed: " + data.error);
+            } catch (err) {
+                alert("Revoke error: " + err.message);
+            }
+        }
+
+        async function deleteLocalCaCert(certId, name) {
+            if (!confirm(`Revoke and delete certificate '${name}'?`)) return;
+            try {
+                const res = await fetch(`/local-ca/certs/${certId}`, { method: 'DELETE' });
+                const data = await res.json();
+                if (data.status === 'success') fetchLocalCaStatus();
+                else alert("Delete failed: " + data.error);
+            } catch (err) {
+                alert("Delete error: " + err.message);
+            }
+        }
+
+        function useCertInSnippets(certId) {
+            const c = cachedLocalCaCerts.find(x => x.id === certId);
+            if (!c) return;
+            selectedSnippetCert = c;
+            refreshLocalCaSnippets();
+            const el = document.getElementById('localSnippetCurlCode');
+            if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+
+        function switchLocalCaSnippetTab(tabId, btn) {
+            document.querySelectorAll('.local-ca-snippet-btn').forEach(b => b.classList.remove('active'));
+            document.querySelectorAll('.local-ca-snippet-content').forEach(c => c.style.display = 'none');
+            const target = document.getElementById(tabId);
+            if (target) target.style.display = 'block';
+            if (btn) btn.classList.add('active');
+        }
+
+        function refreshLocalCaSnippets() {
+            const origin = window.location.origin;
+            const base = (cachedLocalCaStatus && cachedLocalCaStatus.base_domain) || cachedCertBaseDomain || 'lab.holz.one';
+            const certObj = selectedSnippetCert || {
+                name: document.getElementById('localCertName')?.value.trim() || 'pg-client-orangepi',
+                common_name: document.getElementById('localCertCn')?.value.trim() || 'orangepi',
+                install_dir: document.getElementById('localCertInstallDir')?.value.trim() || '~/.postgresql',
+                profile: activeLocalCaPreset
+            };
+            const dir = (certObj.install_dir || `~/.ssl/${certObj.name}`).replace(/\/+$/, '');
+            const role = certObj.common_name || 'orangepi';
+
+            document.getElementById('localSnippetCurlCode').textContent =
+`# 1. Install ONLY public Local Root CA certificate (~/.ssl/local-ca/ca.crt)
+curl -fsSL "${origin}/local-ca/install.sh" | bash
+
+# 2. Install CA trust + OS system trust store (/usr/local/share/ca-certificates) + ~/.postgresql/root.crt
+curl -fsSL "${origin}/local-ca/install.sh" | bash -s -- --system --postgres
+
+# 3. Install a full key+cert bundle (click "⚡ curl | bash" on an issued row to mint a short-lived token)
+curl -fsSL "${origin}/local-ca/install.sh?token=<INSTALL_TOKEN>" | bash
+
+# Alternative standalone CLI wrapper (from repo):
+./install_ca_client.sh --server "${origin}" --token "<INSTALL_TOKEN>" --dir "${dir}"`;
+
+            document.getElementById('localSnippetPgServerCode').textContent =
+`# /etc/postgresql/<ver>/main/postgresql.conf
+# After deploying your 'postgres-server' bundle into /etc/postgresql/ssl/:
+ssl = on
+ssl_ca_file = '/etc/postgresql/ssl/ca.crt'
+ssl_cert_file = '/etc/postgresql/ssl/cert.pem'
+ssl_key_file = '/etc/postgresql/ssl/privkey.pem'
+# Optional CRL check (download crl.pem or copy from Local CA):
+# ssl_crl_file = '/etc/postgresql/ssl/crl.pem'
+
+# /etc/postgresql/<ver>/main/pg_hba.conf
+# Passwordless public-key client authentication matched to cert CN (${role}):
+hostssl   all   ${role}   10.0.2.0/24      cert
+hostssl   all   ${role}   127.0.0.1/32     cert`;
+
+            document.getElementById('localSnippetDuckPgCode').textContent =
+`# psql passwordless SSL client auth (reads ~/.postgresql/{root.crt,postgresql.crt,postgresql.key}):
+psql "host=postgres.${base} port=5432 dbname=orangepi user=${role} sslmode=verify-full"
+
+# Explicit paths from ${dir} (mTLS verify-full):
+psql "host=postgres.${base} dbname=orangepi user=${role} sslmode=verify-full sslrootcert=${dir}/ca.crt sslcert=${dir}/cert.pem sslkey=${dir}/privkey.pem"
+
+# DuckDB attaching PostgreSQL with client certificate authentication:
+ATTACH 'dbname=orangepi user=${role} host=postgres.${base} sslmode=verify-full sslrootcert=${dir}/ca.crt sslcert=${dir}/cert.pem sslkey=${dir}/privkey.pem' AS pg (TYPE postgres);`;
+
+            document.getElementById('localSnippetPythonCode').textContent =
+`# Client: Python requests calling an internal mTLS-protected service
+import os, requests
+
+ssl_dir = os.path.expanduser("${dir}")
+resp = requests.get(
+    "https://${certObj.common_name || 'service.' + base}/status",
+    cert=(f"{ssl_dir}/cert.pem", f"{ssl_dir}/privkey.pem"),
+    verify=f"{ssl_dir}/ca.crt",
+)
+
+# Server: Python ssl.SSLContext requiring client cert signed by Local CA
+import ssl
+ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+ctx.load_cert_chain(certfile=f"{ssl_dir}/fullchain.pem", keyfile=f"{ssl_dir}/privkey.pem")
+ctx.load_verify_locations(cafile=f"{ssl_dir}/ca.crt")
+ctx.verify_mode = ssl.CERT_REQUIRED`;
+
+            document.getElementById('localSnippetCaddyCode').textContent =
+`# /etc/caddy/Caddyfile (Let's Encrypt server TLS + Local CA .p12 browser mTLS)
+# Ensure ca.crt is copied to /etc/ssl/${base}/local-ca.crt (done automatically on Local CA init)
+ducklake.${base} {
+    tls /etc/ssl/${base}/fullchain.pem /etc/ssl/${base}/privkey.pem {
+        client_auth {
+            mode require_and_verify
+            trusted_ca_cert_file /etc/ssl/${base}/local-ca.crt
+        }
+    }
+    reverse_proxy 127.0.0.1:5000
+}`;
         }
 
         function escapeHtml(str) {

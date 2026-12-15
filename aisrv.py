@@ -9,7 +9,7 @@ Features:
   - ONNX Runtime GenAI model loader & memory-managed cache (load_model_instance, unload_all_models).
   - Model registry scanning & metadata sync with PostgreSQL (sync_models_to_db, get_detailed_models_list).
   - OpenAI-compatible chat generation with ChatML formatting (streaming SSE and standard JSON).
-  - Chat interaction telemetry logging to PostgreSQL (ai_chat_logs).
+  - Chat interaction telemetry logging to PostgreSQL (ai.chat_logs).
   - Dynamic memory offloading to free RAM for analytical DuckLake workloads.
 """
 
@@ -75,24 +75,12 @@ def set_pg_connection_factory(factory_func: Callable[[], Any]):
 
 
 def _get_db_conn(get_pg_conn: Optional[Callable[[], Any]] = None):
-    """Retrieves an active PostgreSQL connection using the provided or global factory."""
+    """Retrieves an active PostgreSQL connection using the provided factory or DuckLake's TLS-aware pool."""
     factory = get_pg_conn or _PG_CONN_FACTORY
     if factory:
         return factory()
-    import psycopg
-    pg = _MODULE_CONFIG.get("postgres", {})
-    conn_params = {
-        "dbname": pg.get("dbname", "orangepi"),
-        "user": pg.get("user", "orangepi"),
-        "connect_timeout": pg.get("connect_timeout", 10),
-    }
-    host = pg.get("host", "").strip() if pg.get("host") else ""
-    if host:
-        conn_params["host"] = host
-        conn_params["port"] = pg.get("port", 5432)
-    if pg.get("password"):
-        conn_params["password"] = pg["password"]
-    return psycopg.connect(**conn_params)
+    from DuckLake import get_pg_connection
+    return get_pg_connection(_MODULE_CONFIG)
 
 
 def sync_models_to_db(config: Optional[Dict[str, Any]] = None, get_pg_conn: Optional[Callable[[], Any]] = None):
@@ -149,7 +137,7 @@ def sync_models_to_db(config: Optional[Dict[str, Any]] = None, get_pg_conn: Opti
                     with _get_db_conn(get_pg_conn) as pg_conn:
                         with pg_conn.cursor() as cur:
                             cur.execute("""
-                                INSERT INTO ai_models (id, owned_by, directory_path, variant_name, updated_at)
+                                INSERT INTO ai.models (id, owned_by, directory_path, variant_name, updated_at)
                                 VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP)
                                 ON CONFLICT (id) DO UPDATE SET
                                     directory_path = EXCLUDED.directory_path,
@@ -164,13 +152,13 @@ def sync_models_to_db(config: Optional[Dict[str, Any]] = None, get_pg_conn: Opti
     try:
         with _get_db_conn(get_pg_conn) as pg_conn:
             with pg_conn.cursor() as cur:
-                cur.execute("SELECT id, directory_path FROM ai_models;")
+                cur.execute("SELECT id, directory_path FROM ai.models;")
                 to_delete = []
                 for m_id, dir_path in cur.fetchall():
                     if not dir_path or not os.path.exists(dir_path) or not os.path.exists(os.path.join(dir_path, "genai_config.json")):
                         to_delete.append(m_id)
                 for del_id in to_delete:
-                    cur.execute("DELETE FROM ai_models WHERE id = %s;", (del_id,))
+                    cur.execute("DELETE FROM ai.models WHERE id = %s;", (del_id,))
                     logger.info(f"Pruned missing model from database: {del_id}")
                 if to_delete:
                     pg_conn.commit()
@@ -188,7 +176,7 @@ def get_detailed_models_list(config: Optional[Dict[str, Any]] = None, get_pg_con
             with conn.cursor() as cur:
                 cur.execute("""
                     SELECT id, owned_by, directory_path, variant_name, model_type, created_at, updated_at
-                    FROM ai_models ORDER BY id ASC;
+                    FROM ai.models ORDER BY id ASC;
                 """)
                 for r in cur.fetchall():
                     m_id, owned, dir_path, variant, m_type, created, updated = r
@@ -226,7 +214,7 @@ def get_model_path(model_id: str, config: Optional[Dict[str, Any]] = None, get_p
         with _get_db_conn(get_pg_conn) as pg_conn:
             with pg_conn.cursor() as cur:
                 cur.execute("""
-                    SELECT directory_path FROM ai_models
+                    SELECT directory_path FROM ai.models
                     WHERE id = %s OR variant_name = %s OR id LIKE '%%/' || %s
                     ORDER BY CASE WHEN id = %s THEN 1 ELSE 2 END
                     LIMIT 1;
@@ -295,7 +283,7 @@ def log_chat_interaction(
         with _get_db_conn(get_pg_conn) as pg_conn:
             with pg_conn.cursor() as cur:
                 cur.execute("""
-                    INSERT INTO ai_chat_logs (model_id, role, content, client_ip, prompt_tokens, completion_tokens)
+                    INSERT INTO ai.chat_logs (model_id, role, content, client_ip, prompt_tokens, completion_tokens)
                     VALUES (%s, %s, %s, %s, %s, %s);
                 """, (model_id, role, content, client_ip, prompt_tokens, completion_tokens))
                 pg_conn.commit()
@@ -313,7 +301,7 @@ def migrate_legacy_duckdb_models(config: Optional[Dict[str, Any]] = None, get_pg
     try:
         with _get_db_conn(get_pg_conn) as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT count(*) FROM ai_models;")
+                cur.execute("SELECT count(*) FROM ai.models;")
                 count = cur.fetchone()[0]
                 if count == 0:
                     logger.info(f"Importing legacy models from {legacy_path} to PostgreSQL...")
@@ -322,12 +310,12 @@ def migrate_legacy_duckdb_models(config: Optional[Dict[str, Any]] = None, get_pg
                     d_conn.close()
                     for r in rows:
                         cur.execute("""
-                            INSERT INTO ai_models (id, owned_by, directory_path, variant_name, updated_at)
+                            INSERT INTO ai.models (id, owned_by, directory_path, variant_name, updated_at)
                             VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP)
                             ON CONFLICT (id) DO UPDATE SET directory_path = EXCLUDED.directory_path;
                         """, r)
                     conn.commit()
-                    logger.info(f"Successfully migrated {len(rows)} models into PostgreSQL ai_models.")
+                    logger.info(f"Successfully migrated {len(rows)} models into PostgreSQL ai.models.")
     except Exception as e:
         logger.warning(f"Could not migrate legacy models from {legacy_path}: {e}")
 

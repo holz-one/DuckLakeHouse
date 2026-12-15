@@ -1,15 +1,27 @@
 # Home Lab HTTPS, Wildcard Certificates & CA Architecture (`CA.md`)
 
-This guide explains how to set up **publicly trusted wildcard HTTPS certificates** (`*.lab.<your-domain>`) for private home lab services without self-signed certificates, without exposing inbound LAN ports to the internet, and without breaking an existing public website or GitHub Pages site on your root domain.
+This guide explains how **two complementary certificate layers** work together in DuckLake:
+1. **Publicly Trusted Wildcard HTTPS (Let's Encrypt + Caddy)** for `*.lab.<your-domain>` browser access without self-signed warnings.
+2. **Private Local Internal CA (`CertManager` Local Root CA)** for issuing **PostgreSQL server/client certs**, **service-to-service App mTLS keys**, **browser `.p12` client authentication bundles**, and **internal LAN IP certs**.
 
 For LAN routing, bridge networking, firewall hardening, and AdGuard Home DNS setup, refer to [NETWORK.md](NETWORK.md).
 
 ---
 
-## 1. Architecture Overview (Publicly Trusted Let's Encrypt vs. Private CA)
+## 1. Architecture Overview (Why Let's Encrypt Is NOT a Local CA)
 
-To eliminate browser security warnings across all devices on your LAN without installing a custom Root CA certificate on every phone and laptop, use **Let's Encrypt (`ECDSA`) certificates via ACME DNS-01 validation** paired with **Caddy** as your local HTTPS reverse proxy:
+> [!IMPORTANT]
+> **Let's Encrypt is a public Certificate Authority, not a Local Signing CA.**
+> * Let's Encrypt (`acme.sh` + `acme-dns`) validates ownership of `lab.<your-domain>` and issues a **leaf server certificate (`CA:FALSE`)** for `lab.<your-domain>` and `*.lab.<your-domain>`.
+> * Because Let's Encrypt is publicly trusted by all browsers worldwide, it **never** issues an intermediate/signing CA private key (`CA:TRUE`) to users—doing so would allow anyone to mint trusted certs for arbitrary domains.
+> * Therefore, Let's Encrypt **cannot sign new client certificates, PostgreSQL role certs, or internal LAN IP certificates**. For those, DuckLake provides a separate **Local Internal CA** in the **🔏 Local CA** tab alongside Caddy's Let's Encrypt server TLS.
 
+| Layer | Authority | Leaf vs. CA | Best Used For |
+| :--- | :--- | :--- | :--- |
+| **Public HTTPS (`⚙️ Settings`)** | **Let's Encrypt** (`acme.sh` + `acme-dns`) | Leaf wildcard cert (`CA:FALSE`) | Browser HTTPS for `lab.<domain>`, `ducklake.lab.<domain>`, and SSH-enrolled web apps (`~/.ssl/<app>`), with zero browser trust warnings |
+| **Private Signing (`🔏 Local CA`)** | **DuckLake Local Root CA** (`ca.key` / `ca.crt`) | Private Root CA (`CA:TRUE`) | PostgreSQL TLS & `cert` passwordless client auth, app-to-app mTLS, browser `.p12` client login in Caddy, raw LAN IPs (`10.0.2.x`) |
+
+### Let's Encrypt Public Server Flow (Caddy)
 ```
                   Domain Registrar / Public DNS (<your-domain>)
                   * @ / www               -> Public site (e.g. GitHub Pages, untouched)
@@ -222,3 +234,33 @@ For applications running natively with TLS on other home lab nodes (such as Flas
 * **Keyless SSH Push:** Uses the server's SSH public key (`~/.ssh/id_ed25519.pub`, copyable from the Enroll modal) to push `fullchain.pem` (`0644`) and `privkey.pem` (`0600`) atomically over SSH stdin (`POST /certs/apps/<id>/deploy`)—never passing private key bytes in command arguments or over unauthenticated HTTP.
 * **Stack Presets & Reload Hooks:** Includes presets for **Flask**, **Gunicorn**, **Uvicorn**, **Nginx**, **Caddy**, and **Custom** with copyable startup/config snippets and optional remote reload commands (e.g., `sudo systemctl restart <app>`).
 * **Auto-Sync on Renewal:** Enrolled apps with **Auto-sync** enabled automatically receive updated certificates whenever the CA server issues or renews certificates (`POST /certs/generate` or `POST /certs/apps/deploy-all`).
+
+---
+
+## 8. Local Internal CA (`🔏 Local CA` Tab) & Client Installer (`curl | bash`)
+
+Use the **🔏 Local CA** tab whenever you need to **sign your own private certificates** (which Let's Encrypt never provides):
+
+* **PostgreSQL Client Auth (`postgres-client`):** Issues client cert/key pairs whose `CN` matches your PostgreSQL role (`orangepi`, `ducklake`, etc.) for passwordless `pg_hba.conf` `cert` authentication, installing cleanly into `~/.postgresql/{root.crt,postgresql.crt,postgresql.key}`.
+* **PostgreSQL Server TLS (`postgres-server`):** Issues server certs with `localhost`, `127.0.0.1`, and LAN IPs/hostnames in SANs for `sslmode=verify-full`.
+* **App / Service mTLS (`app-auth`) & Internal Servers (`internal-server`):** Issues dual `clientAuth + serverAuth` or internal-IP certs (`~/.ssl/<app>`).
+* **Browser Client `.p12` (`browser-client`):** Exports a PKCS#12 (`.p12`) client certificate bundle importable into Firefox/Chrome/macOS for Caddy `client_auth` login (while Caddy still presents Let's Encrypt on the server side; `local-ca.crt` is automatically copied to `/etc/ssl/<domain>/local-ca.crt`).
+
+### One-Line Client Installation (`curl <url> | bash`)
+
+* **Install only the public Local Root CA certificate** (`~/.ssl/local-ca/ca.crt`, safe from any client without a token):
+  ```bash
+  curl -fsSL https://ducklake.lab.<your-domain>/local-ca/install.sh | bash
+  ```
+* **Install CA trust + add to Linux system trust store + configure `~/.postgresql/root.crt`:**
+  ```bash
+  curl -fsSL https://ducklake.lab.<your-domain>/local-ca/install.sh | bash -s -- --system --postgres
+  ```
+* **Install a full tokenized key + certificate bundle** (click **⚡ curl | bash** on any row in the **🔏 Local CA** tab to mint a short-lived token; CIDR-gated by `certificates.allowed_cidrs`):
+  ```bash
+  curl -fsSL "https://ducklake.lab.<your-domain>/local-ca/install.sh?token=<INSTALL_TOKEN>" | bash
+  ```
+* **Standalone CLI wrapper (`install_ca_client.sh`):**
+  ```bash
+  ./install_ca_client.sh --server https://ducklake.lab.<your-domain> --token "<INSTALL_TOKEN>" --dir ~/.ssl/myapp
+  ```
