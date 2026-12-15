@@ -22,7 +22,17 @@ def server_app(tmp_path_factory):
             "models_dir": str(base / "models"),
         },
         "ducklake": {"auto_scan_on_startup": False},
+        "warehouse": {
+            "stores": [
+                {"name": "fast", "path": str(base / "nvme" / "Warehouse"), "default": True},
+                {"name": "bulk", "path": str(base / "hdd1" / "Warehouse")},
+                {"name": "archive", "path": str(base / "hdd2" / "Warehouse"), "read_only": True},
+            ],
+            "project_stores": {"maildata": "bulk"},
+        },
     }
+    (base / "hdd2" / "Warehouse").mkdir(parents=True)
+    (base / "hdd2" / "Warehouse" / "old.csv").write_text("a\n1\n")
     path = base / "server.yaml"
     path.write_text(yaml.safe_dump(cfg))
     os.environ["DUCKLAKEHOUSE_CONFIG"] = str(path)

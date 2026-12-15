@@ -36,6 +36,19 @@ storage:
   # Maximum file upload size in Megabytes
   max_upload_size_mb: 250
 
+# Raw-data warehouse (bronze layer) across several drives.
+# Without this section, storage.warehouse_dir is used as a single store named "default".
+# require_mount: true = treat the store as offline unless its path is on its own drive,
+# so an unmounted disk is never filled through its empty mount point or pruned from the catalog.
+# Such stores are never created automatically: run `mkdir` on the mounted drive once.
+# warehouse:
+#   stores:
+#     - {name: fast,    path: /srv/nvme/Warehouse, default: true}
+#     - {name: bulk,    path: /srv/hdd1/Warehouse, require_mount: true}
+#     - {name: archive, path: /srv/hdd2/Warehouse, require_mount: true, read_only: true}
+#   project_stores:          # where new raw files for a project go (default: the default store)
+#     maildata: bulk
+
 # DuckLake Query Engine (DuckDB In-Memory / Attached Engine)
 ducklake:
   memory_limit: "1GB"       # Recommended <= 1.5GB on 4GB RAM RISC-V SBC

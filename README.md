@@ -94,6 +94,18 @@ client = DuckLakeClient("http://10.0.2.1:5000", project="iot_telemetry")
 `app.py` and `ducklake_client.py` at the repo root are compatibility shims, so existing
 `gunicorn app:app` units and `import ducklake_client` scripts keep working.
 
+### Warehouse stores (several drives)
+
+The warehouse (the raw "bronze" data) can span several drives. List them under `warehouse.stores`
+in `server.yaml` (see `server.yaml.example`); each file is tracked with the store it lives on.
+
+- `GET /warehouse/stores`: stores with availability, disk usage and file counts.
+- `?store=<name>` on `/warehouse/files/...`, `/warehouse/upload`, `/warehouse/write`, `/ducklake/convert`
+  and `/projects/<id>/files/...` picks a store; otherwise the project's store (`project_stores`) or the default.
+- `POST /warehouse/move` with `{"filename": "...", "to_store": "bulk"}` moves a file between drives.
+- `read_only: true` stores refuse writes and deletes; `require_mount: true` stores go offline (and keep
+  their catalog entries) when the drive is not mounted.
+
 ### What `install.sh` Does Automatically:
 1. **System Detection & Packages:** Detects CPU architecture (`riscv64`, `aarch64`, `x86_64`) and installs required packages (`postgresql`, `python3-venv`, `libpq-dev`, `build-essential`, `jq`, `curl`).
 2. **Storage Setup:** Initializes `/srv/DuckLake` (Parquet storage) and `/srv/Warehouse` (raw files), sets permissions (`775`), and cleans up any legacy symlinks.
