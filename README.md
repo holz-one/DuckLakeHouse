@@ -118,6 +118,7 @@ server:
   port: 5000
   debug: false
   cors_enabled: true
+  cors_origins: []                    # Cross-site browser origins; [] = same-origin only
 
 postgres:
   host: ""                  # Local Unix socket only (no network access; used exclusively by DuckLake)
@@ -142,6 +143,7 @@ ducklake:
   max_query_rows: 5000
   auto_scan_on_startup: true
   auto_create_views: true
+  sandbox: true                       # Limit SQL file access to lakes, warehouse and staging
 
 ai:
   enabled: true
@@ -156,8 +158,17 @@ security:
     - "10.0.2.0/24"                   # Dual Gigabit Ethernet Bridge (br0)
     - "127.0.0.1/32"                  # Localhost IPv4
     - "::1/128"                       # Localhost IPv6
-  trust_forwarded_for: true
+  trust_forwarded_for: true           # Only honoured for trusted_proxies
+  trusted_proxies: ["127.0.0.1/32", "::1/128"]
+  admin_cidrs: ["10.0.2.0/24", "127.0.0.1/32", "::1/128"]
 ```
+
+**Security settings:**
+- **`security.trusted_proxies`:** `X-Forwarded-For` / `X-Real-IP` are believed only when the request arrives from one of these addresses (e.g. Caddy on the same host).
+- **`security.admin_cidrs`:** Networks allowed to change configuration, certificates, the Local CA, enrolled SSH apps and services. Other networks get `403`; reads are unaffected. Edit `server.yaml` on the server if you lock yourself out.
+- **`server.cors_origins`:** Browser origins allowed to call the API cross-site. `["*"]` allows any.
+- **`ducklake.sandbox`:** DuckDB can access only the lakes, the warehouse (including symlinked drives) and a private staging directory. `postgres_query`, `postgres_execute` and dynamic SQL functions such as `query()` are rejected. After adding a symlinked drive, run `POST /ducklake/sync`.
+- The PostgreSQL role should not be a superuser: the sandbox does not limit what that role can do inside PostgreSQL.
 
 ### B. Configuration REST API
 - **Read Active Configuration (`GET /config`):** Returns sanitized runtime configuration.

@@ -8,6 +8,7 @@ server:
   port: 5000
   debug: false
   cors_enabled: true
+  cors_origins: []          # Browser origins allowed cross-site (e.g. "https://lab.example.com"); [] = same-origin only; ["*"] = any
 
 # PostgreSQL Metadata Store
 # Used for: DuckLake catalog, Parquet dataset schemas, raw warehouse file inventory,
@@ -71,6 +72,7 @@ ducklake:
   max_query_rows: 5000      # Safety limit on unpaged query results
   auto_scan_on_startup: true   # Scan /srv/Warehouse Bronze mounts & sync DuckLake catalog views on boot
   auto_create_views: true   # Expose raw warehouse files as SQL views alongside silver/gold catalogs
+  sandbox: true             # Limit SQL file access to the lakes, warehouse mounts and upload staging dir
 
 # Local AI LLM Inference Settings (onnxruntime-genai)
 ai:
@@ -88,7 +90,14 @@ security:
     - "10.0.2.0/24"         # Dual Gigabit Ethernet Bridge (br0)
     - "127.0.0.1/32"        # Localhost IPv4
     - "::1/128"             # Localhost IPv6
-  trust_forwarded_for: true # Parse X-Forwarded-For or X-Real-IP headers if behind a proxy
+  trust_forwarded_for: true # Parse X-Forwarded-For or X-Real-IP headers, but only from trusted_proxies
+  trusted_proxies:          # Reverse proxies (e.g. Caddy) whose forwarding headers are believed
+    - "127.0.0.1/32"
+    - "::1/128"
+  admin_cidrs:              # Networks allowed to change config, certificates, Local CA, SSH apps and services
+    - "10.0.2.0/24"
+    - "127.0.0.1/32"
+    - "::1/128"
 
 # Certificates, CA Automation & Secure SSL Key Distribution
 certificates:

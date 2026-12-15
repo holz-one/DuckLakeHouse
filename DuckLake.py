@@ -628,6 +628,13 @@ def cleanup_legacy_public_ducklake_tables(config: Optional[Dict[str, Any]] = Non
     return dropped
 
 
+_PASSTHROUGH_SQL_RE = re.compile(
+    r"postgres_(?:query|execute)|__ducklake_metadata|json_execute_serialized_sql"
+    r"|(?<!\w)\"?query\"?\s*\(",
+    re.IGNORECASE,
+)
+
+
 class DuckLakeEngine:
     """
     Core Native DuckLake Medallion Engine.
@@ -663,6 +670,8 @@ class DuckLakeEngine:
         self._thread_local = threading.local()
         self._init_lock = threading.RLock()
         self._raw_views: Dict[str, str] = {}
+        self._sandbox_paths: Optional[Tuple[List[str], List[str]]] = None
+        self.staging_dir = self._init_staging_dir()
 
         if self.config.get("ducklake", {}).get("auto_scan_on_startup", True):
             try:
@@ -783,11 +792,88 @@ class DuckLakeEngine:
                 except Exception:
                     pass
 
+    def _init_staging_dir(self) -> Path:
+        """
+        Private staging area for uploads and exports. It sits outside the lakes and
+        warehouse so scans never register half-written files, but inside the paths
+        DuckDB is allowed to access.
+        """
+        cache_dir = self.config.get("storage", {}).get("db_cache_dir")
+        if cache_dir:
+            try:
+                staging = (Path(cache_dir) / "staging").resolve()
+                staging.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if os.access(staging, os.W_OK | os.X_OK):
+                    return staging
+            except OSError:
+                pass
+        staging = Path(tempfile.mkdtemp(prefix="ducklake_staging_")).resolve()
+        logger.warning(f"db_cache_dir is not writable; staging uploads in {staging}")
+        return staging
+
+    def _compute_sandbox_paths(self) -> Tuple[List[str], List[str]]:
+        """
+        Returns (directories, files) DuckDB may access. DuckDB checks the resolved path,
+        so targets of symlinks inside the warehouse (mounted SSD/USB drives) are listed too.
+        """
+        dirs = {str(self.staging_dir)}
+        files = set()
+        for path in [w["path"] for w in self.warehouse_sources] + [d["data_path"] for d in self.ducklake_sources]:
+            dirs.add(str(path) if _is_uri(path) else str(Path(path).resolve()))
+
+        for wh in self.warehouse_sources:
+            if _is_uri(wh["path"]):
+                continue
+            visited = set()
+            for root, subdirs, names in os.walk(str(wh["path"]), followlinks=True):
+                real_root = os.path.realpath(root)
+                if real_root in visited:
+                    subdirs[:] = []
+                    continue
+                visited.add(real_root)
+                subdirs[:] = [d for d in subdirs if not d.startswith(".")]
+                for d in subdirs:
+                    full = os.path.join(root, d)
+                    if os.path.islink(full):
+                        dirs.add(os.path.realpath(full))
+                for n in names:
+                    full = os.path.join(root, n)
+                    if not n.startswith(".") and os.path.islink(full) and os.path.isfile(full):
+                        files.add(os.path.realpath(full))
+        return sorted(f"{d.rstrip('/')}/" for d in dirs), sorted(files)
+
+    def _apply_sandbox(self, conn: duckdb.DuckDBPyConnection):
+        """
+        Restricts DuckDB file access to the lakes, warehouse and staging directories.
+
+        /ducklake/query runs caller-supplied SQL, so without this any client could read or
+        write arbitrary files as the service user. Must run after extensions are loaded and
+        catalogs attached, because both are blocked afterwards. Errors propagate: the engine
+        must not serve SQL unsandboxed unless ducklake.sandbox is explicitly false.
+        """
+        if not self.config.get("ducklake", {}).get("sandbox", True):
+            self._sandbox_paths = None
+            logger.warning("DuckDB sandbox disabled (ducklake.sandbox: false): SQL can access the whole filesystem.")
+            return
+        paths = self._compute_sandbox_paths()
+        conn.execute("SET allowed_directories = ?;", [paths[0]])
+        conn.execute("SET allowed_paths = ?;", [paths[1]])
+        conn.execute("SET enable_external_access = false;")
+        self._sandbox_paths = paths
+        logger.info(f"DuckDB sandbox enabled; file access limited to {paths[0]}")
+
+    def _refresh_sandbox(self):
+        """Reconnects if warehouse symlinks changed, since a live sandbox cannot be widened."""
+        if self._root_conn is not None and self._sandbox_paths is not None:
+            if self._compute_sandbox_paths() != self._sandbox_paths:
+                self._reset_thread_connections()
+
     def _ensure_root_conn(self) -> duckdb.DuckDBPyConnection:
         with self._init_lock:
             if self._root_conn is None:
                 root = duckdb.connect(database=":memory:")
                 self._configure_connection(root)
+                self._apply_sandbox(root)
                 self._root_conn = root
             return self._root_conn
 
@@ -838,7 +924,20 @@ class DuckLakeEngine:
             conn.execute(f"CREATE SCHEMA IF NOT EXISTS {_quote_ident(catalog_id)}.{_quote_ident(schema_name)};")
 
     def _validate_sql_storage_isolation(self, sql_query: str) -> Optional[str]:
-        """Blocks direct COPY ... TO writes into any managed DuckLake DATA_PATH."""
+        """
+        Blocks direct COPY ... TO writes into any managed DuckLake DATA_PATH, and functions
+        that would send SQL to PostgreSQL through DuckLake's metadata connection. Those run
+        outside DuckDB's file sandbox with the privileges of the PostgreSQL role. Functions
+        that execute SQL built at runtime are blocked too, as they would hide such calls.
+        """
+        if self.config.get("ducklake", {}).get("sandbox", True):
+            stripped = re.sub(r"/\*[\s\S]*?\*/|--[^\n]*", " ", sql_query)
+            for text in (sql_query, stripped):
+                if _PASSTHROUGH_SQL_RE.search(text):
+                    return (
+                        "PostgreSQL pass-through and dynamic SQL functions are not allowed "
+                        "while ducklake.sandbox is enabled."
+                    )
         copy_targets = re.findall(r"\bCOPY\b[\s\S]*?\bTO\b\s+(['\"])([^'\"]+)\1", sql_query, flags=re.IGNORECASE)
         for _, target in copy_targets:
             for dl in self.ducklake_sources:
@@ -960,6 +1059,7 @@ class DuckLakeEngine:
             "errors": [],
         }
 
+        self._refresh_sandbox()
         conn = self._get_conn()
         # 1. Inspect native DuckLake tables across Silver & Gold catalogs
         dl_tables = self.list_ducklake_tables()
@@ -1517,7 +1617,7 @@ class DuckLakeEngine:
         if ext not in allowed_exts:
             return {"status": "error", "error": f"Unsupported format '{ext}'. Allowed formats: {sorted(list(allowed_exts))}"}
 
-        temp_fd, temp_path = tempfile.mkstemp(prefix="upload_ducklake_", suffix=ext)
+        temp_fd, temp_path = tempfile.mkstemp(prefix="upload_ducklake_", suffix=ext, dir=str(self.staging_dir))
         os.close(temp_fd)
         try:
             file_storage.save(temp_path)
@@ -1835,7 +1935,7 @@ class DuckLakeEngine:
         if not exists:
             return None, f"Table '{dl['id']}.{schema_name}.{sanitized_table}' does not exist"
 
-        fd, tmp_path = tempfile.mkstemp(prefix="ducklake_export_", suffix=".parquet")
+        fd, tmp_path = tempfile.mkstemp(prefix="ducklake_export_", suffix=".parquet", dir=str(self.staging_dir))
         os.close(fd)
         try:
             conn.execute(
