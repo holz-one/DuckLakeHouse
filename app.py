@@ -28,6 +28,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -100,6 +101,9 @@ def load_server_config(filepath: Optional[Path] = None) -> Dict[str, Any]:
             "port": 5000,
             "debug": False,
             "cors_enabled": True,
+            # Browser origins allowed to call the API cross-site. Empty = same-origin only.
+            # Use ["*"] to restore the old allow-everything behaviour.
+            "cors_origins": [],
         },
         "postgres": {
             "host": "",
@@ -134,6 +138,11 @@ def load_server_config(filepath: Optional[Path] = None) -> Dict[str, Any]:
             "allow_remote_ai": False,
             "ai_allowed_cidrs": ["10.0.2.0/24", "127.0.0.1/32", "::1/128"],
             "trust_forwarded_for": True,
+            # X-Forwarded-For / X-Real-IP are only honoured when the direct peer is one of these
+            # (e.g. Caddy on the same host). Requests from anywhere else use the socket address.
+            "trusted_proxies": ["127.0.0.1/32", "::1/128"],
+            # Networks allowed to change config, certificates, SSH app enrollment and services.
+            "admin_cidrs": ["10.0.2.0/24", "127.0.0.1/32", "::1/128"],
         },
         "certificates": default_cert_config(),
     }
@@ -216,16 +225,45 @@ os.makedirs(CONFIG["storage"]["db_cache_dir"], exist_ok=True)
 
 # Security & Network Access Control
 # ==============================================================================
+def _ip_in_cidrs(client_ip: str, cidrs: List[str]) -> bool:
+    """True if client_ip falls inside any of the given CIDR networks."""
+    try:
+        ip = ipaddress.ip_address(str(client_ip).strip())
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        for cidr in cidrs or []:
+            if ip in ipaddress.ip_network(str(cidr).strip(), strict=False):
+                return True
+    except ValueError:
+        pass
+    return False
+
 def get_client_ip() -> str:
-    """Extracts client IP, respecting X-Forwarded-For if configured."""
-    if CONFIG["security"].get("trust_forwarded_for", True):
-        x_forwarded = request.headers.get("X-Forwarded-For")
-        if x_forwarded:
-            return x_forwarded.split(",")[0].strip()
-        x_real_ip = request.headers.get("X-Real-IP")
-        if x_real_ip:
-            return x_real_ip.strip()
-    return request.remote_addr or "127.0.0.1"
+    """
+    Returns the real client IP.
+
+    Forwarding headers are only trusted when the TCP peer is a configured trusted proxy;
+    otherwise any client could claim an allowed address by sending X-Forwarded-For.
+    With a trusted peer, the X-Forwarded-For chain is walked from the right and the first
+    address that is not itself a trusted proxy is used.
+    """
+    peer = request.remote_addr or "127.0.0.1"
+    sec = CONFIG["security"]
+    trusted = sec.get("trusted_proxies", ["127.0.0.1/32", "::1/128"])
+    if not sec.get("trust_forwarded_for", True) or not _ip_in_cidrs(peer, trusted):
+        return peer
+    x_forwarded = request.headers.get("X-Forwarded-For")
+    if x_forwarded:
+        hops = [h.strip() for h in x_forwarded.split(",") if h.strip()]
+        for hop in reversed(hops):
+            if not _ip_in_cidrs(hop, trusted):
+                return hop
+        if hops:
+            return hops[0]
+    x_real_ip = request.headers.get("X-Real-IP")
+    if x_real_ip:
+        return x_real_ip.strip()
+    return peer
 
 def is_ip_allowed_for_ai(client_ip: str) -> bool:
     """
@@ -427,16 +465,56 @@ def set_service_state(service_name: str, action: str) -> Tuple[Dict[str, Any], i
 # Flask Application & Endpoints
 # ==============================================================================
 app = Flask(__name__)
-app.secret_key = os.getenv("SECRET_KEY", "opi-rv2-ducklake-secret-key-2026")
+_secret_key = os.getenv("SECRET_KEY", "")
+if not _secret_key or _secret_key == "generate_random_secret_here":
+    logger.warning("SECRET_KEY is not set; using a random per-process key. Set SECRET_KEY in .env.")
+    _secret_key = secrets.token_hex(32)
+app.secret_key = _secret_key
 app.config["MAX_CONTENT_LENGTH"] = CONFIG["storage"].get("max_upload_size_mb", 250) * 1024 * 1024
 
 @app.after_request
 def apply_cors_and_headers(response):
-    if CONFIG["server"].get("cors_enabled", True):
-        response.headers["Access-Control-Allow-Origin"] = "*"
+    origin = request.headers.get("Origin")
+    allowed_origins = CONFIG["server"].get("cors_origins", []) or []
+    if CONFIG["server"].get("cors_enabled", True) and origin and allowed_origins:
+        if "*" in allowed_origins:
+            response.headers["Access-Control-Allow-Origin"] = "*"
+        elif origin in allowed_origins:
+            response.headers["Access-Control-Allow-Origin"] = origin
+            response.headers["Vary"] = "Origin"
+        else:
+            return response
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
         response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Requested-With"
     return response
+
+# Endpoints that change server configuration, certificates, SSH-enrolled apps or system
+# services. Until the authentication system lands, mutating requests to these are limited
+# to security.admin_cidrs (checked against the proxy-aware client IP).
+ADMIN_ENDPOINTS = {
+    "adminer_service_control", "ai_service_control", "remote_ai_control",
+    "server_config_endpoint", "ducklake_options",
+    "certs_config_endpoint", "certs_generate_endpoint", "certs_apply_caddy_endpoint",
+    "certs_create_token_endpoint", "certs_revoke_token_endpoint",
+    "certs_apps_collection", "certs_app_item", "certs_app_test",
+    "certs_app_deploy", "certs_apps_deploy_all",
+}
+
+@app.before_request
+def enforce_admin_network():
+    if request.method in ("GET", "HEAD", "OPTIONS") or request.endpoint not in ADMIN_ENDPOINTS:
+        return None
+    client_ip = get_client_ip()
+    admin_cidrs = CONFIG["security"].get("admin_cidrs", ["10.0.2.0/24", "127.0.0.1/32", "::1/128"])
+    if _ip_in_cidrs(client_ip, admin_cidrs):
+        return None
+    logger.warning(f"Forbidden admin request {request.method} {request.path} from {client_ip}")
+    return jsonify({
+        "status": "error",
+        "error": f"Access denied: administrative changes are only allowed from {admin_cidrs}.",
+        "type": "admin_network_denied",
+        "client_ip": client_ip,
+    }), 403
 
 # ------------------------------------------------------------------------------
 # 1. Web Console & Status

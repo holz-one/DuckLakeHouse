@@ -350,9 +350,15 @@ class DuckLakeEngine:
         self.warehouse_dir = Path(config["storage"]["warehouse_dir"]).resolve()
         self.ducklake_dir.mkdir(parents=True, exist_ok=True)
         self.warehouse_dir.mkdir(parents=True, exist_ok=True)
+        # Private staging area for uploads; kept outside the lake and warehouse so
+        # scans never register half-written files, but inside DuckDB's allowed paths.
+        cache_dir = config.get("storage", {}).get("db_cache_dir") or str(Path(tempfile.gettempdir()) / "ducklake_cache")
+        self.staging_dir = (Path(cache_dir) / "staging").resolve()
+        self.staging_dir.mkdir(parents=True, exist_ok=True)
 
         self.conn = duckdb.connect(database=":memory:")
         self._apply_pragmas()
+        self._apply_sandbox()
         if self.config.get("ducklake", {}).get("auto_scan_on_startup", True):
             try:
                 self.scan_and_sync()
@@ -368,6 +374,25 @@ class DuckLakeEngine:
             logger.info(f"DuckLake Engine initialized (memory_limit={mem_limit}, threads={threads})")
         except Exception as e:
             logger.warning(f"Failed to set DuckDB pragmas: {e}")
+
+    def _apply_sandbox(self):
+        """Restrict DuckDB file access to the lake, warehouse and staging directories.
+
+        The /ducklake/query endpoint executes caller-supplied SQL, so without this
+        any client could read or write arbitrary files (read_text('/etc/...'),
+        COPY ... TO '/any/path') or install extensions as the service user.
+        Disable with ducklake.sandbox: false (not recommended).
+        """
+        if not self.config.get("ducklake", {}).get("sandbox", True):
+            logger.warning("DuckDB sandbox disabled (ducklake.sandbox: false): SQL can access the whole filesystem.")
+            return
+        allowed = [f"{d}{os.sep}" for d in (self.ducklake_dir, self.warehouse_dir, self.staging_dir)]
+        try:
+            self.conn.execute("SET allowed_directories = ?;", [allowed])
+            self.conn.execute("SET enable_external_access = false;")
+            logger.info(f"DuckDB sandbox enabled; file access limited to {allowed}")
+        except Exception as e:
+            logger.warning(f"Could not enable DuckDB sandbox (needs duckdb >= 1.3): {e}")
 
     def get_pg_connection(self):
         """Helper to get a PostgreSQL connection using the engine's configuration."""
@@ -945,7 +970,7 @@ class DuckLakeEngine:
         if ext not in allowed_exts:
             return {"status": "error", "error": f"Unsupported format '{ext}'. Allowed formats: {sorted(list(allowed_exts))}"}
 
-        temp_fd, temp_path = tempfile.mkstemp(prefix="upload_ducklake_", suffix=ext)
+        temp_fd, temp_path = tempfile.mkstemp(prefix="upload_ducklake_", suffix=ext, dir=str(self.staging_dir))
         os.close(temp_fd)
         try:
             file_storage.save(temp_path)
