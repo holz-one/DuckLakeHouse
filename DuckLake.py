@@ -1,43 +1,84 @@
 #!/usr/bin/env python3
 """
-DuckLake.py - DuckLake Analytical Lakehouse Engine & Storage Module
-===================================================================
-A standalone, modular lakehouse engine combining DuckDB in-memory analytical
-compute with PostgreSQL metadata cataloging, Parquet storage (/srv/DuckLake),
-raw warehouse dataset management (/srv/Warehouse), and Data Inlining.
+DuckLake.py - Native DuckLake Medallion Engine & Bronze Warehouse Module
+=========================================================================
+Implements strict DuckLake specification conformity using DuckDB's native
+`ducklake` extension attached to PostgreSQL metadata catalogs, alongside a
+multi-drive Bronze raw warehouse layer:
 
-Adheres to specifications from 'DuckLake: The Definitive Guide' (Chapters 1-6):
-  - Catalog Layer (PostgreSQL: snapshots, changes, tables, columns, inlined_data, options)
-  - Storage Layer (Standard Parquet, ZSTD, append-only, Hive partitioning)
-  - Compute Layer (DuckDB engine with vector projection, filter pushdown, pruning)
-  - Data Inlining (automatic catalog buffering for batches <= DATA_INLINING_ROW_LIMIT)
-  - Compaction & Maintenance (merge_adjacent_files, flush_inlined_data, cleanup_old_files)
+  - Bronze Layer (/srv/Warehouse/<mount>/<project>/<files>):
+      Raw, unformatted source files across local and mounted/symlinked drives
+      (e.g., default/, cluster/, usb3/) tracked in PostgreSQL schema `warehouse`.
+  - Silver Layer (/srv/DuckLakeSilver, META_SCHEMA 'ducklake_silver'):
+      Native DuckLake catalog storing immutable Parquet files, deletion vectors,
+      snapshots, and inlined small-batch rows per project schema.
+  - Gold Layer (/srv/DuckLakeGold, META_SCHEMA 'ducklake_gold'):
+      Native DuckLake catalog storing curated/aggregated datasets promoted via
+      DuckDB SQL from Silver or Bronze.
 """
 
 import decimal
-import io
 import json
 import logging
 import os
 import re
 import shutil
 import tempfile
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple
 
 import duckdb
 import pandas as pd
-import psycopg
 from werkzeug.utils import secure_filename
+
+try:
+    import psycopg
+except ImportError:  # pragma: no cover - optional when running offline DuckLake-only unit tests
+    psycopg = None
+
+try:
+    from psycopg_pool import ConnectionPool
+except ImportError:  # pragma: no cover
+    ConnectionPool = None
 
 logger = logging.getLogger("DuckLake")
 
+_PG_POOLS: Dict[str, Any] = {}
+_PG_POOL_LOCK = threading.Lock()
+_SCHEMA_INIT_LOCK = threading.Lock()
+
 _MODULE_CONFIG: Dict[str, Any] = {
     "storage": {
-        "ducklake_dir": "/srv/DuckLake",
+        "ducklake_silver_dir": "/srv/DuckLakeSilver",
+        "ducklake_gold_dir": "/srv/DuckLakeGold",
         "warehouse_dir": "/srv/Warehouse",
-        "db_cache_dir": "/cluster/cache",
+        "db_cache_dir": "/cluster/database",
+        "warehouse_sources": [
+            {"id": "default", "path": "/srv/Warehouse", "tier": "bronze", "read_only": False}
+        ],
+        "ducklake_sources": [
+            {
+                "id": "silver",
+                "data_path": "/srv/DuckLakeSilver",
+                "meta_schema": "ducklake_silver",
+                "tier": "silver",
+                "default": True,
+                "override_data_path": False,
+                "read_only": False,
+            },
+            {
+                "id": "gold",
+                "data_path": "/srv/DuckLakeGold",
+                "meta_schema": "ducklake_gold",
+                "tier": "gold",
+                "default": False,
+                "override_data_path": False,
+                "read_only": False,
+            },
+        ],
     },
     "postgres": {
         "dbname": "orangepi",
@@ -45,7 +86,16 @@ _MODULE_CONFIG: Dict[str, Any] = {
         "host": "",
         "port": 5432,
         "password": "",
+        "network_mode": "trusted_network",
+        "allowed_cidrs": ["127.0.0.1/32", "::1/128", "10.0.2.0/24"],
+        "sslmode": "prefer",
+        "sslrootcert": "",
+        "sslcert": "",
+        "sslkey": "",
+        "pgbouncer_pool_mode": "session",
         "connect_timeout": 10,
+        "min_connections": 1,
+        "max_connections": 5,
     },
     "ducklake": {
         "memory_limit": "1GB",
@@ -53,681 +103,1242 @@ _MODULE_CONFIG: Dict[str, Any] = {
         "auto_scan_on_startup": True,
         "auto_create_views": True,
         "max_query_rows": 5000,
+        "data_inlining_row_limit": 10,
+        "expire_older_than_days": 30,
     },
 }
 
 
+def _quote_ident(name: str) -> str:
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def _quote_lit(val: Any) -> str:
+    return "'" + str(val).replace("'", "''") + "'"
+
+
+def _sanitize_ident(name: str, default_prefix: str = "t") -> str:
+    clean = re.sub(r"[^a-zA-Z0-9_]", "_", str(name).strip().lower())
+    clean = re.sub(r"_+", "_", clean).strip("_")
+    if not clean or clean[0].isdigit():
+        clean = f"{default_prefix}_{clean}"
+    return clean[:63]
+
+
+def _is_uri(path_str: str) -> bool:
+    return bool(re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", str(path_str or "").strip()))
+
+
+def normalize_storage_config(config: Optional[Dict[str, Any]] = None) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    Normalizes Bronze (warehouse_sources) and Silver/Gold (ducklake_sources) configuration.
+    Supports legacy `storage.ducklake_dir` as a fallback for the `silver` tier.
+    """
+    cfg = config or _MODULE_CONFIG
+    storage = cfg.get("storage", {}) or {}
+
+    # 1. Bronze warehouse_sources
+    raw_wh = storage.get("warehouse_sources")
+    wh_sources: List[Dict[str, Any]] = []
+    if isinstance(raw_wh, list) and raw_wh:
+        for item in raw_wh:
+            if not isinstance(item, dict) or not item.get("path"):
+                continue
+            sid = _sanitize_ident(item.get("id") or Path(item["path"]).name or "default", "wh")
+            wh_sources.append({
+                "id": sid,
+                "path": str(item["path"]).rstrip("/") or "/",
+                "tier": "bronze",
+                "read_only": bool(item.get("read_only", False)),
+            })
+    if not wh_sources:
+        wh_dir = str(storage.get("warehouse_dir") or "/srv/Warehouse").rstrip("/") or "/"
+        wh_sources = [{"id": "default", "path": wh_dir, "tier": "bronze", "read_only": False}]
+
+    # 2. Silver & Gold ducklake_sources
+    raw_dl = storage.get("ducklake_sources")
+    dl_sources: List[Dict[str, Any]] = []
+    if isinstance(raw_dl, list) and raw_dl:
+        for idx, item in enumerate(raw_dl):
+            if not isinstance(item, dict) or not item.get("data_path"):
+                continue
+            sid = _sanitize_ident(item.get("id") or ("silver" if idx == 0 else f"lake_{idx}"), "dl")
+            meta_schema = _sanitize_ident(item.get("meta_schema") or f"ducklake_{sid}", "ducklake")
+            tier = str(item.get("tier") or ("gold" if "gold" in sid else "silver")).lower()
+            dl_sources.append({
+                "id": sid,
+                "data_path": str(item["data_path"]).rstrip("/") or "/",
+                "meta_schema": meta_schema,
+                "tier": tier,
+                "default": bool(item.get("default", idx == 0)),
+                "override_data_path": bool(item.get("override_data_path", False)),
+                "read_only": bool(item.get("read_only", False)),
+                "catalog_uri": item.get("catalog_uri"),
+            })
+    if not dl_sources:
+        silver_dir = str(storage.get("ducklake_silver_dir") or storage.get("ducklake_dir") or "/srv/DuckLakeSilver").rstrip("/") or "/"
+        gold_dir = str(storage.get("ducklake_gold_dir") or "/srv/DuckLakeGold").rstrip("/") or "/"
+        dl_sources = [
+            {
+                "id": "silver",
+                "data_path": silver_dir,
+                "meta_schema": "ducklake_silver",
+                "tier": "silver",
+                "default": True,
+                "override_data_path": False,
+                "read_only": False,
+                "catalog_uri": None,
+            },
+            {
+                "id": "gold",
+                "data_path": gold_dir,
+                "meta_schema": "ducklake_gold",
+                "tier": "gold",
+                "default": False,
+                "override_data_path": False,
+                "read_only": False,
+                "catalog_uri": None,
+            },
+        ]
+
+    # Ensure exactly one default DuckLake catalog if none marked
+    if dl_sources and not any(s.get("default") for s in dl_sources):
+        dl_sources[0]["default"] = True
+
+    return wh_sources, dl_sources
+
+
+def _paths_overlap(path_a: str, path_b: str) -> bool:
+    """Checks whether two POSIX paths (or resolved targets) overlap or nest."""
+    if _is_uri(path_a) or _is_uri(path_b):
+        return path_a.rstrip("/") == path_b.rstrip("/")
+    candidates_a = {os.path.normpath(os.path.abspath(path_a)), str(Path(path_a).resolve())}
+    candidates_b = {os.path.normpath(os.path.abspath(path_b)), str(Path(path_b).resolve())}
+    for a in candidates_a:
+        for b in candidates_b:
+            try:
+                common = os.path.commonpath([a, b])
+                if common == a or common == b:
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
+def validate_storage_sources(
+    warehouse_sources: List[Dict[str, Any]],
+    ducklake_sources: List[Dict[str, Any]],
+) -> None:
+    """
+    Validates strict isolation between Bronze warehouse directories and DuckLake DATA_PATHs,
+    as well as uniqueness of DuckLake META_SCHEMA and DATA_PATH entries.
+    """
+    seen_schemas = set()
+    seen_ids = set()
+    for dl in ducklake_sources:
+        sid = dl["id"]
+        ms = dl["meta_schema"]
+        if sid in seen_ids:
+            raise ValueError(f"Duplicate ducklake source id '{sid}'")
+        if ms in seen_schemas:
+            raise ValueError(f"Duplicate ducklake META_SCHEMA '{ms}'")
+        seen_ids.add(sid)
+        seen_schemas.add(ms)
+
+    # Check DuckLake sources against each other so Silver and Gold do not nest
+    for i, dl_a in enumerate(ducklake_sources):
+        for dl_b in ducklake_sources[i + 1 :]:
+            if _paths_overlap(dl_a["data_path"], dl_b["data_path"]):
+                raise ValueError(
+                    f"DuckLake DATA_PATH overlap between '{dl_a['id']}' ({dl_a['data_path']}) "
+                    f"and '{dl_b['id']}' ({dl_b['data_path']})"
+                )
+
+    # Check every Bronze warehouse root (and any immediate mounted/symlinked subdir) against DuckLake DATA_PATHs
+    for wh in warehouse_sources:
+        wh_path = wh["path"]
+        wh_check_paths = [wh_path]
+        wh_p = Path(wh_path)
+        if wh_p.is_dir():
+            try:
+                for child in wh_p.iterdir():
+                    if child.is_dir():
+                        wh_check_paths.append(str(child.resolve()))
+            except OSError:
+                pass
+        for dl in ducklake_sources:
+            for wp in wh_check_paths:
+                if _paths_overlap(wp, dl["data_path"]):
+                    raise ValueError(
+                        f"Storage path isolation violation: Bronze warehouse path '{wp}' "
+                        f"overlaps DuckLake DATA_PATH '{dl['data_path']}' ({dl['id']})"
+                    )
+
+
 def set_config(config: Dict[str, Any]):
-    """Updates the module-level configuration dictionary."""
+    """Updates the module-level configuration dictionary and resets PG pool cache if needed."""
     global _MODULE_CONFIG
     _MODULE_CONFIG.update(config)
 
 
-def get_pg_connection(config: Optional[Dict[str, Any]] = None):
-    """Establishes a connection to the PostgreSQL metadata database."""
+def build_pg_conninfo(config: Optional[Dict[str, Any]] = None) -> str:
+    """
+    Constructs a libpq connection string respecting PostgreSQL network_mode:
+      - 'local': Unix socket (empty host) or loopback without requiring remote TLS
+      - 'trusted_network': TCP on trusted LAN/bridge CIDR (default sslmode=prefer before certs)
+      - 'mtls': Enforces sslmode=verify-full or verify-ca with sslrootcert/sslcert/sslkey
+    """
     cfg = config or _MODULE_CONFIG
-    pg = cfg.get("postgres", {})
-    conn_params = {
-        "dbname": pg.get("dbname", "orangepi"),
-        "user": pg.get("user", "orangepi"),
-        "connect_timeout": pg.get("connect_timeout", 10),
-    }
-    host = pg.get("host", "").strip() if pg.get("host") else ""
+    pg = cfg.get("postgres", {}) or {}
+    mode = str(pg.get("network_mode") or "trusted_network").strip().lower()
+    if mode not in {"local", "trusted_network", "mtls"}:
+        raise ValueError(f"Unsupported postgres.network_mode '{mode}'. Use local, trusted_network, or mtls.")
+
+    parts = [
+        f"dbname={pg.get('dbname', 'orangepi')}",
+        f"user={pg.get('user', 'orangepi')}",
+        f"connect_timeout={int(pg.get('connect_timeout', 10))}",
+    ]
+
+    host = str(pg.get("host") or "").strip()
     if host:
-        conn_params["host"] = host
-        conn_params["port"] = pg.get("port", 5432)
+        parts.append(f"host={host}")
+        parts.append(f"port={int(pg.get('port', 5432))}")
+    elif mode != "mtls":
+        port = int(pg.get("port", 5432))
+        run_sock_dir = Path("/var/run/postgresql")
+        if run_sock_dir.is_dir() and (run_sock_dir / f".s.PGSQL.{port}").exists():
+            parts.append(f"host={run_sock_dir}")
+            parts.append(f"port={port}")
     if pg.get("password"):
-        conn_params["password"] = pg["password"]
-    return psycopg.connect(**conn_params)
+        parts.append(f"password={pg['password']}")
+
+    default_ssl = "verify-full" if mode == "mtls" else "prefer"
+    sslmode = str(pg.get("sslmode") or default_ssl).strip().lower()
+
+    if mode == "mtls":
+        if sslmode not in {"verify-full", "verify-ca"}:
+            raise ValueError(
+                f"PostgreSQL network_mode='mtls' requires sslmode='verify-full' or 'verify-ca', got '{sslmode}'"
+            )
+        if not host:
+            # Default TCP loopback when mTLS is explicitly requested so cert verification engages
+            parts.append("host=127.0.0.1")
+            parts.append(f"port={int(pg.get('port', 5432))}")
+        parts.append(f"sslmode={sslmode}")
+        for key, default_fname in (
+            ("sslrootcert", "root.crt"),
+            ("sslcert", "postgresql.crt"),
+            ("sslkey", "postgresql.key"),
+        ):
+            val = str(pg.get(key) or "").strip() or str(Path.home() / ".postgresql" / default_fname)
+            if os.path.exists(val):
+                parts.append(f"{key}={val}")
+    elif host and sslmode:
+        parts.append(f"sslmode={sslmode}")
+        for key in ("sslrootcert", "sslcert", "sslkey"):
+            val = str(pg.get(key) or "").strip()
+            if val and os.path.exists(val):
+                parts.append(f"{key}={val}")
+
+    return " ".join(parts)
 
 
-def resolve_safe_path(base_dir: Path, target_relative: str) -> Optional[Path]:
-    """Ensures target path stays strictly inside base_dir to prevent directory traversal."""
+def close_pg_pool():
+    """Closes any cached psycopg connection pools."""
+    with _PG_POOL_LOCK:
+        for pool in _PG_POOLS.values():
+            try:
+                pool.close()
+            except Exception:
+                pass
+        _PG_POOLS.clear()
+
+
+@contextmanager
+def get_pg_connection(config: Optional[Dict[str, Any]] = None):
+    """
+    Context manager returning a PostgreSQL connection from psycopg_pool (when available)
+    or a direct psycopg.connect() connection using build_pg_conninfo().
+    """
+    if psycopg is None:
+        raise RuntimeError("PostgreSQL driver 'psycopg' is not installed in this Python environment.")
+
+    cfg = config or _MODULE_CONFIG
+    pg = cfg.get("postgres", {}) or {}
+    conninfo = build_pg_conninfo(cfg)
+
+    if ConnectionPool is not None:
+        pool_key = f"{conninfo}|{pg.get('min_connections', 1)}|{pg.get('max_connections', 5)}"
+        with _PG_POOL_LOCK:
+            pool = _PG_POOLS.get(pool_key)
+            if pool is None:
+                min_size = max(1, int(pg.get("min_connections", 1)))
+                max_size = max(min_size, int(pg.get("max_connections", 5)))
+                pool = ConnectionPool(conninfo=conninfo, min_size=min_size, max_size=max_size, open=True)
+                _PG_POOLS[pool_key] = pool
+        with pool.connection() as conn:
+            yield conn
+    else:
+        with psycopg.connect(conninfo) as conn:
+            yield conn
+
+
+def resolve_safe_path(
+    base_dir: Path,
+    target_relative: str,
+    allow_mounted_symlinks: bool = True,
+) -> Optional[Path]:
+    """
+    Ensures target_relative remains strictly inside base_dir without '..' traversal.
+    When allow_mounted_symlinks=True (used for Bronze /srv/Warehouse/<mount>/<project>),
+    symlinked drive directories (e.g. /srv/Warehouse/cluster or /srv/Warehouse/usb3) are
+    permitted provided the lexical path and symlink node itself reside inside base_dir.
+    """
+    if not target_relative or "\x00" in target_relative:
+        return None
+    rel_clean = target_relative.strip().lstrip("/")
+    if not rel_clean:
+        return None
+
     try:
-        resolved_base = base_dir.resolve()
-        target_path = (resolved_base / target_relative).resolve()
-        if os.path.commonpath([str(resolved_base), str(target_path)]) == str(resolved_base):
-            return target_path
+        base_abs = Path(os.path.normpath(os.path.abspath(str(base_dir))))
+        candidate_abs = Path(os.path.normpath(os.path.abspath(str(base_abs / rel_clean))))
+        if os.path.commonpath([str(base_abs), str(candidate_abs)]) != str(base_abs):
+            return None
+        if candidate_abs == base_abs:
+            return None
+
+        if not allow_mounted_symlinks:
+            resolved_base = base_dir.resolve()
+            resolved_target = candidate_abs.resolve()
+            if os.path.commonpath([str(resolved_base), str(resolved_target)]) != str(resolved_base):
+                return None
+            return resolved_target
+
+        return candidate_abs
     except Exception:
-        pass
-    return None
+        return None
+
+
+def parse_warehouse_rel_path(rel_path: Path) -> Tuple[str, str, str]:
+    """
+    Parses a Bronze warehouse relative path into (warehouse_mount, project_id, category):
+      - default/app/file.csv       -> ('default', 'app', 'default/app')
+      - cluster/project/file.json  -> ('cluster', 'project', 'cluster/project')
+      - usb3/tvshows/ep.csv        -> ('usb3', 'tvshows', 'usb3/tvshows')
+      - app/file.csv (2 parts)     -> ('default', 'app', 'default/app')
+      - file.csv (1 part)          -> ('default', 'default', 'default/general')
+    """
+    parts = rel_path.parts
+    if len(parts) >= 3:
+        mount = _sanitize_ident(parts[0], "wh")
+        proj = _sanitize_ident(parts[1], "p")
+        category = f"{parts[0]}/{parts[1]}"
+        return mount, proj, category
+    if len(parts) == 2:
+        proj = _sanitize_ident(parts[0], "p")
+        return "default", proj, f"default/{parts[0]}"
+    return "default", "default", "default/general"
 
 
 def init_postgres_metadata(config: Optional[Dict[str, Any]] = None):
-    """Initializes metadata tables and views in PostgreSQL for DuckLake, Warehouse, and AI."""
+    """
+    Initializes isolated PostgreSQL schemas (`warehouse`, `ai`, `ca`, and DuckLake
+    META_SCHEMA namespaces such as `ducklake_silver` / `ducklake_gold`).
+    Never creates manual `ducklake_*` system tables; those are created natively by DuckDB.
+    """
     cfg = config or _MODULE_CONFIG
-    try:
-        with get_pg_connection(cfg) as conn:
-            with conn.cursor() as cur:
-                # 0. DuckLake Projects Partition Catalog
-                cur.execute("""
-                    CREATE TABLE IF NOT EXISTS ducklake_projects (
-                        project_id VARCHAR(64) PRIMARY KEY,
-                        display_name VARCHAR(128) NOT NULL,
-                        description TEXT DEFAULT '',
-                        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-                        updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-                    );
-                """)
+    wh_sources, dl_sources = normalize_storage_config(cfg)
+    validate_storage_sources(wh_sources, dl_sources)
 
-                # 1. DuckLake Parquet Tables Catalog
-                cur.execute("""
-                    CREATE TABLE IF NOT EXISTS ducklake_tables (
-                        table_name VARCHAR(128) PRIMARY KEY,
-                        project_id VARCHAR(64) DEFAULT 'default',
-                        source_path TEXT NOT NULL,
-                        format VARCHAR(32) DEFAULT 'parquet',
-                        row_count BIGINT DEFAULT 0,
-                        file_size_bytes BIGINT DEFAULT 0,
-                        schema_info JSONB DEFAULT '[]'::jsonb,
-                        description TEXT DEFAULT '',
-                        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-                        updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-                    );
-                """)
-                cur.execute("""
-                    ALTER TABLE ducklake_tables ADD COLUMN IF NOT EXISTS project_id VARCHAR(64) DEFAULT 'default';
-                """)
+    with _SCHEMA_INIT_LOCK:
+        try:
+            with get_pg_connection(cfg) as conn:
+                with conn.cursor() as cur:
+                    # 1. Isolated operational & metadata schemas
+                    cur.execute("CREATE SCHEMA IF NOT EXISTS warehouse;")
+                    cur.execute("CREATE SCHEMA IF NOT EXISTS ai;")
+                    cur.execute("CREATE SCHEMA IF NOT EXISTS ca;")
+                    for dl in dl_sources:
+                        cur.execute(f"CREATE SCHEMA IF NOT EXISTS {_quote_ident(dl['meta_schema'])};")
 
-                # 2. Raw Warehouse Inventory Catalog
-                cur.execute("""
-                    CREATE TABLE IF NOT EXISTS ducklake_raw_files (
-                        file_path TEXT PRIMARY KEY,
-                        project_id VARCHAR(64) DEFAULT 'default',
-                        file_name VARCHAR(255) NOT NULL,
-                        file_format VARCHAR(32) NOT NULL,
-                        file_size_bytes BIGINT DEFAULT 0,
-                        status VARCHAR(32) DEFAULT 'raw',
-                        schema_info JSONB DEFAULT '[]'::jsonb,
-                        row_count BIGINT,
-                        detected_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-                        last_scanned TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-                    );
-                """)
-                cur.execute("""
-                    ALTER TABLE ducklake_raw_files ADD COLUMN IF NOT EXISTS project_id VARCHAR(64) DEFAULT 'default';
-                    ALTER TABLE ducklake_raw_files ADD COLUMN IF NOT EXISTS relative_path TEXT;
-                    ALTER TABLE ducklake_raw_files ADD COLUMN IF NOT EXISTS category VARCHAR(128) DEFAULT 'general';
-                    CREATE INDEX IF NOT EXISTS idx_ducklake_raw_files_category ON ducklake_raw_files(category);
-                    CREATE INDEX IF NOT EXISTS idx_ducklake_raw_files_format ON ducklake_raw_files(file_format);
-                    CREATE INDEX IF NOT EXISTS idx_ducklake_raw_files_relpath ON ducklake_raw_files(relative_path);
-                """)
+                    # 2. Bronze Warehouse Source & Mount Registry
+                    cur.execute("""
+                        CREATE TABLE IF NOT EXISTS warehouse.sources (
+                            source_id VARCHAR(64) PRIMARY KEY,
+                            source_type VARCHAR(16) NOT NULL,
+                            tier VARCHAR(16) NOT NULL,
+                            root_path TEXT NOT NULL,
+                            meta_schema VARCHAR(64) DEFAULT '',
+                            read_only BOOLEAN DEFAULT FALSE,
+                            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                            updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                        );
+                    """)
 
-                # Seed default project partition
-                cur.execute("""
-                    INSERT INTO ducklake_projects (project_id, display_name, description)
-                    VALUES ('default', 'Default Lake', 'Root partition for standalone tables and general raw warehouse files')
-                    ON CONFLICT (project_id) DO NOTHING;
-                """)
+                    # 3. Projects Registry
+                    cur.execute("""
+                        CREATE TABLE IF NOT EXISTS warehouse.projects (
+                            project_id VARCHAR(64) PRIMARY KEY,
+                            display_name VARCHAR(128) NOT NULL,
+                            description TEXT DEFAULT '',
+                            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                            updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                        );
+                    """)
+                    cur.execute("""
+                        INSERT INTO warehouse.projects (project_id, display_name, description)
+                        VALUES ('default', 'Default Lake', 'Root schema (main) for standalone tables and general raw warehouse files')
+                        ON CONFLICT (project_id) DO NOTHING;
+                    """)
 
-                # 3. AI Models Registry
-                cur.execute("""
-                    CREATE TABLE IF NOT EXISTS ai_models (
-                        id VARCHAR(255) PRIMARY KEY,
-                        owned_by VARCHAR(128),
-                        directory_path TEXT NOT NULL,
-                        variant_name VARCHAR(128),
-                        model_type VARCHAR(64),
-                        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-                        updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-                    );
-                """)
+                    # 4. Bronze Raw Warehouse Inventory
+                    cur.execute("""
+                        CREATE TABLE IF NOT EXISTS warehouse.raw_files (
+                            file_path TEXT PRIMARY KEY,
+                            source_id VARCHAR(64) DEFAULT 'default',
+                            warehouse_mount VARCHAR(64) DEFAULT 'default',
+                            project_id VARCHAR(64) DEFAULT 'default',
+                            file_name VARCHAR(255) NOT NULL,
+                            relative_path TEXT,
+                            category VARCHAR(128) DEFAULT 'default/general',
+                            file_format VARCHAR(32) NOT NULL,
+                            file_size_bytes BIGINT DEFAULT 0,
+                            status VARCHAR(32) DEFAULT 'raw',
+                            schema_info JSONB DEFAULT '[]'::jsonb,
+                            row_count BIGINT,
+                            detected_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                            last_scanned TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                        );
+                        CREATE INDEX IF NOT EXISTS idx_wh_raw_files_category ON warehouse.raw_files(category);
+                        CREATE INDEX IF NOT EXISTS idx_wh_raw_files_format ON warehouse.raw_files(file_format);
+                        CREATE INDEX IF NOT EXISTS idx_wh_raw_files_project ON warehouse.raw_files(project_id);
+                        CREATE INDEX IF NOT EXISTS idx_wh_raw_files_mount ON warehouse.raw_files(warehouse_mount);
+                    """)
 
-                # 4. AI Chat Logs
-                cur.execute("""
-                    CREATE TABLE IF NOT EXISTS ai_chat_logs (
-                        id BIGSERIAL PRIMARY KEY,
-                        model_id VARCHAR(255),
-                        role VARCHAR(32),
-                        content TEXT,
-                        client_ip VARCHAR(64),
-                        prompt_tokens INTEGER DEFAULT 0,
-                        completion_tokens INTEGER DEFAULT 0,
-                        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-                    );
-                """)
+                    # 5. Analytical Query Telemetry
+                    cur.execute("""
+                        CREATE TABLE IF NOT EXISTS warehouse.query_history (
+                            id BIGSERIAL PRIMARY KEY,
+                            query_text TEXT NOT NULL,
+                            client_ip VARCHAR(64),
+                            execution_time_ms DOUBLE PRECISION,
+                            row_count BIGINT,
+                            status VARCHAR(32),
+                            error_message TEXT,
+                            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                        );
+                    """)
 
-                # 5. DuckLake SQL Query History
-                cur.execute("""
-                    CREATE TABLE IF NOT EXISTS ducklake_queries (
-                        id BIGSERIAL PRIMARY KEY,
-                        query_text TEXT NOT NULL,
-                        client_ip VARCHAR(64),
-                        execution_time_ms DOUBLE PRECISION,
-                        row_count BIGINT,
-                        status VARCHAR(32),
-                        error_message TEXT,
-                        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-                    );
-                """)
+                    # 6. AI Registry & Chat Logs (isolated in `ai` schema)
+                    cur.execute("""
+                        CREATE TABLE IF NOT EXISTS ai.models (
+                            id VARCHAR(255) PRIMARY KEY,
+                            owned_by VARCHAR(128),
+                            directory_path TEXT NOT NULL,
+                            variant_name VARCHAR(128),
+                            model_type VARCHAR(64),
+                            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                            updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                        );
+                    """)
+                    cur.execute("""
+                        CREATE TABLE IF NOT EXISTS ai.chat_logs (
+                            id BIGSERIAL PRIMARY KEY,
+                            model_id VARCHAR(255),
+                            role VARCHAR(32),
+                            content TEXT,
+                            client_ip VARCHAR(64),
+                            prompt_tokens INTEGER DEFAULT 0,
+                            completion_tokens INTEGER DEFAULT 0,
+                            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                        );
+                    """)
 
-                # 6. Backward Compatibility Views
-                cur.execute("""
-                    CREATE OR REPLACE VIEW models AS
-                    SELECT id, owned_by, directory_path, variant_name, created_at FROM ai_models;
-                """)
-                cur.execute("""
-                    CREATE OR REPLACE VIEW chat_logs AS
-                    SELECT id::text AS log_id, model_id, role, content, created_at AS timestamp FROM ai_chat_logs;
-                """)
+                    # 7. Sync configured Bronze & DuckLake sources into warehouse.sources
+                    for wh in wh_sources:
+                        cur.execute("""
+                            INSERT INTO warehouse.sources (source_id, source_type, tier, root_path, meta_schema, read_only, updated_at)
+                            VALUES (%s, 'warehouse', 'bronze', %s, '', %s, CURRENT_TIMESTAMP)
+                            ON CONFLICT (source_id) DO UPDATE SET
+                                root_path = EXCLUDED.root_path,
+                                read_only = EXCLUDED.read_only,
+                                updated_at = CURRENT_TIMESTAMP;
+                        """, (wh["id"], wh["path"], wh["read_only"]))
 
-                # 7. Canonical DuckLake Lakehouse Catalog Tables (per O'Reilly DuckLake Guide)
-                cur.execute("""
-                    CREATE TABLE IF NOT EXISTS ducklake_snapshot (
-                        snapshot_id BIGSERIAL PRIMARY KEY,
-                        snapshot_time TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-                        schema_version INT DEFAULT 1
-                    );
+                    for dl in dl_sources:
+                        cur.execute("""
+                            INSERT INTO warehouse.sources (source_id, source_type, tier, root_path, meta_schema, read_only, updated_at)
+                            VALUES (%s, 'ducklake', %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                            ON CONFLICT (source_id) DO UPDATE SET
+                                tier = EXCLUDED.tier,
+                                root_path = EXCLUDED.root_path,
+                                meta_schema = EXCLUDED.meta_schema,
+                                read_only = EXCLUDED.read_only,
+                                updated_at = CURRENT_TIMESTAMP;
+                        """, (dl["id"], dl["tier"], dl["data_path"], dl["meta_schema"], dl["read_only"]))
 
-                    CREATE TABLE IF NOT EXISTS ducklake_snapshot_changes (
-                        id BIGSERIAL PRIMARY KEY,
-                        snapshot_id BIGINT,
-                        schema_version INT DEFAULT 1,
-                        operation VARCHAR(64) NOT NULL,
-                        description TEXT DEFAULT '',
-                        timestamp TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-                    );
+                    conn.commit()
+                    logger.info("PostgreSQL isolated schemas (warehouse, ai, ca, ducklake_*) verified successfully.")
+        except Exception as e:
+            logger.error(f"Failed to initialize PostgreSQL schemas: {e}")
 
-                    CREATE TABLE IF NOT EXISTS ducklake_table (
-                        table_id BIGSERIAL PRIMARY KEY,
-                        table_name VARCHAR(128) NOT NULL,
-                        schema_name VARCHAR(64) DEFAULT 'main',
-                        project_id VARCHAR(64) DEFAULT 'default',
-                        path TEXT NOT NULL,
-                        format VARCHAR(32) DEFAULT 'parquet',
-                        begin_snapshot BIGINT DEFAULT 1,
-                        end_snapshot BIGINT,
-                        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-                        UNIQUE (table_name, project_id)
-                    );
 
-                    CREATE TABLE IF NOT EXISTS ducklake_column (
-                        column_id BIGSERIAL PRIMARY KEY,
-                        table_id BIGINT REFERENCES ducklake_table(table_id) ON DELETE CASCADE,
-                        column_name VARCHAR(128) NOT NULL,
-                        column_type VARCHAR(64) NOT NULL,
-                        ordinal_position INT DEFAULT 0
-                    );
+def cleanup_legacy_public_ducklake_tables(config: Optional[Dict[str, Any]] = None) -> List[str]:
+    """
+    Removes legacy hand-rolled tables/views from `public` so no non-conforming `ducklake_*`
+    or `ai_*` objects remain in `public`. Returns list of dropped objects.
+    """
+    legacy_views = ["models", "chat_logs"]
+    legacy_tables = [
+        "ducklake_projects",
+        "ducklake_tables",
+        "ducklake_raw_files",
+        "ducklake_queries",
+        "ducklake_options",
+        "ducklake_inlined_data",
+        "ducklake_file_column_stats",
+        "ducklake_table_stats",
+        "ducklake_tag",
+        "ducklake_column_tag",
+        "ducklake_data_file",
+        "ducklake_column",
+        "ducklake_table",
+        "ducklake_snapshot_changes",
+        "ducklake_snapshot",
+        "ai_models",
+        "ai_chat_logs",
+        "cert_distribution_tokens",
+        "cert_distribution_logs",
+        "enrolled_apps",
+        "local_ca_install_tokens",
+        "local_ca_certs",
+    ]
+    dropped: List[str] = []
+    with get_pg_connection(config) as conn:
+        with conn.cursor() as cur:
+            for v in legacy_views:
+                cur.execute(f"DROP VIEW IF EXISTS public.{_quote_ident(v)} CASCADE;")
+                dropped.append(f"VIEW public.{v}")
+            for t in legacy_tables:
+                cur.execute(f"DROP TABLE IF EXISTS public.{_quote_ident(t)} CASCADE;")
+                dropped.append(f"TABLE public.{t}")
+        conn.commit()
+    return dropped
 
-                    CREATE TABLE IF NOT EXISTS ducklake_data_file (
-                        data_file_id BIGSERIAL PRIMARY KEY,
-                        table_id BIGINT REFERENCES ducklake_table(table_id) ON DELETE CASCADE,
-                        path TEXT NOT NULL,
-                        file_format VARCHAR(32) DEFAULT 'parquet',
-                        record_count BIGINT DEFAULT 0,
-                        file_size_bytes BIGINT DEFAULT 0,
-                        begin_snapshot BIGINT DEFAULT 1,
-                        end_snapshot BIGINT,
-                        encryption_key TEXT
-                    );
 
-                    CREATE TABLE IF NOT EXISTS ducklake_table_stats (
-                        table_id BIGINT PRIMARY KEY REFERENCES ducklake_table(table_id) ON DELETE CASCADE,
-                        record_count BIGINT DEFAULT 0,
-                        file_count INT DEFAULT 0,
-                        total_size_bytes BIGINT DEFAULT 0,
-                        updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-                    );
-
-                    CREATE TABLE IF NOT EXISTS ducklake_file_column_stats (
-                        data_file_id BIGINT REFERENCES ducklake_data_file(data_file_id) ON DELETE CASCADE,
-                        column_id BIGINT REFERENCES ducklake_column(column_id) ON DELETE CASCADE,
-                        column_size_bytes BIGINT DEFAULT 0,
-                        value_count BIGINT DEFAULT 0,
-                        null_count BIGINT DEFAULT 0,
-                        min_value TEXT,
-                        max_value TEXT,
-                        PRIMARY KEY (data_file_id, column_id)
-                    );
-
-                    CREATE TABLE IF NOT EXISTS ducklake_tag (
-                        table_id BIGINT REFERENCES ducklake_table(table_id) ON DELETE CASCADE,
-                        tag_name VARCHAR(64) NOT NULL,
-                        tag_value TEXT NOT NULL,
-                        PRIMARY KEY (table_id, tag_name)
-                    );
-
-                    CREATE TABLE IF NOT EXISTS ducklake_column_tag (
-                        column_id BIGINT REFERENCES ducklake_column(column_id) ON DELETE CASCADE,
-                        tag_name VARCHAR(64) NOT NULL,
-                        tag_value TEXT NOT NULL,
-                        PRIMARY KEY (column_id, tag_name)
-                    );
-
-                    CREATE TABLE IF NOT EXISTS ducklake_options (
-                        option_name VARCHAR(64) PRIMARY KEY,
-                        option_value TEXT NOT NULL,
-                        updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-                    );
-
-                    CREATE TABLE IF NOT EXISTS ducklake_inlined_data (
-                        inlined_id BIGSERIAL PRIMARY KEY,
-                        table_name VARCHAR(128) NOT NULL,
-                        project_id VARCHAR(64) DEFAULT 'default',
-                        row_data JSONB NOT NULL,
-                        inserted_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-                    );
-                """)
-
-                # Seed initial snapshot and default options if empty
-                cur.execute("""
-                    INSERT INTO ducklake_snapshot (snapshot_id, schema_version)
-                    VALUES (1, 1)
-                    ON CONFLICT (snapshot_id) DO NOTHING;
-
-                    INSERT INTO ducklake_snapshot_changes (snapshot_id, operation, description)
-                    VALUES (1, 'INIT', 'Initial DuckLake catalog snapshot')
-                    ON CONFLICT DO NOTHING;
-
-                    INSERT INTO ducklake_options (option_name, option_value) VALUES
-                        ('data_inlining_row_limit', '10'),
-                        ('parquet_compression', 'zstd'),
-                        ('parquet_version', '1.0'),
-                        ('target_file_size', '512MB'),
-                        ('parquet_row_group_size', '122880'),
-                        ('expire_older_than', '1 month'),
-                        ('hive_file_pattern', 'true')
-                    ON CONFLICT (option_name) DO NOTHING;
-                """)
-
-                conn.commit()
-                logger.info("PostgreSQL DuckLake catalog schemas verified successfully.")
-    except Exception as e:
-        logger.error(f"Failed to initialize PostgreSQL metadata: {e}")
+_PASSTHROUGH_SQL_RE = re.compile(
+    r"postgres_(?:query|execute)|__ducklake_metadata|json_execute_serialized_sql"
+    r"|(?<!\w)\"?query\"?\s*\(",
+    re.IGNORECASE,
+)
 
 
 class DuckLakeEngine:
     """
-    Core DuckLake Lakehouse Engine.
-    Combines DuckDB analytical engine with PostgreSQL metadata cataloging,
-    Parquet persistence, and Data Inlining buffers.
+    Core Native DuckLake Medallion Engine.
+    Uses DuckDB's official `ducklake` extension attached to isolated PostgreSQL
+    META_SCHEMA catalogs (`ducklake_silver`, `ducklake_gold`) and scans multi-drive
+    Bronze `/srv/Warehouse/<mount>/<project>` storage.
     """
 
     def __init__(self, config: Dict[str, Any]):
         self.config = config
         set_config(config)
-        self.ducklake_dir = Path(config["storage"]["ducklake_dir"]).resolve()
-        self.warehouse_dir = Path(config["storage"]["warehouse_dir"]).resolve()
-        self.ducklake_dir.mkdir(parents=True, exist_ok=True)
-        self.warehouse_dir.mkdir(parents=True, exist_ok=True)
+        self.warehouse_sources, self.ducklake_sources = normalize_storage_config(config)
+        validate_storage_sources(self.warehouse_sources, self.ducklake_sources)
 
-        self.conn = duckdb.connect(database=":memory:")
-        self._apply_pragmas()
+        self.warehouse_dir = Path(self.warehouse_sources[0]["path"])
+        self.warehouse_dir.mkdir(parents=True, exist_ok=True)
+        for wh in self.warehouse_sources:
+            if not _is_uri(wh["path"]):
+                Path(wh["path"]).mkdir(parents=True, exist_ok=True)
+
+        default_silver = next((d for d in self.ducklake_sources if d.get("default")), self.ducklake_sources[0])
+        gold_src = next((d for d in self.ducklake_sources if d["tier"] == "gold"), None)
+        self.silver_dir = Path(default_silver["data_path"])
+        self.gold_dir = Path(gold_src["data_path"]) if gold_src else Path("/srv/DuckLakeGold")
+        self.ducklake_dir = self.silver_dir  # legacy attribute alias
+
+        for dl in self.ducklake_sources:
+            if not _is_uri(dl["data_path"]):
+                Path(dl["data_path"]).mkdir(parents=True, exist_ok=True)
+
+        self._root_conn: Optional[duckdb.DuckDBPyConnection] = None
+        self._conn_epoch: int = 0
+        self._thread_local = threading.local()
+        self._init_lock = threading.RLock()
+        self._raw_views: Dict[str, str] = {}
+        self._sandbox_paths: Optional[Tuple[List[str], List[str]]] = None
+        self.staging_dir = self._init_staging_dir()
+
         if self.config.get("ducklake", {}).get("auto_scan_on_startup", True):
             try:
                 self.scan_and_sync()
             except Exception as e:
-                logger.warning(f"Initial DuckLake storage scan failed: {e}")
-
-    def _apply_pragmas(self):
-        mem_limit = self.config.get("ducklake", {}).get("memory_limit", "1GB")
-        threads = self.config.get("ducklake", {}).get("threads", 4)
-        try:
-            self.conn.execute(f"PRAGMA memory_limit='{mem_limit}';")
-            self.conn.execute(f"PRAGMA threads={threads};")
-            logger.info(f"DuckLake Engine initialized (memory_limit={mem_limit}, threads={threads})")
-        except Exception as e:
-            logger.warning(f"Failed to set DuckDB pragmas: {e}")
+                logger.warning(f"Initial Medallion storage sync deferred: {e}")
 
     def get_pg_connection(self):
-        """Helper to get a PostgreSQL connection using the engine's configuration."""
+        """Returns a context-managed PostgreSQL connection."""
         return get_pg_connection(self.config)
 
     @staticmethod
     def sanitize_table_name(name: str) -> str:
-        clean = re.sub(r"[^a-zA-Z0-9_]", "_", name.strip().lower())
-        clean = re.sub(r"_+", "_", clean).strip("_")
-        if not clean or clean[0].isdigit():
-            clean = f"t_{clean}"
-        return clean[:63]
+        return _sanitize_ident(name, "t")
 
-    def get_option(self, option_name: str, default: Any = None) -> Any:
-        """Retrieves a DuckLake configuration parameter from PostgreSQL catalog."""
+    @staticmethod
+    def _project_to_schema(project_id: Optional[str]) -> Tuple[str, str]:
+        """Maps project_id ('default' -> 'main') to (project_id, ducklake_schema_name)."""
+        if not project_id or str(project_id).strip().lower() in {"", "default", "main"}:
+            return "default", "main"
+        pid = _sanitize_ident(project_id, "p")
+        return pid, pid
+
+    def _get_ducklake_source(self, tier_or_id: Optional[str] = None) -> Dict[str, Any]:
+        target = (tier_or_id or "").strip().lower()
+        if target:
+            for dl in self.ducklake_sources:
+                if dl["id"] == target or dl["tier"] == target:
+                    return dl
+        return next((d for d in self.ducklake_sources if d.get("default")), self.ducklake_sources[0])
+
+    def _is_catalog_initialized(self, dl_source: Dict[str, Any]) -> bool:
+        """
+        Checks whether ducklake_metadata already exists for this source.
+        When initialized, ATTACH omits DATA_PATH so DuckLake loads it from PostgreSQL.
+        """
+        uri = dl_source.get("catalog_uri")
+        if uri and not str(uri).startswith("ducklake:postgres:"):
+            meta_file = str(uri).removeprefix("ducklake:")
+            return os.path.exists(meta_file) and os.path.getsize(meta_file) > 0
+
         try:
-            with self.get_pg_connection() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("SELECT option_value FROM ducklake_options WHERE option_name = %s;", (option_name,))
-                    row = cur.fetchone()
-                    if row:
-                        return row[0]
+            with self.get_pg_connection() as pg_conn:
+                with pg_conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT 1 FROM information_schema.tables
+                        WHERE table_schema = %s AND table_name = 'ducklake_metadata';
+                        """,
+                        (dl_source["meta_schema"],),
+                    )
+                    return cur.fetchone() is not None
+        except Exception:
+            return False
+
+    def _build_attach_sql(self, dl_source: Dict[str, Any]) -> str:
+        alias = _quote_ident(dl_source["id"])
+        meta_schema = dl_source["meta_schema"]
+        uri = dl_source.get("catalog_uri")
+        is_pg = not uri or str(uri).startswith("ducklake:postgres:")
+        if not uri:
+            uri = f"ducklake:postgres:{build_pg_conninfo(self.config)}"
+
+        initialized = self._is_catalog_initialized(dl_source)
+        opts: List[str] = []
+
+        if not initialized:
+            opts.append(f"DATA_PATH {_quote_lit(dl_source['data_path'])}")
+        elif dl_source.get("override_data_path"):
+            opts.append(f"DATA_PATH {_quote_lit(dl_source['data_path'])}")
+            opts.append("OVERRIDE_DATA_PATH true")
+
+        if is_pg:
+            opts.append(f"META_SCHEMA {_quote_lit(meta_schema)}")
+        if dl_source.get("read_only"):
+            opts.append("READ_ONLY")
+
+        opt_clause = f" ({', '.join(opts)})" if opts else ""
+        return f"ATTACH {_quote_lit(uri)} AS {alias}{opt_clause};"
+
+    def _configure_connection(self, conn: duckdb.DuckDBPyConnection):
+        mem_limit = self.config.get("ducklake", {}).get("memory_limit", "1GB")
+        threads = int(self.config.get("ducklake", {}).get("threads", 4))
+        conn.execute(f"PRAGMA memory_limit={_quote_lit(mem_limit)};")
+        conn.execute(f"PRAGMA threads={threads};")
+        conn.execute("LOAD ducklake;")
+
+        # Load postgres extension only when needed by postgres-backed DuckLake sources
+        needs_pg = any(
+            not dl.get("catalog_uri") or str(dl.get("catalog_uri", "")).startswith("ducklake:postgres:")
+            for dl in self.ducklake_sources
+        )
+        if needs_pg:
+            conn.execute("LOAD postgres;")
+
+        inlining_limit = int(self.config.get("ducklake", {}).get("data_inlining_row_limit", 10))
+        with self._init_lock:
+            for dl in self.ducklake_sources:
+                if not _is_uri(dl["data_path"]):
+                    Path(dl["data_path"]).mkdir(parents=True, exist_ok=True)
+                attach_sql = self._build_attach_sql(dl)
+                conn.execute(attach_sql)
+                try:
+                    conn.execute(
+                        f"CALL {_quote_ident(dl['id'])}.set_option('data_inlining_row_limit', {inlining_limit});"
+                    )
+                except Exception:
+                    pass
+
+        default_src = self._get_ducklake_source(None)
+        conn.execute(f"USE {_quote_ident(default_src['id'])};")
+
+        # Refresh temp raw Bronze views on this thread's connection
+        if self.config.get("ducklake", {}).get("auto_create_views", True):
+            for vname, expr in list(self._raw_views.items()):
+                try:
+                    conn.execute(f"CREATE OR REPLACE TEMP VIEW {_quote_ident(vname)} AS SELECT * FROM {expr};")
+                except Exception:
+                    pass
+
+    def _init_staging_dir(self) -> Path:
+        """
+        Private staging area for uploads and exports. It sits outside the lakes and
+        warehouse so scans never register half-written files, but inside the paths
+        DuckDB is allowed to access.
+        """
+        cache_dir = self.config.get("storage", {}).get("db_cache_dir")
+        if cache_dir:
+            try:
+                staging = (Path(cache_dir) / "staging").resolve()
+                staging.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if os.access(staging, os.W_OK | os.X_OK):
+                    return staging
+            except OSError:
+                pass
+        staging = Path(tempfile.mkdtemp(prefix="ducklake_staging_")).resolve()
+        logger.warning(f"db_cache_dir is not writable; staging uploads in {staging}")
+        return staging
+
+    def _compute_sandbox_paths(self) -> Tuple[List[str], List[str]]:
+        """
+        Returns (directories, files) DuckDB may access. DuckDB checks the resolved path,
+        so targets of symlinks inside the warehouse (mounted SSD/USB drives) are listed too.
+        """
+        dirs = {str(self.staging_dir)}
+        files = set()
+        for path in [w["path"] for w in self.warehouse_sources] + [d["data_path"] for d in self.ducklake_sources]:
+            dirs.add(str(path) if _is_uri(path) else str(Path(path).resolve()))
+
+        for wh in self.warehouse_sources:
+            if _is_uri(wh["path"]):
+                continue
+            visited = set()
+            for root, subdirs, names in os.walk(str(wh["path"]), followlinks=True):
+                real_root = os.path.realpath(root)
+                if real_root in visited:
+                    subdirs[:] = []
+                    continue
+                visited.add(real_root)
+                subdirs[:] = [d for d in subdirs if not d.startswith(".")]
+                for d in subdirs:
+                    full = os.path.join(root, d)
+                    if os.path.islink(full):
+                        dirs.add(os.path.realpath(full))
+                for n in names:
+                    full = os.path.join(root, n)
+                    if not n.startswith(".") and os.path.islink(full) and os.path.isfile(full):
+                        files.add(os.path.realpath(full))
+        return sorted(f"{d.rstrip('/')}/" for d in dirs), sorted(files)
+
+    def _apply_sandbox(self, conn: duckdb.DuckDBPyConnection):
+        """
+        Restricts DuckDB file access to the lakes, warehouse and staging directories.
+
+        /ducklake/query runs caller-supplied SQL, so without this any client could read or
+        write arbitrary files as the service user. Must run after extensions are loaded and
+        catalogs attached, because both are blocked afterwards. Errors propagate: the engine
+        must not serve SQL unsandboxed unless ducklake.sandbox is explicitly false.
+        """
+        if not self.config.get("ducklake", {}).get("sandbox", True):
+            self._sandbox_paths = None
+            logger.warning("DuckDB sandbox disabled (ducklake.sandbox: false): SQL can access the whole filesystem.")
+            return
+        paths = self._compute_sandbox_paths()
+        conn.execute("SET allowed_directories = ?;", [paths[0]])
+        conn.execute("SET allowed_paths = ?;", [paths[1]])
+        conn.execute("SET enable_external_access = false;")
+        self._sandbox_paths = paths
+        logger.info(f"DuckDB sandbox enabled; file access limited to {paths[0]}")
+
+    def _refresh_sandbox(self):
+        """Reconnects if warehouse symlinks changed, since a live sandbox cannot be widened."""
+        if self._root_conn is not None and self._sandbox_paths is not None:
+            if self._compute_sandbox_paths() != self._sandbox_paths:
+                self._reset_thread_connections()
+
+    def _ensure_root_conn(self) -> duckdb.DuckDBPyConnection:
+        with self._init_lock:
+            if self._root_conn is None:
+                root = duckdb.connect(database=":memory:")
+                self._configure_connection(root)
+                self._apply_sandbox(root)
+                self._root_conn = root
+            return self._root_conn
+
+    def _get_conn(self) -> duckdb.DuckDBPyConnection:
+        """Returns a thread-local DuckDB cursor backed by a single root DuckLake connection."""
+        root = self._ensure_root_conn()
+        epoch = self._conn_epoch
+        cursor = getattr(self._thread_local, "conn", None)
+        cursor_epoch = getattr(self._thread_local, "epoch", -1)
+        if cursor is None or cursor_epoch != epoch:
+            cursor = root.cursor()
+            default_src = self._get_ducklake_source(None)
+            cursor.execute(f"USE {_quote_ident(default_src['id'])};")
+            if self.config.get("ducklake", {}).get("auto_create_views", True):
+                for vname, expr in list(self._raw_views.items()):
+                    try:
+                        cursor.execute(f"CREATE OR REPLACE TEMP VIEW {_quote_ident(vname)} AS SELECT * FROM {expr};")
+                    except Exception:
+                        pass
+            self._thread_local.conn = cursor
+            self._thread_local.epoch = epoch
+        return cursor
+
+    def _reset_thread_connections(self):
+        with self._init_lock:
+            self._conn_epoch += 1
+            cursor = getattr(self._thread_local, "conn", None)
+            if cursor is not None:
+                try:
+                    cursor.close()
+                except Exception:
+                    pass
+                self._thread_local.conn = None
+            if self._root_conn is not None:
+                try:
+                    self._root_conn.close()
+                except Exception:
+                    pass
+                self._root_conn = None
+
+    def _apply_pragmas(self):
+        self.warehouse_sources, self.ducklake_sources = normalize_storage_config(self.config)
+        validate_storage_sources(self.warehouse_sources, self.ducklake_sources)
+        self._reset_thread_connections()
+
+    def _ensure_project_schema(self, conn: duckdb.DuckDBPyConnection, catalog_id: str, schema_name: str):
+        if schema_name != "main":
+            conn.execute(f"CREATE SCHEMA IF NOT EXISTS {_quote_ident(catalog_id)}.{_quote_ident(schema_name)};")
+
+    def _validate_sql_storage_isolation(self, sql_query: str) -> Optional[str]:
+        """
+        Blocks direct COPY ... TO writes into any managed DuckLake DATA_PATH, and functions
+        that would send SQL to PostgreSQL through DuckLake's metadata connection. Those run
+        outside DuckDB's file sandbox with the privileges of the PostgreSQL role. Functions
+        that execute SQL built at runtime are blocked too, as they would hide such calls.
+        """
+        if self.config.get("ducklake", {}).get("sandbox", True):
+            stripped = re.sub(r"/\*[\s\S]*?\*/|--[^\n]*", " ", sql_query)
+            for text in (sql_query, stripped):
+                if _PASSTHROUGH_SQL_RE.search(text):
+                    return (
+                        "PostgreSQL pass-through and dynamic SQL functions are not allowed "
+                        "while ducklake.sandbox is enabled."
+                    )
+        copy_targets = re.findall(r"\bCOPY\b[\s\S]*?\bTO\b\s+(['\"])([^'\"]+)\1", sql_query, flags=re.IGNORECASE)
+        for _, target in copy_targets:
+            for dl in self.ducklake_sources:
+                if _paths_overlap(target, dl["data_path"]):
+                    return (
+                        f"Direct COPY TO inside DuckLake DATA_PATH '{dl['data_path']}' is forbidden. "
+                        f"Use CREATE TABLE / INSERT INTO on catalog '{dl['id']}'."
+                    )
+        return None
+
+    # ==========================================================================
+    # Catalog Options & Snapshots (Native DuckLake Functions)
+    # ==========================================================================
+    def get_options(self, tier: Optional[str] = None) -> Dict[str, str]:
+        dl = self._get_ducklake_source(tier)
+        conn = self._get_conn()
+        rows = conn.execute(f"SELECT option_name, value FROM {_quote_ident(dl['id'])}.options();").fetchall()
+        return {str(r[0]): str(r[1]) for r in rows}
+
+    def get_option(self, option_name: str, default: Any = None, tier: Optional[str] = None) -> Any:
+        try:
+            opts = self.get_options(tier=tier)
+            if option_name in opts:
+                return opts[option_name]
         except Exception:
             pass
         return default
 
-    def set_option(self, option_name: str, option_value: Any):
-        """Sets a DuckLake configuration parameter in PostgreSQL catalog (Chapter 5: CALL set_option)."""
-        try:
-            with self.get_pg_connection() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("""
-                        INSERT INTO ducklake_options (option_name, option_value, updated_at)
-                        VALUES (%s, %s, CURRENT_TIMESTAMP)
-                        ON CONFLICT (option_name) DO UPDATE SET option_value = EXCLUDED.option_value, updated_at = CURRENT_TIMESTAMP;
-                    """, (option_name, str(option_value)))
-                    conn.commit()
-        except Exception as e:
-            logger.warning(f"Failed to set DuckLake option {option_name}: {e}")
+    def set_option(self, option_name: str, option_value: Any, tier: Optional[str] = None):
+        dl = self._get_ducklake_source(tier)
+        conn = self._get_conn()
+        val_str = str(option_value)
+        if val_str.isdigit():
+            val_sql = val_str
+        else:
+            val_sql = _quote_lit(val_str)
+        conn.execute(f"CALL {_quote_ident(dl['id'])}.set_option({_quote_lit(option_name)}, {val_sql});")
 
-    def create_snapshot(self, operation: str, description: str = "") -> int:
-        """Creates a new transactional snapshot in the DuckLake catalog (Chapter 4)."""
+    def get_snapshots(self, limit: int = 100, tier: Optional[str] = None) -> List[Dict[str, Any]]:
+        dl = self._get_ducklake_source(tier)
         try:
-            with self.get_pg_connection() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("INSERT INTO ducklake_snapshot (snapshot_time, schema_version) VALUES (CURRENT_TIMESTAMP, 1) RETURNING snapshot_id;")
-                    snap_id = cur.fetchone()[0]
-                    cur.execute("""
-                        INSERT INTO ducklake_snapshot_changes (snapshot_id, schema_version, operation, description, timestamp)
-                        VALUES (%s, 1, %s, %s, CURRENT_TIMESTAMP);
-                    """, (snap_id, operation, description))
-                    conn.commit()
-                    return snap_id
+            conn = self._get_conn()
+            rows = conn.execute(
+                f"""
+                SELECT snapshot_id, snapshot_time, schema_version, changes, author, commit_message
+                FROM {_quote_ident(dl['id'])}.snapshots()
+                ORDER BY snapshot_id DESC
+                LIMIT {int(max(1, limit))};
+                """
+            ).fetchall()
+            out = []
+            for r in rows:
+                changes = r[3]
+                if isinstance(changes, dict):
+                    op = ",".join(changes.keys()) or "SNAPSHOT"
+                    desc = json.dumps(changes, default=str)
+                else:
+                    op = "SNAPSHOT"
+                    desc = str(changes or "")
+                out.append({
+                    "catalog": dl["id"],
+                    "tier": dl["tier"],
+                    "snapshot_id": r[0],
+                    "snapshot_time": r[1].isoformat() if hasattr(r[1], "isoformat") else str(r[1]),
+                    "schema_version": r[2],
+                    "operation": op,
+                    "description": r[5] or desc,
+                    "author": r[4],
+                })
+            return out
         except Exception as e:
-            logger.warning(f"Failed to record DuckLake snapshot: {e}")
-            return 1
-
-    def get_snapshots(self, limit: int = 100) -> List[Dict[str, Any]]:
-        """Retrieves DuckLake catalog snapshot transaction history (Chapter 4: FROM snapshots())."""
-        try:
-            with self.get_pg_connection() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("""
-                        SELECT s.snapshot_id, s.snapshot_time, s.schema_version, 
-                               COALESCE(sc.operation, 'SNAPSHOT') AS operation, 
-                               COALESCE(sc.description, '') AS description
-                        FROM ducklake_snapshot s
-                        LEFT JOIN ducklake_snapshot_changes sc ON s.snapshot_id = sc.snapshot_id
-                        ORDER BY s.snapshot_id DESC LIMIT %s;
-                    """, (limit,))
-                    rows = cur.fetchall()
-                    return [
-                        {
-                            "snapshot_id": r[0],
-                            "snapshot_time": r[1].isoformat() if hasattr(r[1], "isoformat") else str(r[1]),
-                            "schema_version": r[2],
-                            "operation": r[3],
-                            "description": r[4]
-                        }
-                        for r in rows
-                    ]
-        except Exception as e:
-            logger.warning(f"Failed to fetch DuckLake snapshots: {e}")
+            logger.warning(f"Failed to fetch DuckLake snapshots for {dl['id']}: {e}")
             return []
+
+    # ==========================================================================
+    # Bronze Warehouse Scanning & DuckLake Catalog Sync
+    # ==========================================================================
+    def _walk_warehouse_root(self, wh_source: Dict[str, Any]) -> Tuple[List[Tuple[Path, Path]], int]:
+        """Cycle-safe recursive walk across a Bronze root including mounted/symlinked subdirs."""
+        base_path = Path(wh_source["path"])
+        results: List[Tuple[Path, Path]] = []
+        if not base_path.exists():
+            return results, 0
+
+        visited_dirs = set()
+        for root, dirs, files in os.walk(str(base_path), followlinks=True):
+            try:
+                st = os.stat(root)
+                dir_key = (st.st_dev, st.st_ino)
+                if dir_key in visited_dirs:
+                    dirs[:] = []
+                    continue
+                visited_dirs.add(dir_key)
+            except OSError:
+                dirs[:] = []
+                continue
+
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            for fname in files:
+                if (fname.startswith(".") and fname != ".env") or fname.endswith((".tmp", ".part")):
+                    continue
+                fpath = Path(root) / fname
+                if fpath.is_file():
+                    results.append((base_path, fpath))
+        return results, len(results)
 
     def scan_and_sync(self) -> Dict[str, Any]:
         """
-        Scans /srv/DuckLake for Parquet files and /srv/Warehouse for raw datasets.
-        Registers schemas, project partitions, and metadata in PostgreSQL, and creates views in DuckDB.
+        Syncs Bronze /srv/Warehouse mounts & files into PostgreSQL `warehouse.raw_files`,
+        ensures native DuckLake catalogs (Silver & Gold) are attached and their project
+        schemas registered in `warehouse.projects`, and exposes Bronze `raw_*` temp views.
+        Never writes or modifies files inside DuckLake DATA_PATHs.
         """
-        stats = {"parquet_tables": 0, "warehouse_files": 0, "projects": 0, "errors": []}
-        
-        # 1. Scan Parquet Files in DuckLake
-        parquet_files = list(self.ducklake_dir.rglob("*.parquet"))
-        for pfile in parquet_files:
-            try:
-                rel_parts = pfile.relative_to(self.ducklake_dir).with_suffix("").parts
-                if len(rel_parts) == 1:
-                    proj_id = "default"
-                    table_name = self.sanitize_table_name(rel_parts[0])
-                    short_name = table_name
-                else:
-                    proj_id = self.sanitize_table_name(rel_parts[0])
-                    table_name = self.sanitize_table_name("_".join(rel_parts))
-                    short_name = self.sanitize_table_name(f"{rel_parts[-2]}_{rel_parts[-1]}")
-                p_str = str(pfile.resolve())
-                
-                # Extract schema & row count using DuckDB
-                schema_rows = self.conn.execute(f"DESCRIBE SELECT * FROM parquet_scan('{p_str}') LIMIT 0").fetchall()
-                schema_info = [{"name": row[0], "type": row[1]} for row in schema_rows]
-                
-                row_count_res = self.conn.execute(f"SELECT count(*) FROM parquet_scan('{p_str}')").fetchone()
-                row_count = row_count_res[0] if row_count_res else 0
-                file_size = pfile.stat().st_size
+        stats: Dict[str, Any] = {
+            "parquet_tables": 0,
+            "warehouse_files": 0,
+            "warehouse_mounts": [],
+            "projects": 0,
+            "errors": [],
+        }
 
-                # Register project and table in PostgreSQL
-                with self.get_pg_connection() as pg_conn:
-                    with pg_conn.cursor() as cur:
-                        if proj_id != "default":
-                            cur.execute("""
-                                INSERT INTO ducklake_projects (project_id, display_name, description)
-                                VALUES (%s, %s, %s)
-                                ON CONFLICT (project_id) DO NOTHING;
-                            """, (proj_id, rel_parts[0], f"Project partition for {rel_parts[0]}"))
+        self._refresh_sandbox()
+        conn = self._get_conn()
+        # 1. Inspect native DuckLake tables across Silver & Gold catalogs
+        dl_tables = self.list_ducklake_tables()
+        stats["parquet_tables"] = len(dl_tables)
+        discovered_projects = {"default"}
+        for t in dl_tables:
+            if t.get("project_id"):
+                discovered_projects.add(t["project_id"])
 
-                        cur.execute("""
-                            INSERT INTO ducklake_tables (table_name, project_id, source_path, format, row_count, file_size_bytes, schema_info, updated_at)
-                            VALUES (%s, %s, %s, 'parquet', %s, %s, %s, CURRENT_TIMESTAMP)
-                            ON CONFLICT (table_name) DO UPDATE SET
-                                project_id = EXCLUDED.project_id,
-                                source_path = EXCLUDED.source_path,
-                                row_count = EXCLUDED.row_count,
-                                file_size_bytes = EXCLUDED.file_size_bytes,
-                                schema_info = EXCLUDED.schema_info,
-                                updated_at = CURRENT_TIMESTAMP;
-                        """, (table_name, proj_id, p_str, row_count, file_size, json.dumps(schema_info)))
-
-                        # Canonical DuckLake Guide catalog tables
-                        cur.execute("""
-                            INSERT INTO ducklake_table (table_name, schema_name, project_id, path, format, begin_snapshot)
-                            VALUES (%s, 'main', %s, %s, 'parquet', 1)
-                            ON CONFLICT (table_name, project_id) DO UPDATE SET
-                                path = EXCLUDED.path,
-                                format = EXCLUDED.format
-                            RETURNING table_id;
-                        """, (table_name, proj_id, p_str))
-                        t_row = cur.fetchone()
-                        t_id = t_row[0] if t_row else None
-
-                        if t_id:
-                            for idx, col in enumerate(schema_info):
-                                cur.execute("""
-                                    INSERT INTO ducklake_column (table_id, column_name, column_type, ordinal_position)
-                                    VALUES (%s, %s, %s, %s)
-                                    ON CONFLICT DO NOTHING;
-                                """, (t_id, col["name"], col["type"], idx))
-
-                            cur.execute("""
-                                INSERT INTO ducklake_data_file (table_id, path, file_format, record_count, file_size_bytes, begin_snapshot)
-                                VALUES (%s, %s, 'parquet', %s, %s, 1)
-                                ON CONFLICT DO NOTHING;
-                            """, (t_id, p_str, row_count, file_size))
-
-                            cur.execute("""
-                                INSERT INTO ducklake_table_stats (table_id, record_count, file_count, total_size_bytes, updated_at)
-                                VALUES (%s, %s, 1, %s, CURRENT_TIMESTAMP)
-                                ON CONFLICT (table_id) DO UPDATE SET
-                                    record_count = EXCLUDED.record_count,
-                                    file_count = 1,
-                                    total_size_bytes = EXCLUDED.total_size_bytes,
-                                    updated_at = CURRENT_TIMESTAMP;
-                            """, (t_id, row_count, file_size))
-
-                        # Check for inlined data records for this table (Chapter 3)
-                        cur.execute("SELECT row_data FROM ducklake_inlined_data WHERE table_name = %s AND project_id = %s;", (table_name, proj_id))
-                        i_rows = cur.fetchall()
-
-                        pg_conn.commit()
-
-                # Expose view in DuckDB for instant SQL querying (uniting Parquet and inlined buffer if present)
-                if self.config.get("ducklake", {}).get("auto_create_views", True):
-                    if i_rows:
-                        i_df = pd.DataFrame([r[0] for r in i_rows])
-                        self.conn.register(f"_inlined_{table_name}", i_df)
-                        self.conn.execute(f'''
-                            CREATE OR REPLACE VIEW "{table_name}" AS
-                            SELECT * FROM parquet_scan('{p_str}')
-                            UNION ALL BY NAME
-                            SELECT * FROM "_inlined_{table_name}";
-                        ''')
-                    else:
-                        self.conn.execute(f'CREATE OR REPLACE VIEW "{table_name}" AS SELECT * FROM parquet_scan(\'{p_str}\');')
-                    if short_name != table_name:
-                        self.conn.execute(f'CREATE OR REPLACE VIEW "{short_name}" AS SELECT * FROM "{table_name}";')
-
-                stats["parquet_tables"] += 1
-            except Exception as e:
-                err_msg = f"Failed to register parquet file {pfile}: {e}"
-                logger.error(err_msg)
-                stats["errors"].append(err_msg)
-
-        # 2. Scan Raw Warehouse Files Recursively (all formats and categories)
+        # 2. Scan all Bronze warehouse_sources (followlinks=True for cluster/, usb3/, etc.)
         existing_wh_paths = set()
-        for root, dirs, files in os.walk(str(self.warehouse_dir)):
-            dirs[:] = [d for d in dirs if not d.startswith(".")]
-            for f in files:
-                if f.startswith(".") and f != ".env":
-                    continue
-                if f.endswith(".tmp") or f.endswith(".part"):
-                    continue
-                f_path = Path(root) / f
-                if not f_path.is_file():
-                    continue
+        discovered_mounts: Dict[str, str] = {}
+        new_raw_views: Dict[str, str] = {}
+        raw_stem_counts: Dict[str, int] = {}
 
+        for wh in self.warehouse_sources:
+            wh_files, _ = self._walk_warehouse_root(wh)
+            for base_path, fpath in wh_files:
                 try:
-                    f_str = str(f_path.resolve())
+                    f_str = str(fpath)
                     existing_wh_paths.add(f_str)
-                    f_size = f_path.stat().st_size
-                    rel_p = f_path.relative_to(self.warehouse_dir)
-                    rel_parts = rel_p.parts
-                    rel_path_str = str(rel_p)
+                    f_size = fpath.stat().st_size
+                    rel_p = fpath.relative_to(base_path)
+                    mount_name, proj_id, category = parse_warehouse_rel_path(rel_p)
+                    discovered_projects.add(proj_id)
 
-                    # Determine category and project partition
-                    if len(rel_parts) > 1:
-                        top_folder = rel_parts[0]
-                        category = top_folder
-                        proj_id = self.sanitize_table_name(top_folder)
-                        proj_name = top_folder
-                    else:
-                        category = "general"
-                        proj_id = "default"
-                        proj_name = "Default Lake"
+                    mount_dir = base_path / rel_p.parts[0] if len(rel_p.parts) >= 2 else base_path
+                    discovered_mounts[f"{wh['id']}:{mount_name}"] = str(mount_dir)
 
-                    ext = f_path.suffix.lower()
-                    f_format = ext.lstrip(".") if ext else "unknown"
-                    if not f_format:
-                        f_format = "unknown"
-                    schema_info = []
+                    ext = fpath.suffix.lower()
+                    f_format = ext.lstrip(".") or "unknown"
+                    schema_info: List[Dict[str, str]] = []
+                    escaped_f = _quote_lit(str(fpath.resolve()))
 
-                    # Sample CSV / JSON schemas via DuckDB where possible
                     if ext in {".csv", ".tsv"}:
                         try:
-                            d_schema = self.conn.execute(f"DESCRIBE SELECT * FROM read_csv_auto('{f_str}') LIMIT 0").fetchall()
+                            d_schema = conn.execute(f"DESCRIBE SELECT * FROM read_csv_auto({escaped_f}) LIMIT 0").fetchall()
                             schema_info = [{"name": r[0], "type": r[1]} for r in d_schema]
-                            raw_view_name = f"raw_{self.sanitize_table_name(f_path.stem)}"
-                            self.conn.execute(f'CREATE OR REPLACE VIEW "{raw_view_name}" AS SELECT * FROM read_csv_auto(\'{f_str}\');')
+                            stem_id = _sanitize_ident(fpath.stem, "raw")
+                            raw_stem_counts[stem_id] = raw_stem_counts.get(stem_id, 0) + 1
+                            new_raw_views[f"raw_{mount_name}_{stem_id}"] = f"read_csv_auto({escaped_f})"
+                            if raw_stem_counts[stem_id] == 1:
+                                new_raw_views[f"raw_{stem_id}"] = f"read_csv_auto({escaped_f})"
                         except Exception:
                             pass
                     elif ext in {".json", ".jsonl"}:
                         try:
-                            d_schema = self.conn.execute(f"DESCRIBE SELECT * FROM read_json_auto('{f_str}') LIMIT 0").fetchall()
+                            d_schema = conn.execute(f"DESCRIBE SELECT * FROM read_json_auto({escaped_f}) LIMIT 0").fetchall()
                             schema_info = [{"name": r[0], "type": r[1]} for r in d_schema]
-                            raw_view_name = f"raw_{self.sanitize_table_name(f_path.stem)}"
-                            self.conn.execute(f'CREATE OR REPLACE VIEW "{raw_view_name}" AS SELECT * FROM read_json_auto(\'{f_str}\');')
+                            stem_id = _sanitize_ident(fpath.stem, "raw")
+                            raw_stem_counts[stem_id] = raw_stem_counts.get(stem_id, 0) + 1
+                            new_raw_views[f"raw_{mount_name}_{stem_id}"] = f"read_json_auto({escaped_f})"
+                            if raw_stem_counts[stem_id] == 1:
+                                new_raw_views[f"raw_{stem_id}"] = f"read_json_auto({escaped_f})"
                         except Exception:
                             pass
 
-                    with self.get_pg_connection() as pg_conn:
-                        with pg_conn.cursor() as cur:
-                            if proj_id != "default":
-                                cur.execute("""
-                                    INSERT INTO ducklake_projects (project_id, display_name, description)
-                                    VALUES (%s, %s, %s)
-                                    ON CONFLICT (project_id) DO NOTHING;
-                                """, (proj_id, proj_name, f"Project partition for {proj_name}"))
-
-                            cur.execute("""
-                                INSERT INTO ducklake_raw_files (
-                                    file_path, project_id, file_name, relative_path, category,
-                                    file_format, file_size_bytes, schema_info, last_scanned
+                    try:
+                        with self.get_pg_connection() as pg_conn:
+                            with pg_conn.cursor() as cur:
+                                if proj_id != "default":
+                                    cur.execute(
+                                        """
+                                        INSERT INTO warehouse.projects (project_id, display_name, description)
+                                        VALUES (%s, %s, %s)
+                                        ON CONFLICT (project_id) DO NOTHING;
+                                        """,
+                                        (proj_id, proj_id, f"Project partition for {proj_id}"),
+                                    )
+                                cur.execute(
+                                    """
+                                    INSERT INTO warehouse.raw_files (
+                                        file_path, source_id, warehouse_mount, project_id, file_name,
+                                        relative_path, category, file_format, file_size_bytes,
+                                        schema_info, last_scanned
+                                    )
+                                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                                    ON CONFLICT (file_path) DO UPDATE SET
+                                        source_id = EXCLUDED.source_id,
+                                        warehouse_mount = EXCLUDED.warehouse_mount,
+                                        project_id = EXCLUDED.project_id,
+                                        file_name = EXCLUDED.file_name,
+                                        relative_path = EXCLUDED.relative_path,
+                                        category = EXCLUDED.category,
+                                        file_format = EXCLUDED.file_format,
+                                        file_size_bytes = EXCLUDED.file_size_bytes,
+                                        schema_info = EXCLUDED.schema_info,
+                                        last_scanned = CURRENT_TIMESTAMP;
+                                    """,
+                                    (
+                                        f_str,
+                                        wh["id"],
+                                        mount_name,
+                                        proj_id,
+                                        fpath.name,
+                                        str(rel_p),
+                                        category,
+                                        f_format,
+                                        f_size,
+                                        json.dumps(schema_info),
+                                    ),
                                 )
-                                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
-                                ON CONFLICT (file_path) DO UPDATE SET
-                                    project_id = EXCLUDED.project_id,
-                                    file_name = EXCLUDED.file_name,
-                                    relative_path = EXCLUDED.relative_path,
-                                    category = EXCLUDED.category,
-                                    file_format = EXCLUDED.file_format,
-                                    file_size_bytes = EXCLUDED.file_size_bytes,
-                                    schema_info = EXCLUDED.schema_info,
-                                    last_scanned = CURRENT_TIMESTAMP;
-                            """, (f_str, proj_id, f, rel_path_str, category, f_format, f_size, json.dumps(schema_info)))
-                            pg_conn.commit()
+                                pg_conn.commit()
+                    except Exception as pg_err:
+                        logger.debug(f"PG warehouse sync skipped for {f_str}: {pg_err}")
 
                     stats["warehouse_files"] += 1
                 except Exception as e:
-                    err_msg = f"Failed to catalog raw file {f_path}: {e}"
+                    err_msg = f"Failed to catalog raw file {fpath}: {e}"
                     logger.error(err_msg)
                     stats["errors"].append(err_msg)
 
-        # Prune raw files deleted from disk
+        # Register discovered projects from DuckLake schemas & prune deleted Bronze files
         try:
             with self.get_pg_connection() as pg_conn:
                 with pg_conn.cursor() as cur:
-                    cur.execute("SELECT file_path FROM ducklake_raw_files;")
+                    for pid in discovered_projects:
+                        if pid != "default":
+                            cur.execute(
+                                """
+                                INSERT INTO warehouse.projects (project_id, display_name, description)
+                                VALUES (%s, %s, %s)
+                                ON CONFLICT (project_id) DO NOTHING;
+                                """,
+                                (pid, pid, f"Project partition for {pid}"),
+                            )
+                    cur.execute("SELECT file_path FROM warehouse.raw_files;")
                     db_paths = [r[0] for r in cur.fetchall()]
                     deleted_paths = [p for p in db_paths if p not in existing_wh_paths]
                     if deleted_paths:
-                        cur.execute("DELETE FROM ducklake_raw_files WHERE file_path = ANY(%s);", (deleted_paths,))
-                        pg_conn.commit()
-                        logger.info(f"Pruned {len(deleted_paths)} deleted warehouse files from catalog.")
+                        cur.execute("DELETE FROM warehouse.raw_files WHERE file_path = ANY(%s);", (deleted_paths,))
+                    pg_conn.commit()
         except Exception as prune_err:
-            logger.warning(f"Failed to prune deleted warehouse files: {prune_err}")
+            logger.debug(f"Warehouse prune/project sync skipped: {prune_err}")
 
-        # 3. Expose Canonical DuckLake Metadata Views in DuckDB (Chapter 4: FROM snapshots())
-        try:
-            with self.get_pg_connection() as pg_conn:
-                with pg_conn.cursor() as cur:
-                    # snapshots view
-                    cur.execute("""
-                        SELECT s.snapshot_id, s.snapshot_time, s.schema_version, 
-                               COALESCE(sc.operation, 'SNAPSHOT') AS operation, 
-                               COALESCE(sc.description, '') AS description
-                        FROM ducklake_snapshot s
-                        LEFT JOIN ducklake_snapshot_changes sc ON s.snapshot_id = sc.snapshot_id
-                        ORDER BY s.snapshot_id DESC LIMIT 100;
-                    """)
-                    snaps = cur.fetchall()
-                    if snaps:
-                        snap_df = pd.DataFrame(snaps, columns=["snapshot_id", "snapshot_time", "schema_version", "operation", "description"])
-                        self.conn.register("_snapshots_raw", snap_df)
-                        self.conn.execute('CREATE OR REPLACE VIEW snapshots AS SELECT * FROM _snapshots_raw;')
+        self._raw_views = new_raw_views
+        if self.config.get("ducklake", {}).get("auto_create_views", True):
+            for vname, expr in new_raw_views.items():
+                try:
+                    conn.execute(f"CREATE OR REPLACE TEMP VIEW {_quote_ident(vname)} AS SELECT * FROM {expr};")
+                except Exception:
+                    pass
 
-                    # ducklake_table view
-                    cur.execute("SELECT table_id, table_name, schema_name, project_id, path, format FROM ducklake_table;")
-                    t_rows = cur.fetchall()
-                    if t_rows:
-                        t_df = pd.DataFrame(t_rows, columns=["table_id", "table_name", "schema_name", "project_id", "path", "format"])
-                        self.conn.register("_dtables_raw", t_df)
-                        self.conn.execute('CREATE OR REPLACE VIEW ducklake_table AS SELECT * FROM _dtables_raw;')
-
-                    # Inlined-only tables
-                    cur.execute("""
-                        SELECT DISTINCT table_name, project_id 
-                        FROM ducklake_inlined_data 
-                        WHERE table_name NOT IN (SELECT table_name FROM ducklake_tables);
-                    """)
-                    for t_name, p_id in cur.fetchall():
-                        cur.execute("SELECT row_data FROM ducklake_inlined_data WHERE table_name = %s AND project_id = %s;", (t_name, p_id))
-                        in_records = cur.fetchall()
-                        if in_records:
-                            df_in = pd.DataFrame([r[0] for r in in_records])
-                            self.conn.register(f"_inlined_{t_name}", df_in)
-                            self.conn.execute(f'CREATE OR REPLACE VIEW "{t_name}" AS SELECT * FROM "_inlined_{t_name}";')
-        except Exception as e:
-            logger.warning(f"Failed to register DuckLake catalog views in DuckDB: {e}")
-
-        logger.info(f"DuckLake scan completed: {stats['parquet_tables']} parquet tables, {stats['warehouse_files']} raw warehouse files.")
+        stats["warehouse_mounts"] = sorted(discovered_mounts.keys())
+        stats["projects"] = len(discovered_projects)
         return stats
 
+    def list_ducklake_tables(self, tier: Optional[str] = None, project_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Queries registered tables directly from attached DuckLake catalogs (Silver & Gold)."""
+        conn = self._get_conn()
+        sources = [self._get_ducklake_source(tier)] if tier else self.ducklake_sources
+        target_proj = _sanitize_ident(project_id, "p") if project_id and project_id not in {"default", "main"} else (
+            "main" if project_id in {"default", "main"} else None
+        )
+
+        tables: List[Dict[str, Any]] = []
+        for dl in sources:
+            cid = dl["id"]
+            info_map: Dict[Tuple[int, str], Dict[str, Any]] = {}
+            schema_id_map: Dict[str, int] = {}
+            try:
+                for s_row in conn.execute(
+                    f"SELECT schema_name FROM duckdb_schemas() WHERE database_name = {_quote_lit(cid)};"
+                ).fetchall():
+                    # Retrieve table stats via ducklake_table_info
+                    pass
+                for r in conn.execute(f"SELECT table_name, schema_id, table_id, table_uuid, file_count, file_size_bytes, delete_file_count, delete_file_size_bytes FROM ducklake_table_info({_quote_lit(cid)});").fetchall():
+                    info_map[(r[1], r[0])] = {
+                        "table_id": r[2],
+                        "table_uuid": str(r[3]),
+                        "file_count": r[4],
+                        "file_size_bytes": r[5],
+                        "delete_file_count": r[6],
+                        "delete_file_size_bytes": r[7],
+                    }
+            except Exception:
+                pass
+
+            rows = conn.execute(
+                f"""
+                SELECT schema_name, table_name, column_count, estimated_size
+                FROM duckdb_tables()
+                WHERE database_name = {_quote_lit(cid)}
+                ORDER BY schema_name, table_name;
+                """
+            ).fetchall()
+
+            for schema_name, tbl_name, col_count, est_size in rows:
+                if target_proj and schema_name != target_proj:
+                    continue
+                proj = "default" if schema_name == "main" else schema_name
+                fq_name = f"{_quote_ident(cid)}.{_quote_ident(schema_name)}.{_quote_ident(tbl_name)}"
+
+                col_info = []
+                row_count = est_size or 0
+                try:
+                    desc_rows = conn.execute(f"DESCRIBE {fq_name};").fetchall()
+                    col_info = [{"name": d[0], "type": str(d[1])} for d in desc_rows]
+                    cnt_row = conn.execute(f"SELECT count(*) FROM {fq_name};").fetchone()
+                    row_count = cnt_row[0] if cnt_row else 0
+                except Exception:
+                    pass
+
+                # Match file size/count from table_info by table_name
+                matched_info = next((v for (sid, tname), v in info_map.items() if tname == tbl_name), {})
+                tables.append({
+                    "catalog": cid,
+                    "tier": dl["tier"],
+                    "meta_schema": dl["meta_schema"],
+                    "schema_name": schema_name,
+                    "project_id": proj,
+                    "table_name": tbl_name,
+                    "full_name": f"{cid}.{schema_name}.{tbl_name}",
+                    "source_path": f"{dl['data_path']}/{schema_name}/{tbl_name}",
+                    "format": "ducklake",
+                    "row_count": row_count,
+                    "column_count": col_count,
+                    "file_count": matched_info.get("file_count", 0),
+                    "file_size_bytes": matched_info.get("file_size_bytes", 0),
+                    "delete_file_count": matched_info.get("delete_file_count", 0),
+                    "schema": col_info,
+                })
+        return tables
+
+    def list_sources(self) -> Dict[str, Any]:
+        """Returns configured Bronze warehouse sources (with discovered mounts) and Silver/Gold DuckLake sources."""
+        wh_out = []
+        for wh in self.warehouse_sources:
+            mounts = []
+            wp = Path(wh["path"])
+            if wp.is_dir():
+                try:
+                    for child in sorted(wp.iterdir()):
+                        if child.is_dir() and not child.name.startswith("."):
+                            mounts.append({
+                                "name": child.name,
+                                "path": str(child),
+                                "resolved_path": str(child.resolve()),
+                                "is_symlink": child.is_symlink(),
+                            })
+                except OSError:
+                    pass
+            wh_out.append({**wh, "mounts": mounts})
+
+        dl_out = []
+        for dl in self.ducklake_sources:
+            initialized = self._is_catalog_initialized(dl)
+            meta_data_path = None
+            if initialized:
+                try:
+                    meta_data_path = self.get_option("data_path", default=dl["data_path"], tier=dl["id"])
+                except Exception:
+                    meta_data_path = dl["data_path"]
+            dl_out.append({
+                **dl,
+                "initialized": initialized,
+                "catalog_data_path": meta_data_path,
+            })
+
+        return {"warehouse_sources": wh_out, "ducklake_sources": dl_out}
+
+    # ==========================================================================
+    # Analytical SQL Query Execution
+    # ==========================================================================
     def execute_query(self, sql_query: str, client_ip: str = "127.0.0.1") -> Dict[str, Any]:
-        """Executes analytical SQL query on DuckDB and records telemetry in PostgreSQL."""
+        """Executes analytical SQL on DuckDB across DuckLake catalogs and Bronze raw views."""
         start_time = time.time()
-        max_rows = self.config.get("ducklake", {}).get("max_query_rows", 5000)
-        
+        max_rows = int(self.config.get("ducklake", {}).get("max_query_rows", 5000))
+
+        violation = self._validate_sql_storage_isolation(sql_query)
+        if violation:
+            return {"status": "error", "error": violation, "execution_time_ms": 0.0}
+
+        conn = self._get_conn()
         try:
-            rel = self.conn.execute(sql_query)
+            rel = conn.execute(sql_query)
             cols = [desc[0] for desc in rel.description] if rel.description else []
             col_types = [str(desc[1]) for desc in rel.description] if rel.description else []
-            
+
             raw_rows = rel.fetchmany(max_rows)
             rows = []
             for r in raw_rows:
@@ -749,13 +1360,16 @@ class DuckLakeEngine:
             try:
                 with self.get_pg_connection() as pg_conn:
                     with pg_conn.cursor() as cur:
-                        cur.execute("""
-                            INSERT INTO ducklake_queries (query_text, client_ip, execution_time_ms, row_count, status)
+                        cur.execute(
+                            """
+                            INSERT INTO warehouse.query_history (query_text, client_ip, execution_time_ms, row_count, status)
                             VALUES (%s, %s, %s, %s, 'success');
-                        """, (sql_query, client_ip, duration_ms, row_count))
+                            """,
+                            (sql_query, client_ip, duration_ms, row_count),
+                        )
                         pg_conn.commit()
             except Exception as log_err:
-                logger.warning(f"Could not record query telemetry in PostgreSQL: {log_err}")
+                logger.debug(f"Could not record query telemetry in PostgreSQL: {log_err}")
 
             return {
                 "status": "success",
@@ -771,219 +1385,282 @@ class DuckLakeEngine:
             try:
                 with self.get_pg_connection() as pg_conn:
                     with pg_conn.cursor() as cur:
-                        cur.execute("""
-                            INSERT INTO ducklake_queries (query_text, client_ip, execution_time_ms, status, error_message)
+                        cur.execute(
+                            """
+                            INSERT INTO warehouse.query_history (query_text, client_ip, execution_time_ms, status, error_message)
                             VALUES (%s, %s, %s, 'error', %s);
-                        """, (sql_query, client_ip, duration_ms, err_text))
+                            """,
+                            (sql_query, client_ip, duration_ms, err_text),
+                        )
                         pg_conn.commit()
             except Exception:
                 pass
-            return {
-                "status": "error",
-                "error": err_text,
-                "execution_time_ms": duration_ms,
-            }
+            return {"status": "error", "error": err_text, "execution_time_ms": duration_ms}
 
-    def convert_raw_to_parquet(self, raw_filename: str, target_table: Optional[str] = None) -> Dict[str, Any]:
-        """Converts a raw warehouse file (CSV/JSON) into high-performance Parquet in /srv/DuckLake."""
-        source_path = resolve_safe_path(self.warehouse_dir, raw_filename)
-        if not source_path or not source_path.exists():
-            matches = list(self.warehouse_dir.rglob(raw_filename))
-            if matches and matches[0].is_file():
-                source_path = matches[0]
-            else:
-                return {"status": "error", "error": f"File {raw_filename} not found in {self.warehouse_dir}"}
+    # ==========================================================================
+    # SQL-Only Medallion Ingestion & Promotion (Bronze -> Silver -> Gold)
+    # ==========================================================================
+    def _find_warehouse_file(self, filename: str) -> Optional[Path]:
+        for wh in self.warehouse_sources:
+            base = Path(wh["path"])
+            candidate = resolve_safe_path(base, filename, allow_mounted_symlinks=True)
+            if candidate and candidate.is_file():
+                return candidate
+            wh_files, _ = self._walk_warehouse_root(wh)
+            for _, fpath in wh_files:
+                if fpath.name == filename or str(fpath.relative_to(base)) == filename:
+                    return fpath
+        return None
 
+    def convert_raw_to_parquet(
+        self,
+        raw_filename: str,
+        target_table: Optional[str] = None,
+        project_id: Optional[str] = None,
+        tier: str = "silver",
+    ) -> Dict[str, Any]:
+        """
+        Bronze -> Silver/Gold ingestion: reads a raw file from a Bronze warehouse
+        source and loads it into the attached DuckLake catalog strictly via DuckDB SQL.
+        """
+        source_path = self._find_warehouse_file(raw_filename)
+        if not source_path:
+            return {"status": "error", "error": f"File {raw_filename} not found in Bronze warehouse sources"}
+
+        dl = self._get_ducklake_source(tier)
+        if not project_id:
+            for wh in self.warehouse_sources:
+                try:
+                    rel = source_path.relative_to(Path(wh["path"]))
+                    _, parsed_proj, _ = parse_warehouse_rel_path(rel)
+                    project_id = parsed_proj
+                    break
+                except ValueError:
+                    continue
+
+        pid, schema_name = self._project_to_schema(project_id)
         table_name = self.sanitize_table_name(target_table or source_path.stem)
-        target_parquet = self.ducklake_dir / f"{table_name}.parquet"
-        
         ext = source_path.suffix.lower()
+        escaped_src = _quote_lit(str(source_path.resolve()))
+
         if ext in {".csv", ".tsv"}:
-            read_expr = f"read_csv_auto('{source_path.resolve()}')"
+            read_expr = f"read_csv_auto({escaped_src})"
         elif ext in {".json", ".jsonl"}:
-            read_expr = f"read_json_auto('{source_path.resolve()}')"
+            read_expr = f"read_json_auto({escaped_src})"
         elif ext in {".parquet", ".pq"}:
-            shutil.copy2(source_path, target_parquet)
-            self.scan_and_sync()
-            return {"status": "success", "table_name": table_name, "target_file": str(target_parquet)}
+            read_expr = f"read_parquet({escaped_src})"
         else:
             return {"status": "error", "error": f"Direct conversion for format {ext} not supported. Use pg_import.py."}
 
-        copy_sql = f"COPY (SELECT * FROM {read_expr}) TO '{target_parquet.resolve()}' (FORMAT PARQUET, COMPRESSION ZSTD);"
+        conn = self._get_conn()
+        fq_table = f"{_quote_ident(dl['id'])}.{_quote_ident(schema_name)}.{_quote_ident(table_name)}"
         try:
-            self.conn.execute(copy_sql)
-            with self.get_pg_connection() as pg_conn:
-                with pg_conn.cursor() as cur:
-                    cur.execute("""
-                        UPDATE ducklake_raw_files SET status = 'converted_to_parquet' WHERE file_path = %s;
-                    """, (str(source_path.resolve()),))
-                    pg_conn.commit()
-            self.scan_and_sync()
-            return {"status": "success", "table_name": table_name, "target_file": str(target_parquet)}
-        except Exception as e:
-            return {"status": "error", "error": f"Conversion failed: {e}"}
+            self._ensure_project_schema(conn, dl["id"], schema_name)
+            conn.execute(f"CREATE OR REPLACE TABLE {fq_table} AS SELECT * FROM {read_expr};")
+            row_count = conn.execute(f"SELECT count(*) FROM {fq_table};").fetchone()[0]
 
-    def insert_records(self, table_name: str, records: List[Dict[str, Any]], mode: str = "append", project_id: Optional[str] = None) -> Dict[str, Any]:
-        """Inserts JSON records into a Parquet table in /srv/DuckLake with Data Inlining (Chapter 3)."""
+            try:
+                with self.get_pg_connection() as pg_conn:
+                    with pg_conn.cursor() as cur:
+                        cur.execute(
+                            "UPDATE warehouse.raw_files SET status = %s WHERE file_path = %s;",
+                            (f"promoted_{dl['tier']}", str(source_path)),
+                        )
+                        pg_conn.commit()
+            except Exception:
+                pass
+
+            return {
+                "status": "success",
+                "catalog": dl["id"],
+                "tier": dl["tier"],
+                "schema_name": schema_name,
+                "project_id": pid,
+                "table_name": table_name,
+                "full_name": f"{dl['id']}.{schema_name}.{table_name}",
+                "row_count": row_count,
+                "target_path": f"{dl['data_path']}/{schema_name}/{table_name}",
+            }
+        except Exception as e:
+            return {"status": "error", "error": f"DuckLake ingestion failed: {e}"}
+
+    def promote_to_gold(
+        self,
+        source_table: str,
+        target_table: Optional[str] = None,
+        project_id: Optional[str] = None,
+        source_tier: str = "silver",
+        target_tier: str = "gold",
+        sql_select: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Silver -> Gold Medallion promotion executed strictly inside DuckDB SQL."""
+        src_dl = self._get_ducklake_source(source_tier)
+        dst_dl = self._get_ducklake_source(target_tier)
+        pid, schema_name = self._project_to_schema(project_id)
+        src_tbl = self.sanitize_table_name(source_table)
+        dst_tbl = self.sanitize_table_name(target_table or src_tbl)
+
+        fq_src = f"{_quote_ident(src_dl['id'])}.{_quote_ident(schema_name)}.{_quote_ident(src_tbl)}"
+        fq_dst = f"{_quote_ident(dst_dl['id'])}.{_quote_ident(schema_name)}.{_quote_ident(dst_tbl)}"
+
+        conn = self._get_conn()
+        try:
+            self._ensure_project_schema(conn, dst_dl["id"], schema_name)
+            select_stmt = sql_select.strip().rstrip(";") if sql_select else f"SELECT * FROM {fq_src}"
+            if sql_select:
+                violation = self._validate_sql_storage_isolation(select_stmt)
+                if violation:
+                    return {"status": "error", "error": violation}
+            conn.execute(f"CREATE OR REPLACE TABLE {fq_dst} AS {select_stmt};")
+            row_count = conn.execute(f"SELECT count(*) FROM {fq_dst};").fetchone()[0]
+            return {
+                "status": "success",
+                "source": f"{src_dl['id']}.{schema_name}.{src_tbl}",
+                "target": f"{dst_dl['id']}.{schema_name}.{dst_tbl}",
+                "tier": dst_dl["tier"],
+                "project_id": pid,
+                "table_name": dst_tbl,
+                "row_count": row_count,
+            }
+        except Exception as e:
+            return {"status": "error", "error": str(e)}
+
+    def insert_records(
+        self,
+        table_name: str,
+        records: List[Dict[str, Any]],
+        mode: str = "append",
+        project_id: Optional[str] = None,
+        tier: str = "silver",
+    ) -> Dict[str, Any]:
+        """
+        Inserts or replaces JSON records into a DuckLake table via native DuckDB SQL.
+        Small inserts automatically leverage DuckLake's native Data Inlining inside PostgreSQL.
+        """
         if not records or not isinstance(records, list):
             return {"status": "error", "error": "Records must be a non-empty list of JSON objects"}
 
+        dl = self._get_ducklake_source(tier)
+        pid, schema_name = self._project_to_schema(project_id)
         sanitized_table = self.sanitize_table_name(table_name)
-        proj_slug = self.sanitize_table_name(project_id) if project_id and project_id != "default" else None
-        if proj_slug:
-            target_dir = self.ducklake_dir / proj_slug
-            target_dir.mkdir(parents=True, exist_ok=True)
-            target_parquet = target_dir / f"{sanitized_table}.parquet"
-        else:
-            target_parquet = self.ducklake_dir / f"{sanitized_table}.parquet"
+        fq_table = f"{_quote_ident(dl['id'])}.{_quote_ident(schema_name)}.{_quote_ident(sanitized_table)}"
 
+        conn = self._get_conn()
+        tmp_view = "_new_records_df"
         try:
-            inlining_limit = int(self.get_option("data_inlining_row_limit", 10))
-            p_str = str(target_parquet.resolve())
-
-            # Data Inlining optimization: store small append batches in catalog database
-            if mode == "append" and len(records) <= inlining_limit:
-                with self.get_pg_connection() as conn:
-                    with conn.cursor() as cur:
-                        for rec in records:
-                            cur.execute("""
-                                INSERT INTO ducklake_inlined_data (table_name, project_id, row_data)
-                                VALUES (%s, %s, %s);
-                            """, (sanitized_table, proj_slug or "default", json.dumps(rec)))
-                        conn.commit()
-                snap_id = self.create_snapshot("INLINE_INSERT", f"Inlined {len(records)} rows into '{sanitized_table}'")
-                self.scan_and_sync()
-                return {
-                    "status": "success",
-                    "inlined": True,
-                    "inlined_rows": len(records),
-                    "table_name": sanitized_table,
-                    "project_id": proj_slug or "default",
-                    "mode": mode,
-                    "snapshot_id": snap_id
-                }
-
-            # If writing directly to Parquet (large batch or replace mode):
+            self._ensure_project_schema(conn, dl["id"], schema_name)
             new_df = pd.DataFrame(records)
-            self.conn.register("_new_records_df", new_df)
+            conn.register(tmp_view, new_df)
 
-            prior_inlined = []
-            with self.get_pg_connection() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("SELECT inlined_id, row_data FROM ducklake_inlined_data WHERE table_name = %s AND project_id = %s;", (sanitized_table, proj_slug or "default"))
-                    prior_inlined = cur.fetchall()
+            table_exists = (
+                conn.execute(
+                    f"""
+                    SELECT 1 FROM duckdb_tables()
+                    WHERE database_name = {_quote_lit(dl['id'])}
+                      AND schema_name = {_quote_lit(schema_name)}
+                      AND table_name = {_quote_lit(sanitized_table)};
+                    """
+                ).fetchone()
+                is not None
+            )
 
-            if prior_inlined and mode == "append":
-                inlined_df = pd.DataFrame([r[1] for r in prior_inlined])
-                self.conn.register("_prior_inlined_df", inlined_df)
-                inlined_clause = "UNION ALL BY NAME SELECT * FROM _prior_inlined_df"
+            if mode == "append" and table_exists:
+                conn.execute(f"INSERT INTO {fq_table} BY NAME SELECT * FROM {tmp_view};")
             else:
-                inlined_clause = ""
+                conn.execute(f"CREATE OR REPLACE TABLE {fq_table} AS SELECT * FROM {tmp_view};")
 
-            if mode == "append" and target_parquet.exists():
-                query = f"""
-                    CREATE OR REPLACE TABLE _combined_batch AS
-                    SELECT * FROM parquet_scan('{p_str}')
-                    {inlined_clause}
-                    UNION ALL BY NAME
-                    SELECT * FROM _new_records_df;
-                """
-                self.conn.execute(query)
-                self.conn.execute(f"COPY _combined_batch TO '{p_str}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);")
-                self.conn.execute("DROP TABLE IF EXISTS _combined_batch;")
-            else:
-                query = "CREATE OR REPLACE TABLE _combined_batch AS SELECT * FROM _new_records_df;"
-                self.conn.execute(query)
-                self.conn.execute(f"COPY _combined_batch TO '{p_str}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);")
-                self.conn.execute("DROP TABLE IF EXISTS _combined_batch;")
+            total_rows = conn.execute(f"SELECT count(*) FROM {fq_table};").fetchone()[0]
+            snaps = self.get_snapshots(limit=1, tier=dl["id"])
+            snap_id = snaps[0]["snapshot_id"] if snaps else None
+            inlining_limit = int(self.get_option("data_inlining_row_limit", 10, tier=dl["id"]))
 
-            self.conn.unregister("_new_records_df")
-            if prior_inlined and mode == "append":
-                self.conn.unregister("_prior_inlined_df")
-                with self.get_pg_connection() as conn:
-                    with conn.cursor() as cur:
-                        cur.execute("DELETE FROM ducklake_inlined_data WHERE inlined_id = ANY(%s);", ([r[0] for r in prior_inlined],))
-                        conn.commit()
-
-            snap_op = "REPLACE" if mode != "append" else "INSERT"
-            snap_id = self.create_snapshot(snap_op, f"{snap_op} {len(records)} rows into '{sanitized_table}'")
-            self.scan_and_sync()
-
-            total_rows = self.conn.execute(f"SELECT count(*) FROM parquet_scan('{p_str}')").fetchone()[0]
             return {
                 "status": "success",
-                "inlined": False,
+                "catalog": dl["id"],
+                "tier": dl["tier"],
+                "schema_name": schema_name,
                 "table_name": sanitized_table,
-                "project_id": proj_slug or "default",
+                "project_id": pid,
                 "mode": mode,
+                "inlined": mode == "append" and len(records) <= inlining_limit,
                 "rows_inserted": len(records),
                 "total_rows": total_rows,
-                "file_path": p_str,
-                "file_size_bytes": target_parquet.stat().st_size,
-                "snapshot_id": snap_id
+                "snapshot_id": snap_id,
             }
         except Exception as e:
-            logger.error(f"Failed to insert records into table {sanitized_table}: {e}")
+            logger.error(f"Failed to insert records into {fq_table}: {e}")
             return {"status": "error", "error": str(e)}
+        finally:
+            try:
+                conn.unregister(tmp_view)
+            except Exception:
+                pass
 
-    def ingest_file_to_ducklake(self, file_storage, filename: str, table_name: Optional[str] = None, mode: str = "replace", project_id: Optional[str] = None) -> Dict[str, Any]:
-        """Ingests an uploaded file (Parquet, CSV, TSV, JSON) into /srv/DuckLake (optionally partitioned by project)."""
+    def ingest_file_to_ducklake(
+        self,
+        file_storage,
+        filename: str,
+        table_name: Optional[str] = None,
+        mode: str = "replace",
+        project_id: Optional[str] = None,
+        tier: str = "silver",
+    ) -> Dict[str, Any]:
+        """Ingests an uploaded dataset file directly into a native DuckLake table via SQL."""
         sec_filename = secure_filename(filename)
         stem = Path(sec_filename).stem
         sanitized_table = self.sanitize_table_name(table_name or stem)
-        proj_slug = self.sanitize_table_name(project_id) if project_id and project_id != "default" else None
-
-        if proj_slug:
-            target_dir = self.ducklake_dir / proj_slug
-            target_dir.mkdir(parents=True, exist_ok=True)
-            target_parquet = target_dir / f"{sanitized_table}.parquet"
-        else:
-            target_parquet = self.ducklake_dir / f"{sanitized_table}.parquet"
+        dl = self._get_ducklake_source(tier)
+        pid, schema_name = self._project_to_schema(project_id)
 
         ext = Path(sec_filename).suffix.lower()
         allowed_exts = {".parquet", ".pq", ".csv", ".tsv", ".json", ".jsonl"}
         if ext not in allowed_exts:
             return {"status": "error", "error": f"Unsupported format '{ext}'. Allowed formats: {sorted(list(allowed_exts))}"}
 
-        temp_fd, temp_path = tempfile.mkstemp(prefix="upload_ducklake_", suffix=ext)
+        temp_fd, temp_path = tempfile.mkstemp(prefix="upload_ducklake_", suffix=ext, dir=str(self.staging_dir))
         os.close(temp_fd)
         try:
             file_storage.save(temp_path)
-            temp_path_str = str(Path(temp_path).resolve())
-            target_str = str(target_parquet.resolve())
-
+            escaped_tmp = _quote_lit(str(Path(temp_path).resolve()))
             if ext in {".parquet", ".pq"}:
-                read_expr = f"parquet_scan('{temp_path_str}')"
+                read_expr = f"read_parquet({escaped_tmp})"
             elif ext in {".csv", ".tsv"}:
-                read_expr = f"read_csv_auto('{temp_path_str}')"
-            elif ext in {".json", ".jsonl"}:
-                read_expr = f"read_json_auto('{temp_path_str}')"
-
-            if mode == "append" and target_parquet.exists():
-                sql = f"""
-                    CREATE OR REPLACE TABLE _combined_upload AS
-                    SELECT * FROM parquet_scan('{target_str}')
-                    UNION ALL BY NAME
-                    SELECT * FROM {read_expr};
-                """
-                self.conn.execute(sql)
-                self.conn.execute(f"COPY _combined_upload TO '{target_str}' (FORMAT PARQUET, COMPRESSION ZSTD);")
-                self.conn.execute("DROP TABLE IF EXISTS _combined_upload;")
+                read_expr = f"read_csv_auto({escaped_tmp})"
             else:
-                sql = f"COPY (SELECT * FROM {read_expr}) TO '{target_str}' (FORMAT PARQUET, COMPRESSION ZSTD);"
-                self.conn.execute(sql)
+                read_expr = f"read_json_auto({escaped_tmp})"
 
-            self.scan_and_sync()
-            total_rows = self.conn.execute(f"SELECT count(*) FROM parquet_scan('{target_str}')").fetchone()[0]
+            conn = self._get_conn()
+            self._ensure_project_schema(conn, dl["id"], schema_name)
+            fq_table = f"{_quote_ident(dl['id'])}.{_quote_ident(schema_name)}.{_quote_ident(sanitized_table)}"
+
+            table_exists = (
+                conn.execute(
+                    f"""
+                    SELECT 1 FROM duckdb_tables()
+                    WHERE database_name = {_quote_lit(dl['id'])}
+                      AND schema_name = {_quote_lit(schema_name)}
+                      AND table_name = {_quote_lit(sanitized_table)};
+                    """
+                ).fetchone()
+                is not None
+            )
+
+            if mode == "append" and table_exists:
+                conn.execute(f"INSERT INTO {fq_table} BY NAME SELECT * FROM {read_expr};")
+            else:
+                conn.execute(f"CREATE OR REPLACE TABLE {fq_table} AS SELECT * FROM {read_expr};")
+
+            total_rows = conn.execute(f"SELECT count(*) FROM {fq_table};").fetchone()[0]
             return {
                 "status": "success",
+                "catalog": dl["id"],
+                "tier": dl["tier"],
+                "schema_name": schema_name,
                 "table_name": sanitized_table,
-                "project_id": proj_slug or "default",
+                "project_id": pid,
                 "mode": mode,
                 "source_format": ext.lstrip("."),
                 "total_rows": total_rows,
-                "file_path": target_str,
-                "file_size_bytes": target_parquet.stat().st_size
             }
         except Exception as e:
             logger.error(f"Failed to ingest file into DuckLake: {e}")
@@ -992,129 +1669,125 @@ class DuckLakeEngine:
             if os.path.exists(temp_path):
                 os.remove(temp_path)
 
-    def flush_inlined_data(self, table_name: Optional[str] = None, project_id: Optional[str] = None) -> Dict[str, Any]:
-        """Flushes inlined small-record buffers from PostgreSQL catalog into persistent Parquet files (Chapter 3: CALL ducklake_flush_inlined_data)."""
+    # ==========================================================================
+    # Native DuckLake Maintenance Procedures
+    # ==========================================================================
+    def flush_inlined_data(
+        self,
+        table_name: Optional[str] = None,
+        project_id: Optional[str] = None,
+        tier: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Flushes inlined data into Parquet using native CALL ducklake_flush_inlined_data()."""
+        sources = [self._get_ducklake_source(tier)] if tier else self.ducklake_sources
+        conn = self._get_conn()
         flushed_tables = 0
-        total_flushed_rows = 0
+        flushed_rows = 0
+        details = []
         try:
-            with self.get_pg_connection() as conn:
-                with conn.cursor() as cur:
-                    if table_name and project_id:
-                        cur.execute("SELECT DISTINCT table_name, project_id FROM ducklake_inlined_data WHERE table_name = %s AND project_id = %s;", (table_name, project_id))
-                    elif table_name:
-                        cur.execute("SELECT DISTINCT table_name, project_id FROM ducklake_inlined_data WHERE table_name = %s;", (table_name,))
-                    elif project_id:
-                        cur.execute("SELECT DISTINCT table_name, project_id FROM ducklake_inlined_data WHERE project_id = %s;", (project_id,))
-                    else:
-                        cur.execute("SELECT DISTINCT table_name, project_id FROM ducklake_inlined_data;")
-                    targets = cur.fetchall()
-
-                    for t_name, p_id in targets:
-                        cur.execute("SELECT inlined_id, row_data FROM ducklake_inlined_data WHERE table_name = %s AND project_id = %s ORDER BY inlined_id;", (t_name, p_id))
-                        rows = cur.fetchall()
-                        if not rows:
-                            continue
-                        inlined_ids = [r[0] for r in rows]
-                        records = [r[1] for r in rows]
-                        
-                        proj_slug = self.sanitize_table_name(p_id) if p_id and p_id != "default" else None
-                        sanitized_t = self.sanitize_table_name(t_name)
-                        if proj_slug:
-                            t_dir = self.ducklake_dir / proj_slug
-                            t_dir.mkdir(parents=True, exist_ok=True)
-                            target_parquet = t_dir / f"{sanitized_t}.parquet"
-                        else:
-                            target_parquet = self.ducklake_dir / f"{sanitized_t}.parquet"
-                        
-                        df = pd.DataFrame(records)
-                        self.conn.register("_flush_df", df)
-                        p_str = str(target_parquet.resolve())
-                        if target_parquet.exists():
-                            self.conn.execute(f"""
-                                CREATE OR REPLACE TABLE _combined_flush AS
-                                SELECT * FROM parquet_scan('{p_str}')
-                                UNION ALL BY NAME
-                                SELECT * FROM _flush_df;
-                            """)
-                            self.conn.execute(f"COPY _combined_flush TO '{p_str}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);")
-                            self.conn.execute("DROP TABLE IF EXISTS _combined_flush;")
-                        else:
-                            self.conn.execute(f"COPY (SELECT * FROM _flush_df) TO '{p_str}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);")
-                        self.conn.unregister("_flush_df")
-
-                        cur.execute("DELETE FROM ducklake_inlined_data WHERE inlined_id = ANY(%s);", (inlined_ids,))
-                        conn.commit()
-                        flushed_tables += 1
-                        total_flushed_rows += len(records)
-                        self.create_snapshot("FLUSH_INLINED", f"Flushed {len(records)} inlined rows into Parquet for table '{t_name}' in project '{p_id}'")
-
-            self.scan_and_sync()
-            return {"status": "success", "flushed_tables": flushed_tables, "flushed_rows": total_flushed_rows}
+            for dl in sources:
+                args = [_quote_lit(dl["id"])]
+                if project_id:
+                    _, schema_name = self._project_to_schema(project_id)
+                    args.append(f"schema_name => {_quote_lit(schema_name)}")
+                if table_name:
+                    args.append(f"table_name => {_quote_lit(self.sanitize_table_name(table_name))}")
+                rows = conn.execute(f"CALL ducklake_flush_inlined_data({', '.join(args)});").fetchall()
+                for r in rows:
+                    flushed_tables += 1
+                    flushed_rows += int(r[2] or 0)
+                    details.append({"catalog": dl["id"], "schema": r[0], "table": r[1], "rows_flushed": r[2]})
+            return {"status": "success", "flushed_tables": flushed_tables, "flushed_rows": flushed_rows, "details": details}
         except Exception as e:
             logger.error(f"Failed to flush inlined data: {e}")
             return {"status": "error", "error": str(e)}
 
-    def merge_adjacent_files(self, table_name: Optional[str] = None, project_id: Optional[str] = None) -> Dict[str, Any]:
-        """Merges adjacent Parquet files in table partitions into optimized Parquet storage (Compaction per Chapter 5: CALL ducklake_merge_adjacent_files)."""
-        compacted = 0
+    def merge_adjacent_files(
+        self,
+        table_name: Optional[str] = None,
+        project_id: Optional[str] = None,
+        tier: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Compacts small adjacent Parquet files using native CALL ducklake_merge_adjacent_files()."""
+        sources = [self._get_ducklake_source(tier)] if tier else self.ducklake_sources
+        conn = self._get_conn()
+        merged_entries = 0
         try:
-            self.flush_inlined_data(table_name, project_id)
-            if project_id and project_id != "default":
-                search_dir = self.ducklake_dir / self.sanitize_table_name(project_id)
-            else:
-                search_dir = self.ducklake_dir
-
-            if not search_dir.exists():
-                return {"status": "success", "compacted_tables": 0, "message": "No files found to compact"}
-
-            targets = list(search_dir.glob("*.parquet"))
-            for pfile in targets:
-                if pfile.name.endswith(".tmp.parquet"):
-                    continue
-                if table_name and pfile.stem != self.sanitize_table_name(table_name):
-                    continue
-                p_str = str(pfile.resolve())
-                temp_target = pfile.with_suffix(".tmp.parquet")
-                self.conn.execute(f"COPY (SELECT * FROM parquet_scan('{p_str}')) TO '{str(temp_target)}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);")
-                temp_target.replace(pfile)
-                compacted += 1
-
-            snap_id = self.create_snapshot("COMPACT", f"Compacted {compacted} Parquet files in DuckLake")
-            self.scan_and_sync()
-            return {"status": "success", "compacted_tables": compacted, "snapshot_id": snap_id}
+            self.flush_inlined_data(table_name=table_name, project_id=project_id, tier=tier)
+            for dl in sources:
+                args = [_quote_lit(dl["id"])]
+                if table_name:
+                    args.append(_quote_lit(self.sanitize_table_name(table_name)))
+                    if project_id:
+                        _, schema_name = self._project_to_schema(project_id)
+                        args.append(f"schema => {_quote_lit(schema_name)}")
+                rows = conn.execute(f"CALL ducklake_merge_adjacent_files({', '.join(args)});").fetchall()
+                merged_entries += len(rows)
+            return {"status": "success", "compacted_tables": merged_entries}
         except Exception as e:
             logger.error(f"Failed to compact files: {e}")
             return {"status": "error", "error": str(e)}
 
-    def cleanup_old_files(self) -> Dict[str, Any]:
-        """Physically removes expired / orphaned files from storage (Chapter 5: CALL ducklake_cleanup_old_files)."""
-        cleaned = 0
+    def expire_snapshots(self, older_than_days: Optional[int] = None, tier: Optional[str] = None) -> Dict[str, Any]:
+        """Expires old snapshots using native CALL ducklake_expire_snapshots()."""
+        days = int(older_than_days if older_than_days is not None else self.config.get("ducklake", {}).get("expire_older_than_days", 30))
+        sources = [self._get_ducklake_source(tier)] if tier else self.ducklake_sources
+        conn = self._get_conn()
+        expired = 0
         try:
-            for tmp in self.ducklake_dir.rglob("*.tmp.parquet"):
-                try:
-                    tmp.unlink()
-                    cleaned += 1
-                except Exception:
-                    pass
-            snap_id = self.create_snapshot("CLEANUP", f"Cleaned up {cleaned} obsolete/temporary files")
-            return {"status": "success", "cleaned_files": cleaned, "snapshot_id": snap_id}
+            for dl in sources:
+                rows = conn.execute(
+                    f"CALL ducklake_expire_snapshots({_quote_lit(dl['id'])}, older_than => CURRENT_TIMESTAMP - INTERVAL '{days} days');"
+                ).fetchall()
+                expired += len(rows)
+            return {"status": "success", "expired_snapshots": expired}
         except Exception as e:
             return {"status": "error", "error": str(e)}
 
-    def save_warehouse_file(self, file_storage, filename: str, subfolder: str = "", overwrite: bool = True, project_id: Optional[str] = None) -> Dict[str, Any]:
-        """Saves an uploaded raw file to /srv/Warehouse."""
+    def cleanup_old_files(self, tier: Optional[str] = None, cleanup_all: bool = False) -> Dict[str, Any]:
+        """Removes unreferenced/expired Parquet files using native CALL ducklake_cleanup_old_files()."""
+        sources = [self._get_ducklake_source(tier)] if tier else self.ducklake_sources
+        conn = self._get_conn()
+        cleaned = 0
+        try:
+            for dl in sources:
+                flag = "true" if cleanup_all else "false"
+                rows = conn.execute(
+                    f"CALL ducklake_cleanup_old_files({_quote_lit(dl['id'])}, cleanup_all => {flag});"
+                ).fetchall()
+                cleaned += len(rows)
+            return {"status": "success", "cleaned_files": cleaned}
+        except Exception as e:
+            return {"status": "error", "error": str(e)}
+
+    # ==========================================================================
+    # Bronze Warehouse File Writes & Previews
+    # ==========================================================================
+    def save_warehouse_file(
+        self,
+        file_storage,
+        filename: str,
+        subfolder: str = "",
+        overwrite: bool = True,
+        project_id: Optional[str] = None,
+        warehouse_mount: str = "default",
+    ) -> Dict[str, Any]:
+        """Saves a raw Bronze file into /srv/Warehouse/<mount>/<project>/<filename>."""
         sec_filename = secure_filename(filename)
         if not sec_filename:
             return {"status": "error", "error": "Invalid filename"}
 
-        clean_subfolder = subfolder.strip().strip("/\\")
+        clean_sub = subfolder.strip().strip("/\\")
         if project_id and project_id != "default":
             clean_proj = self.sanitize_table_name(project_id)
-            clean_subfolder = f"{clean_proj}/{clean_subfolder}".strip("/")
+            if not clean_sub:
+                clean_sub = f"{self.sanitize_table_name(warehouse_mount)}/{clean_proj}"
+            elif "/" not in clean_sub and clean_sub != clean_proj:
+                clean_sub = f"{clean_sub}/{clean_proj}"
+        elif not clean_sub:
+            clean_sub = f"{self.sanitize_table_name(warehouse_mount)}/general"
 
-        target_dir = self.warehouse_dir / clean_subfolder if clean_subfolder else self.warehouse_dir
-
-        safe_path = resolve_safe_path(self.warehouse_dir, str(Path(clean_subfolder) / sec_filename))
+        safe_path = resolve_safe_path(self.warehouse_dir, str(Path(clean_sub) / sec_filename), allow_mounted_symlinks=True)
         if not safe_path:
             return {"status": "error", "error": "Path traversal detected or invalid destination"}
 
@@ -1123,21 +1796,24 @@ class DuckLakeEngine:
 
         os.makedirs(safe_path.parent, exist_ok=True)
         file_storage.save(str(safe_path))
-
         self.scan_and_sync()
+
+        rel = safe_path.relative_to(Path(os.path.normpath(os.path.abspath(str(self.warehouse_dir)))))
+        mount, pid, _ = parse_warehouse_rel_path(rel)
         return {
             "status": "success",
             "file_name": sec_filename,
-            "project_id": project_id or (clean_subfolder.split("/")[0] if clean_subfolder else "default"),
-            "relative_path": str(safe_path.relative_to(self.warehouse_dir)),
+            "warehouse_mount": mount,
+            "project_id": pid,
+            "relative_path": str(rel),
             "file_path": str(safe_path),
             "file_size_bytes": safe_path.stat().st_size,
-            "format": safe_path.suffix.lower().lstrip(".")
+            "format": safe_path.suffix.lower().lstrip("."),
         }
 
     def write_warehouse_text(self, filename: str, content: str, mode: str = "overwrite") -> Dict[str, Any]:
-        """Writes or appends raw text / JSON / CSV content into /srv/Warehouse."""
-        safe_path = resolve_safe_path(self.warehouse_dir, filename)
+        """Writes or appends raw text / JSON / CSV content into Bronze /srv/Warehouse."""
+        safe_path = resolve_safe_path(self.warehouse_dir, filename, allow_mounted_symlinks=True)
         if not safe_path:
             return {"status": "error", "error": "Path traversal detected or invalid filename"}
 
@@ -1147,46 +1823,56 @@ class DuckLakeEngine:
             f.write(content)
 
         self.scan_and_sync()
+        rel = safe_path.relative_to(Path(os.path.normpath(os.path.abspath(str(self.warehouse_dir)))))
         return {
             "status": "success",
             "file_name": safe_path.name,
-            "relative_path": str(safe_path.relative_to(self.warehouse_dir)),
+            "relative_path": str(rel),
             "file_path": str(safe_path),
             "bytes_written": len(content.encode("utf-8")),
             "file_size_bytes": safe_path.stat().st_size,
-            "mode": mode
+            "mode": mode,
         }
 
-    def get_table_preview(self, table_name: str, limit: int = 50, offset: int = 0, columns: Optional[List[str]] = None) -> Dict[str, Any]:
-        """Fetches schema and preview rows for a DuckLake table."""
+    def get_table_preview(
+        self,
+        table_name: str,
+        limit: int = 50,
+        offset: int = 0,
+        columns: Optional[List[str]] = None,
+        project_id: Optional[str] = None,
+        tier: str = "silver",
+    ) -> Dict[str, Any]:
+        """Fetches schema and preview rows from a DuckLake table via DuckDB SQL."""
+        dl = self._get_ducklake_source(tier)
+        pid, schema_name = self._project_to_schema(project_id)
         sanitized_table = self.sanitize_table_name(table_name)
-        target_parquet = self.ducklake_dir / f"{sanitized_table}.parquet"
-        if not target_parquet.exists():
-            try:
-                with self.get_pg_connection() as conn:
-                    with conn.cursor() as cur:
-                        cur.execute("SELECT source_path FROM ducklake_tables WHERE table_name = %s;", (sanitized_table,))
-                        row = cur.fetchone()
-                        if row and os.path.exists(row[0]):
-                            target_parquet = Path(row[0])
-            except Exception:
-                pass
+        fq_table = f"{_quote_ident(dl['id'])}.{_quote_ident(schema_name)}.{_quote_ident(sanitized_table)}"
 
-        if not target_parquet.exists():
-            return {"status": "error", "error": f"Table '{table_name}' does not exist in DuckLake"}
+        conn = self._get_conn()
+        exists = (
+            conn.execute(
+                f"""
+                SELECT 1 FROM duckdb_tables()
+                WHERE database_name = {_quote_lit(dl['id'])}
+                  AND schema_name = {_quote_lit(schema_name)}
+                  AND table_name = {_quote_lit(sanitized_table)};
+                """
+            ).fetchone()
+            is not None
+        )
+        if not exists:
+            return {"status": "error", "error": f"Table '{dl['id']}.{schema_name}.{sanitized_table}' does not exist"}
 
-        p_str = str(target_parquet.resolve())
         limit = min(max(1, limit), 500)
         offset = max(0, offset)
-
         try:
-            col_sql = ", ".join(f'"{c}"' for c in columns) if columns else "*"
-            schema_rows = self.conn.execute(f"DESCRIBE SELECT * FROM parquet_scan('{p_str}') LIMIT 0").fetchall()
+            col_sql = ", ".join(_quote_ident(c) for c in columns) if columns else "*"
+            schema_rows = conn.execute(f"DESCRIBE {fq_table};").fetchall()
             schema_info = [{"name": r[0], "type": str(r[1])} for r in schema_rows]
+            total_rows = conn.execute(f"SELECT count(*) FROM {fq_table};").fetchone()[0]
 
-            total_rows = self.conn.execute(f"SELECT count(*) FROM parquet_scan('{p_str}')").fetchone()[0]
-
-            preview_res = self.conn.execute(f"SELECT {col_sql} FROM parquet_scan('{p_str}') LIMIT {limit} OFFSET {offset}")
+            preview_res = conn.execute(f"SELECT {col_sql} FROM {fq_table} LIMIT {limit} OFFSET {offset};")
             preview_cols = [d[0] for d in preview_res.description]
             preview_types = [str(d[1]) for d in preview_res.description]
 
@@ -1206,38 +1892,84 @@ class DuckLakeEngine:
 
             return {
                 "status": "success",
+                "catalog": dl["id"],
+                "tier": dl["tier"],
+                "schema_name": schema_name,
+                "project_id": pid,
                 "table_name": sanitized_table,
-                "file_path": p_str,
-                "file_size_bytes": target_parquet.stat().st_size,
                 "total_rows": total_rows,
                 "limit": limit,
                 "offset": offset,
                 "schema": schema_info,
                 "columns": preview_cols,
                 "types": preview_types,
-                "rows": rows
+                "rows": rows,
             }
         except Exception as e:
             return {"status": "error", "error": str(e)}
 
+    def export_table_parquet(
+        self,
+        table_name: str,
+        project_id: Optional[str] = None,
+        tier: str = "silver",
+    ) -> Tuple[Optional[bytes], Optional[str]]:
+        """Exports a consistent snapshot of a DuckLake table to Parquet bytes via DuckDB SQL."""
+        dl = self._get_ducklake_source(tier)
+        _, schema_name = self._project_to_schema(project_id)
+        sanitized_table = self.sanitize_table_name(table_name)
+        fq_table = f"{_quote_ident(dl['id'])}.{_quote_ident(schema_name)}.{_quote_ident(sanitized_table)}"
+
+        conn = self._get_conn()
+        exists = (
+            conn.execute(
+                f"""
+                SELECT 1 FROM duckdb_tables()
+                WHERE database_name = {_quote_lit(dl['id'])}
+                  AND schema_name = {_quote_lit(schema_name)}
+                  AND table_name = {_quote_lit(sanitized_table)};
+                """
+            ).fetchone()
+            is not None
+        )
+        if not exists:
+            return None, f"Table '{dl['id']}.{schema_name}.{sanitized_table}' does not exist"
+
+        fd, tmp_path = tempfile.mkstemp(prefix="ducklake_export_", suffix=".parquet", dir=str(self.staging_dir))
+        os.close(fd)
+        try:
+            conn.execute(
+                f"COPY (SELECT * FROM {fq_table}) TO {_quote_lit(tmp_path)} (FORMAT PARQUET, COMPRESSION ZSTD);"
+            )
+            return Path(tmp_path).read_bytes(), None
+        except Exception as e:
+            return None, str(e)
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+
     def read_warehouse_preview(self, filename: str, max_lines: int = 100) -> Dict[str, Any]:
-        """Reads a preview or structured view of a raw warehouse file."""
-        safe_path = resolve_safe_path(self.warehouse_dir, filename)
-        if not safe_path or not safe_path.exists() or safe_path.is_dir():
-            matches = list(self.warehouse_dir.rglob(filename))
-            if matches and matches[0].is_file():
-                safe_path = matches[0]
-            else:
-                return {"status": "error", "error": f"File '{filename}' not found in Warehouse"}
+        """Reads a preview or structured view of a raw Bronze warehouse file."""
+        safe_path = self._find_warehouse_file(filename)
+        if not safe_path or not safe_path.is_file():
+            return {"status": "error", "error": f"File '{filename}' not found in Warehouse"}
 
         ext = safe_path.suffix.lower()
         file_size = safe_path.stat().st_size
         max_lines = min(max(1, max_lines), 1000)
 
+        rel_str = safe_path.name
+        for wh in self.warehouse_sources:
+            try:
+                rel_str = str(safe_path.relative_to(Path(os.path.normpath(os.path.abspath(wh["path"])))))
+                break
+            except ValueError:
+                continue
+
         text_exts = {
             ".csv", ".tsv", ".json", ".jsonl", ".txt", ".log", ".xml", ".yaml",
             ".yml", ".sql", ".md", ".mbox", ".env", ".conf", ".ini", ".sh",
-            ".bash", ".cfg", ".toml", ".properties"
+            ".bash", ".cfg", ".toml", ".properties",
         }
         if ext in text_exts or ext == "":
             try:
@@ -1251,83 +1983,81 @@ class DuckLakeEngine:
                 return {
                     "status": "success",
                     "file_name": safe_path.name,
-                    "relative_path": str(safe_path.relative_to(self.warehouse_dir)),
+                    "relative_path": rel_str,
                     "file_size_bytes": file_size,
                     "format": ext.lstrip(".") or "text",
                     "is_binary": False,
                     "lines_returned": len(lines),
-                    "content_preview": lines
+                    "content_preview": lines,
                 }
             except Exception as e:
                 return {"status": "error", "error": f"Failed to read text preview: {e}"}
-        else:
-            return {
-                "status": "success",
-                "file_name": safe_path.name,
-                "relative_path": str(safe_path.relative_to(self.warehouse_dir)),
-                "file_size_bytes": file_size,
-                "format": ext.lstrip("."),
-                "is_binary": True,
-                "message": f"Binary file: download directly via /warehouse/files/{safe_path.relative_to(self.warehouse_dir)}"
-            }
+
+        return {
+            "status": "success",
+            "file_name": safe_path.name,
+            "relative_path": rel_str,
+            "file_size_bytes": file_size,
+            "format": ext.lstrip("."),
+            "is_binary": True,
+            "message": f"Binary file: download directly via /warehouse/files/{rel_str}",
+        }
 
     def get_warehouse_categories(self) -> List[Dict[str, Any]]:
-        """
-        Aggregates raw warehouse files by category/folder, returning
-        file counts, total size, formats, and relative directory paths.
-        """
+        """Aggregates Bronze raw files by category (<mount>/<project>)."""
         categories = []
         try:
             with self.get_pg_connection() as conn:
                 with conn.cursor() as cur:
-                    cur.execute("""
-                        SELECT 
-                            COALESCE(category, 'general') AS cat_name,
+                    cur.execute(
+                        """
+                        SELECT
+                            COALESCE(category, 'default/general') AS cat_name,
                             count(*) AS file_count,
                             COALESCE(sum(file_size_bytes), 0) AS total_bytes,
                             array_agg(DISTINCT file_format) FILTER (WHERE file_format IS NOT NULL) AS formats
-                        FROM ducklake_raw_files
+                        FROM warehouse.raw_files
                         GROUP BY category
                         ORDER BY cat_name ASC;
-                    """)
+                        """
+                    )
                     for r in cur.fetchall():
                         cat_name = r[0]
-                        count = int(r[1] or 0)
-                        total_bytes = int(r[2] or 0)
-                        formats = [f for f in (r[3] or []) if f]
-                        dir_path = "" if cat_name == "general" else cat_name
+                        dir_path = "" if cat_name == "default/general" else cat_name
                         categories.append({
                             "category": cat_name,
-                            "directory": f"/srv/Warehouse/{dir_path}".rstrip("/"),
+                            "directory": f"{self.warehouse_dir}/{dir_path}".rstrip("/"),
                             "relative_directory": dir_path or ".",
-                            "file_count": count,
-                            "total_size_bytes": total_bytes,
-                            "formats": formats
+                            "file_count": int(r[1] or 0),
+                            "total_size_bytes": int(r[2] or 0),
+                            "formats": [f for f in (r[3] or []) if f],
                         })
         except Exception as e:
-            logger.error(f"Failed to fetch warehouse categories: {e}")
+            logger.debug(f"Failed to fetch warehouse categories: {e}")
         return categories
 
-    def search_warehouse_files(self, query: str = "", category: Optional[str] = None, format_filter: Optional[str] = None, limit: int = 200, offset: int = 0) -> Dict[str, Any]:
-        """
-        Performs recursive search across all raw warehouse files by query, category, and format.
-        """
+    def search_warehouse_files(
+        self,
+        query: str = "",
+        category: Optional[str] = None,
+        format_filter: Optional[str] = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> Dict[str, Any]:
+        """Performs recursive search across all Bronze raw warehouse files."""
         conditions = []
-        params = []
+        params: List[Any] = []
 
         if query:
             clean_q = f"%{query.strip()}%"
-            conditions.append("(file_name ILIKE %s OR relative_path ILIKE %s OR file_path ILIKE %s OR category ILIKE %s)")
-            params.extend([clean_q, clean_q, clean_q, clean_q])
-
+            conditions.append("(file_name ILIKE %s OR relative_path ILIKE %s OR file_path ILIKE %s OR category ILIKE %s OR warehouse_mount ILIKE %s)")
+            params.extend([clean_q, clean_q, clean_q, clean_q, clean_q])
         if category and category.lower() != "all":
             conditions.append("category = %s")
             params.append(category.strip())
-
         if format_filter and format_filter.lower() != "all":
-            clean_fmt = format_filter.strip().lstrip(".").lower()
             conditions.append("LOWER(file_format) = %s")
-            params.append(clean_fmt)
+            params.append(format_filter.strip().lstrip(".").lower())
 
         where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         limit = min(max(1, limit), 1000)
@@ -1338,29 +2068,32 @@ class DuckLakeEngine:
         try:
             with self.get_pg_connection() as conn:
                 with conn.cursor() as cur:
-                    count_sql = f"SELECT count(*) FROM ducklake_raw_files {where_clause};"
-                    cur.execute(count_sql, tuple(params))
+                    cur.execute(f"SELECT count(*) FROM warehouse.raw_files {where_clause};", tuple(params))
                     total_count = cur.fetchone()[0]
-
-                    sql = f"""
-                        SELECT file_name, relative_path, category, project_id, file_format, file_size_bytes, status, schema_info, last_scanned
-                        FROM ducklake_raw_files
+                    cur.execute(
+                        f"""
+                        SELECT file_name, relative_path, category, project_id, warehouse_mount,
+                               file_format, file_size_bytes, status, schema_info, last_scanned, file_path
+                        FROM warehouse.raw_files
                         {where_clause}
                         ORDER BY category ASC, relative_path ASC, file_name ASC
                         LIMIT %s OFFSET %s;
-                    """
-                    cur.execute(sql, tuple(params + [limit, offset]))
+                        """,
+                        tuple(params + [limit, offset]),
+                    )
                     for r in cur.fetchall():
                         files.append({
                             "file_name": r[0],
                             "relative_path": r[1] or r[0],
-                            "category": r[2] or "general",
+                            "category": r[2] or "default/general",
                             "project_id": r[3] or "default",
-                            "format": r[4] or "unknown",
-                            "file_size_bytes": r[5] or 0,
-                            "status": r[6] or "raw",
-                            "schema": r[7] if isinstance(r[7], list) else (json.loads(r[7]) if r[7] else []),
-                            "last_scanned": r[8].isoformat() if r[8] else None
+                            "warehouse_mount": r[4] or "default",
+                            "format": r[5] or "unknown",
+                            "file_size_bytes": r[6] or 0,
+                            "status": r[7] or "raw",
+                            "schema": r[8] if isinstance(r[8], list) else (json.loads(r[8]) if r[8] else []),
+                            "last_scanned": r[9].isoformat() if r[9] else None,
+                            "file_path": r[10],
                         })
         except Exception as e:
             logger.error(f"Failed to search warehouse files: {e}")
@@ -1374,201 +2107,210 @@ class DuckLakeEngine:
             "total_count": total_count,
             "limit": limit,
             "offset": offset,
-            "files": files
+            "files": files,
         }
 
-    def delete_table(self, table_name: str) -> Tuple[Dict[str, Any], int]:
-        """Deletes a Parquet table and removes it from PostgreSQL metadata."""
+    # ==========================================================================
+    # Table & Project Lifecycle (SQL-Only for DuckLake, OS ops only for Bronze)
+    # ==========================================================================
+    def delete_table(
+        self,
+        table_name: str,
+        project_id: Optional[str] = None,
+        tier: str = "silver",
+    ) -> Tuple[Dict[str, Any], int]:
+        """Drops a DuckLake table via SQL DROP TABLE (never touches Parquet files directly)."""
+        dl = self._get_ducklake_source(tier)
+        _, schema_name = self._project_to_schema(project_id)
         sanitized = self.sanitize_table_name(table_name)
-        target = self.ducklake_dir / f"{sanitized}.parquet"
-        if not target.exists():
-            try:
-                with self.get_pg_connection() as conn:
-                    with conn.cursor() as cur:
-                        cur.execute("SELECT source_path FROM ducklake_tables WHERE table_name = %s;", (sanitized,))
-                        row = cur.fetchone()
-                        if row and os.path.exists(row[0]):
-                            target = Path(row[0])
-            except Exception:
-                pass
+        fq_table = f"{_quote_ident(dl['id'])}.{_quote_ident(schema_name)}.{_quote_ident(sanitized)}"
 
-        if not target.exists():
-            return {"status": "error", "error": f"Table '{table_name}' does not exist in DuckLake"}, 404
+        conn = self._get_conn()
+        exists = (
+            conn.execute(
+                f"""
+                SELECT 1 FROM duckdb_tables()
+                WHERE database_name = {_quote_lit(dl['id'])}
+                  AND schema_name = {_quote_lit(schema_name)}
+                  AND table_name = {_quote_lit(sanitized)};
+                """
+            ).fetchone()
+            is not None
+        )
+        if not exists:
+            return {"status": "error", "error": f"Table '{dl['id']}.{schema_name}.{sanitized}' does not exist"}, 404
+
         try:
-            os.remove(target)
-            self.conn.execute(f'DROP VIEW IF EXISTS "{sanitized}";')
-            with self.get_pg_connection() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("DELETE FROM ducklake_tables WHERE table_name = %s;", (sanitized,))
-                    conn.commit()
-            logger.info(f"Deleted DuckLake table '{sanitized}' ({target})")
-            return {"status": "success", "message": f"Table '{sanitized}' deleted"}, 200
+            conn.execute(f"DROP TABLE IF EXISTS {fq_table};")
+            return {"status": "success", "message": f"Table '{dl['id']}.{schema_name}.{sanitized}' dropped"}, 200
         except Exception as e:
-            logger.error(f"Failed to delete table {sanitized}: {e}")
+            logger.error(f"Failed to drop table {fq_table}: {e}")
             return {"status": "error", "error": str(e)}, 500
 
     def delete_warehouse_file(self, filename: str) -> Tuple[Dict[str, Any], int]:
-        """Deletes a raw warehouse file and removes it from PostgreSQL metadata."""
-        safe_path = resolve_safe_path(self.warehouse_dir, filename)
-        if not safe_path or not safe_path.exists() or safe_path.is_dir():
-            matches = list(self.warehouse_dir.rglob(filename))
-            if matches and matches[0].is_file():
-                safe_path = matches[0]
-            else:
-                return {"status": "error", "error": f"File '{filename}' not found in Warehouse"}, 404
+        """Deletes a raw Bronze file from /srv/Warehouse and removes it from warehouse.raw_files."""
+        safe_path = self._find_warehouse_file(filename)
+        if not safe_path or not safe_path.is_file():
+            return {"status": "error", "error": f"File '{filename}' not found in Warehouse"}, 404
         try:
-            full_str = str(safe_path.resolve())
-            rel_str = str(safe_path.relative_to(self.warehouse_dir))
+            full_str = str(safe_path)
             os.remove(safe_path)
-            view_name = f"raw_{self.sanitize_table_name(safe_path.stem)}"
-            self.conn.execute(f'DROP VIEW IF EXISTS "{view_name}";')
-            with self.get_pg_connection() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("DELETE FROM ducklake_raw_files WHERE file_path = %s OR relative_path = %s;", (full_str, rel_str))
-                    conn.commit()
-            logger.info(f"Deleted warehouse file '{filename}' ({safe_path})")
+            try:
+                with self.get_pg_connection() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("DELETE FROM warehouse.raw_files WHERE file_path = %s;", (full_str,))
+                        conn.commit()
+            except Exception:
+                pass
+            self.scan_and_sync()
             return {"status": "success", "message": f"File '{filename}' deleted"}, 200
         except Exception as e:
             logger.error(f"Failed to delete warehouse file {filename}: {e}")
             return {"status": "error", "error": str(e)}, 500
 
     def list_projects(self) -> List[Dict[str, Any]]:
-        """Lists all registered projects with table counts, raw file counts, and disk usage."""
+        """Lists all registered projects combining DuckLake Silver/Gold tables and Bronze files."""
+        dl_tables = self.list_ducklake_tables()
+        by_proj_tables: Dict[str, List[Dict[str, Any]]] = {}
+        for t in dl_tables:
+            by_proj_tables.setdefault(t["project_id"], []).append(t)
+
         projects = []
         try:
             with self.get_pg_connection() as conn:
                 with conn.cursor() as cur:
-                    cur.execute("""
-                        SELECT 
-                            p.project_id, 
-                            p.display_name, 
-                            p.description, 
+                    cur.execute(
+                        """
+                        SELECT
+                            p.project_id,
+                            p.display_name,
+                            p.description,
                             p.created_at,
-                            COALESCE(t.table_count, 0) AS table_count,
-                            COALESCE(t.total_rows, 0) AS total_rows,
-                            COALESCE(t.total_parquet_bytes, 0) AS total_parquet_bytes,
                             COALESCE(w.file_count, 0) AS raw_files_count,
                             COALESCE(w.total_warehouse_bytes, 0) AS total_warehouse_bytes
-                        FROM ducklake_projects p
-                        LEFT JOIN (
-                            SELECT project_id, count(*) AS table_count, sum(row_count) AS total_rows, sum(file_size_bytes) AS total_parquet_bytes
-                            FROM ducklake_tables GROUP BY project_id
-                        ) t ON p.project_id = t.project_id
+                        FROM warehouse.projects p
                         LEFT JOIN (
                             SELECT project_id, count(*) AS file_count, sum(file_size_bytes) AS total_warehouse_bytes
-                            FROM ducklake_raw_files GROUP BY project_id
+                            FROM warehouse.raw_files GROUP BY project_id
                         ) w ON p.project_id = w.project_id
                         ORDER BY p.project_id ASC;
-                    """)
+                        """
+                    )
                     for r in cur.fetchall():
                         pid = r[0]
-                        parquet_b = int(r[6] or 0)
-                        wh_b = int(r[8] or 0)
+                        t_list = by_proj_tables.get(pid, [])
+                        parquet_b = sum(int(t.get("file_size_bytes") or 0) for t in t_list)
+                        total_rows = sum(int(t.get("row_count") or 0) for t in t_list)
+                        wh_b = int(r[5] or 0)
+                        schema_dir = "main" if pid == "default" else pid
                         projects.append({
                             "project_id": pid,
                             "display_name": r[1] or pid,
                             "description": r[2] or "",
                             "created_at": r[3].isoformat() if r[3] else None,
-                            "tables_count": int(r[4] or 0),
-                            "total_rows": int(r[5] or 0),
+                            "tables_count": len(t_list),
+                            "total_rows": total_rows,
                             "parquet_bytes": parquet_b,
-                            "raw_files_count": int(r[7] or 0),
+                            "raw_files_count": int(r[4] or 0),
                             "warehouse_bytes": wh_b,
                             "total_bytes": parquet_b + wh_b,
-                            "lake_dir": str(self.ducklake_dir / (pid if pid != "default" else "")),
-                            "warehouse_dir": str(self.warehouse_dir / (pid if pid != "default" else ""))
+                            "silver_dir": f"{self.silver_dir}/{schema_dir}",
+                            "gold_dir": f"{self.gold_dir}/{schema_dir}",
+                            "warehouse_dir": f"{self.warehouse_dir}/default/{pid}",
                         })
         except Exception as e:
-            logger.error(f"Failed to list projects: {e}")
+            logger.debug(f"Failed to list projects from PG: {e}")
         return projects
 
     def create_project(self, project_id: str, display_name: Optional[str] = None, description: str = "") -> Dict[str, Any]:
-        """Creates a new project partition in DuckLake and Warehouse."""
+        """Registers a project partition and creates its DuckLake schemas in Silver & Gold."""
         sanitized_id = self.sanitize_table_name(project_id)
         if not sanitized_id:
             return {"status": "error", "error": "Invalid project_id"}
-        
-        display = display_name.strip() if display_name else sanitized_id
 
-        if sanitized_id != "default":
-            proj_lake = self.ducklake_dir / sanitized_id
-            proj_wh = self.warehouse_dir / sanitized_id
-            os.makedirs(proj_lake, exist_ok=True)
-            os.makedirs(proj_wh, exist_ok=True)
+        pid, schema_name = self._project_to_schema(sanitized_id)
+        display = display_name.strip() if display_name else pid
+
+        conn = self._get_conn()
+        for dl in self.ducklake_sources:
+            self._ensure_project_schema(conn, dl["id"], schema_name)
+
+        if pid != "default":
+            (self.warehouse_dir / "default" / pid).mkdir(parents=True, exist_ok=True)
 
         try:
-            with self.get_pg_connection() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("""
-                        INSERT INTO ducklake_projects (project_id, display_name, description, updated_at)
+            with self.get_pg_connection() as pg_conn:
+                with pg_conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO warehouse.projects (project_id, display_name, description, updated_at)
                         VALUES (%s, %s, %s, CURRENT_TIMESTAMP)
                         ON CONFLICT (project_id) DO UPDATE SET
                             display_name = EXCLUDED.display_name,
                             description = EXCLUDED.description,
                             updated_at = CURRENT_TIMESTAMP;
-                    """, (sanitized_id, display, description))
-                    conn.commit()
-
-            return {
-                "status": "success",
-                "project_id": sanitized_id,
-                "display_name": display,
-                "description": description,
-                "lake_dir": str(self.ducklake_dir / (sanitized_id if sanitized_id != "default" else "")),
-                "warehouse_dir": str(self.warehouse_dir / (sanitized_id if sanitized_id != "default" else "")),
-                "archive_endpoints": {
-                    "upload_table": f"/projects/{sanitized_id}/tables/<table_name>",
-                    "upload_raw": f"/projects/{sanitized_id}/files/<filename>",
-                    "append_records": f"/projects/{sanitized_id}/tables/<table_name>"
-                }
-            }
+                        """,
+                        (pid, display, description),
+                    )
+                    pg_conn.commit()
         except Exception as e:
-            logger.error(f"Failed to create project {sanitized_id}: {e}")
-            return {"status": "error", "error": str(e)}
+            logger.debug(f"PG project insert deferred: {e}")
+
+        return {
+            "status": "success",
+            "project_id": pid,
+            "schema_name": schema_name,
+            "display_name": display,
+            "description": description,
+            "silver_dir": f"{self.silver_dir}/{schema_name}",
+            "gold_dir": f"{self.gold_dir}/{schema_name}",
+            "warehouse_dir": f"{self.warehouse_dir}/default/{pid}",
+        }
 
     def get_project(self, project_id: str) -> Optional[Dict[str, Any]]:
-        """Retrieves project details, its tables, raw files, and curl archiving commands."""
-        sanitized_id = self.sanitize_table_name(project_id)
+        """Retrieves project details, Silver/Gold tables, and Bronze raw files."""
+        pid, schema_name = self._project_to_schema(project_id)
         try:
             with self.get_pg_connection() as conn:
                 with conn.cursor() as cur:
-                    cur.execute("""
+                    cur.execute(
+                        """
                         SELECT project_id, display_name, description, created_at, updated_at
-                        FROM ducklake_projects WHERE project_id = %s;
-                    """, (sanitized_id,))
+                        FROM warehouse.projects WHERE project_id = %s;
+                        """,
+                        (pid,),
+                    )
                     p_row = cur.fetchone()
                     if not p_row:
                         return None
-                    
-                    cur.execute("""
-                        SELECT table_name, format, row_count, file_size_bytes, source_path, updated_at
-                        FROM ducklake_tables WHERE project_id = %s ORDER BY table_name ASC;
-                    """, (sanitized_id,))
-                    tables = [{
-                        "table_name": r[0],
-                        "format": r[1],
-                        "row_count": r[2],
-                        "file_size_bytes": r[3],
-                        "source_path": r[4],
-                        "updated_at": r[5].isoformat() if r[5] else None
-                    } for r in cur.fetchall()]
 
-                    cur.execute("""
-                        SELECT file_name, file_format, file_size_bytes, file_path, last_scanned, relative_path, category
-                        FROM ducklake_raw_files WHERE project_id = %s ORDER BY relative_path ASC, file_name ASC;
-                    """, (sanitized_id,))
-                    raw_files = [{
-                        "file_name": r[0],
-                        "file_format": r[1],
-                        "file_size_bytes": r[2],
-                        "file_path": r[3],
-                        "last_scanned": r[4].isoformat() if r[4] else None,
-                        "relative_path": r[5] or r[0],
-                        "category": r[6] or "general"
-                    } for r in cur.fetchall()]
+                    tables = self.list_ducklake_tables(project_id=pid)
+
+                    cur.execute(
+                        """
+                        SELECT file_name, file_format, file_size_bytes, file_path, last_scanned,
+                               relative_path, category, warehouse_mount
+                        FROM warehouse.raw_files WHERE project_id = %s ORDER BY relative_path ASC, file_name ASC;
+                        """,
+                        (pid,),
+                    )
+                    raw_files = [
+                        {
+                            "file_name": r[0],
+                            "file_format": r[1],
+                            "file_size_bytes": r[2],
+                            "file_path": r[3],
+                            "last_scanned": r[4].isoformat() if r[4] else None,
+                            "relative_path": r[5] or r[0],
+                            "category": r[6] or "default/general",
+                            "warehouse_mount": r[7] or "default",
+                        }
+                        for r in cur.fetchall()
+                    ]
 
                     return {
                         "project_id": p_row[0],
+                        "schema_name": schema_name,
                         "display_name": p_row[1],
                         "description": p_row[2],
                         "created_at": p_row[3].isoformat() if p_row[3] else None,
@@ -1578,47 +2320,41 @@ class DuckLakeEngine:
                         "stats": {
                             "tables_count": len(tables),
                             "raw_files_count": len(raw_files),
-                            "total_rows": sum(t["row_count"] or 0 for t in tables),
-                            "total_bytes": sum(t["file_size_bytes"] or 0 for t in tables) + sum(f["file_size_bytes"] or 0 for f in raw_files)
+                            "total_rows": sum(t.get("row_count") or 0 for t in tables),
+                            "total_bytes": sum(t.get("file_size_bytes") or 0 for t in tables)
+                            + sum(f.get("file_size_bytes") or 0 for f in raw_files),
                         },
-                        "archive_snippets": {
-                            "upload_parquet_table": f"curl -X PUT http://<server-ip>:5000/projects/{sanitized_id}/tables/<table_name> -F 'file=@data.csv'",
-                            "upload_raw_file": f"curl -X PUT http://<server-ip>:5000/projects/{sanitized_id}/files/<filename> -F 'file=@archive.tar.gz'",
-                            "append_json": f"curl -X PATCH http://<server-ip>:5000/projects/{sanitized_id}/tables/<table_name> -H 'Content-Type: application/json' -d '[{{\"id\": 1, \"status\": \"ok\"}}]'"
-                        }
                     }
         except Exception as e:
-            logger.error(f"Failed to get project {sanitized_id}: {e}")
+            logger.error(f"Failed to get project {pid}: {e}")
             return None
 
     def delete_project(self, project_id: str, purge_files: bool = False) -> Tuple[Dict[str, Any], int]:
-        """Deletes a project partition and optionally purges its files from disk."""
-        sanitized_id = self.sanitize_table_name(project_id)
-        if sanitized_id == "default":
+        """Deletes a project partition; drops DuckLake schemas via SQL if purge_files=True."""
+        pid, schema_name = self._project_to_schema(project_id)
+        if pid == "default":
             return {"status": "error", "error": "The 'default' project cannot be deleted."}, 400
 
         try:
             with self.get_pg_connection() as conn:
                 with conn.cursor() as cur:
-                    cur.execute("DELETE FROM ducklake_projects WHERE project_id = %s;", (sanitized_id,))
+                    cur.execute("DELETE FROM warehouse.projects WHERE project_id = %s;", (pid,))
                     if purge_files:
-                        cur.execute("DELETE FROM ducklake_tables WHERE project_id = %s;", (sanitized_id,))
-                        cur.execute("DELETE FROM ducklake_raw_files WHERE project_id = %s;", (sanitized_id,))
+                        cur.execute("DELETE FROM warehouse.raw_files WHERE project_id = %s;", (pid,))
                     else:
-                        cur.execute("UPDATE ducklake_tables SET project_id = 'default' WHERE project_id = %s;", (sanitized_id,))
-                        cur.execute("UPDATE ducklake_raw_files SET project_id = 'default' WHERE project_id = %s;", (sanitized_id,))
+                        cur.execute("UPDATE warehouse.raw_files SET project_id = 'default' WHERE project_id = %s;", (pid,))
                     conn.commit()
 
             if purge_files:
-                proj_lake = self.ducklake_dir / sanitized_id
-                proj_wh = self.warehouse_dir / sanitized_id
-                if proj_lake.exists() and proj_lake.is_dir():
-                    shutil.rmtree(proj_lake, ignore_errors=True)
+                duck_conn = self._get_conn()
+                for dl in self.ducklake_sources:
+                    duck_conn.execute(f"DROP SCHEMA IF EXISTS {_quote_ident(dl['id'])}.{_quote_ident(schema_name)} CASCADE;")
+                proj_wh = self.warehouse_dir / "default" / pid
                 if proj_wh.exists() and proj_wh.is_dir():
                     shutil.rmtree(proj_wh, ignore_errors=True)
                 self.scan_and_sync()
 
-            return {"status": "success", "message": f"Project '{sanitized_id}' deleted", "purged": purge_files}, 200
+            return {"status": "success", "message": f"Project '{pid}' deleted", "purged": purge_files}, 200
         except Exception as e:
-            logger.error(f"Failed to delete project {sanitized_id}: {e}")
+            logger.error(f"Failed to delete project {pid}: {e}")
             return {"status": "error", "error": str(e)}, 500

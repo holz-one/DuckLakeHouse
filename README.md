@@ -34,24 +34,24 @@ Combines an embedded **DuckDB** analytical query engine with **PostgreSQL 16** m
                                                      |
                                    +-----------------+-----------------+
                                    |                                   |
-                             DuckDB Engine                    PostgreSQL 16
-                             (Analytical)                      (Metadata)
+                             DuckDB (>=2.0)                   PostgreSQL 16
+                         (ducklake + postgres)            (Isolated Schemas)
                                    |                                   |
-                    +--------------+--------------+             ducklake_projects
-                    |                             |             ducklake_tables
-             /srv/DuckLake                 /srv/Warehouse       ducklake_raw_files
-            (*.parquet lake)              (Raw CSV/JSON/DB)     ai_models
-            ├── default/                  ├── default/          ai_chat_logs
-            ├── iot_telemetry/            ├── configs/          ducklake_queries
-            └── <project_id>/             └── <project_id>/
+             +---------------------+---------------------+             ├── ducklake_silver (Native DuckLake)
+             |                     |                     |             ├── ducklake_gold   (Native DuckLake)
+      /srv/DuckLakeSilver   /srv/DuckLakeGold    /srv/Warehouse        ├── warehouse (sources, raw_files, projects)
+       (Silver Parquet)      (Gold Parquet)       (Bronze Raw)         ├── ai        (models, chat_logs)
+       ├── main/             ├── main/           ├── default/app/      └── ca        (local_ca_*, enrolled_apps)
+       └── <project>/        └── <project>/      ├── cluster/<proj>/
+                                                 └── usb3/tvshows/
 ```
 
-### Core Capabilities:
-1. **DuckLake Engine (`DuckDB`):** Analytical query processor executing across Parquet files and raw warehouse files with vectorization and ZSTD compression.
-2. **Metadata Store (`PostgreSQL 16`):** Central catalog holding table schemas, dataset inventory, project partitions, AI model registry, query telemetry, and chat interaction logs.
-3. **Parquet Lake (`/srv/DuckLake`):** Storage for optimized, compressed columnar Parquet datasets.
-4. **Authoritative Raw Warehouse (`/srv/Warehouse`):** Sole physical ingestion zone for CSV, TSV, JSON, SQLite, and Excel files (no symlinks, correct spelling).
-5. **Dedicated Project Partitions (`/projects`):** Isolated storage zones (`/srv/DuckLake/<project>` and `/srv/Warehouse/<project>`) for external applications to archive their structured data and raw logs.
+### Core Capabilities (Medallion Architecture):
+1. **Native DuckLake Engine (`DuckDB >= 2.0.0`):** Analytical query processor using official `ducklake` + `postgres` extensions with immutable Parquet, deletion vectors, and native data inlining.
+2. **Metadata Store (`PostgreSQL 16`):** Isolated schemas for Silver (`ducklake_silver`), Gold (`ducklake_gold`), Bronze inventory (`warehouse`), AI registry (`ai`), and Certificate Manager (`ca`).
+3. **Silver & Gold Lakes (`/srv/DuckLakeSilver`, `/srv/DuckLakeGold`):** Managed exclusively via DuckDB SQL (`DATA_PATH` persisted in `ducklake_metadata` so re-`ATTACH` requires only `META_SCHEMA`).
+4. **Multi-Drive Bronze Warehouse (`/srv/Warehouse`):** Raw ingestion zone supporting local folders plus mounted/symlinked SSD and USB drives (`/srv/Warehouse/default/<app>`, `/srv/Warehouse/cluster/<project>`, `/srv/Warehouse/usb3/tvshows`).
+5. **Dedicated Project Schemas (`/projects`):** Projects map to DuckLake schemas (`silver.<project>`, `gold.<project>`) and Bronze folders (`/srv/Warehouse/default/<project>`).
 6. **Local AI Engine (`onnxruntime-genai`):** OpenAI-compatible chat completions (`/v1/chat/completions`) and model registry for quantized local models (Qwen2, Llama, MiniCPM). Gated to `10.0.2.0/24`.
 7. **Web Management Console:** Unified web interface for managing projects, executing SQL queries, inspecting tables/files, testing AI models, toggling AI/Adminer memory, and configuring server parameters.
 8. **Self-Discovery Manifest (`/manifest`):** Real-time service manifest and OpenAI-compatible tool schemas for local LLMs and agent frameworks.
@@ -87,8 +87,8 @@ sudo ./install.sh
 # Custom user and database:
 sudo ./install.sh --user myuser --db-name mydb
 
-# Custom port & storage paths:
-sudo ./install.sh --port 8000 --ducklake-dir /mnt/nvme/DuckLake --warehouse-dir /mnt/nvme/Warehouse
+# Custom port & Medallion storage paths:
+sudo ./install.sh --port 8000 --ducklake-silver-dir /mnt/nvme/DuckLakeSilver --ducklake-gold-dir /mnt/nvme/DuckLakeGold --warehouse-dir /mnt/nvme/Warehouse
 
 # Setup environment without creating systemd service:
 sudo ./install.sh --no-service
@@ -118,6 +118,7 @@ server:
   port: 5000
   debug: false
   cors_enabled: true
+  cors_origins: []                    # Cross-site browser origins; [] = same-origin only
 
 postgres:
   host: ""                  # Local Unix socket only (no network access; used exclusively by DuckLake)
@@ -142,6 +143,7 @@ ducklake:
   max_query_rows: 5000
   auto_scan_on_startup: true
   auto_create_views: true
+  sandbox: true                       # Limit SQL file access to lakes, warehouse and staging
 
 ai:
   enabled: true
@@ -156,10 +158,37 @@ security:
     - "10.0.2.0/24"                   # Dual Gigabit Ethernet Bridge (br0)
     - "127.0.0.1/32"                  # Localhost IPv4
     - "::1/128"                       # Localhost IPv6
-  trust_forwarded_for: true
+  trust_forwarded_for: true           # Only honoured for trusted_proxies
+  trusted_proxies: ["127.0.0.1/32", "::1/128"]
+  admin_cidrs: ["10.0.2.0/24", "127.0.0.1/32", "::1/128"]
 ```
 
-### B. Configuration REST API
+**Security settings:**
+- **`security.trusted_proxies`:** `X-Forwarded-For` / `X-Real-IP` are believed only when the request arrives from one of these addresses (e.g. Caddy on the same host).
+- **`security.admin_cidrs`:** Before an admin is enrolled, the only networks allowed to change configuration, certificates, the Local CA, enrolled SSH apps and services. Afterwards sign-in decides, and these are the only networks where sign-in works without HTTPS. Reads are unaffected.
+- **`server.cors_origins`:** Browser origins allowed to call the API cross-site. `["*"]` allows any.
+- **`ducklake.sandbox`:** DuckDB can access only the lakes, the warehouse (including symlinked drives) and a private staging directory. `postgres_query`, `postgres_execute` and dynamic SQL functions such as `query()` are rejected. After adding a symlinked drive, run `POST /ducklake/sync`.
+- The PostgreSQL role should not be a superuser: the sandbox does not limit what that role can do inside PostgreSQL.
+
+### B. Admin Sign-In
+Enroll the first administrator on the server, as the user that runs the service:
+
+```bash
+cd /cluster && .venv/bin/python auth.py add you@example.com
+```
+
+Scan the QR code with any authenticator app and store the recovery codes. From then on, changes to configuration, certificates, the Local CA, SSH apps and services need sign-in. Data endpoints (queries, tables, uploads, projects) do **not**; they stay open to the network as before.
+
+- **Offline / air-gapped:** authenticator and recovery codes need no network. Authenticator codes depend on the clock, so keep the server within about 30 seconds of your phone; recovery codes do not.
+- **Emailed codes (optional):** set `SMTP_*` in `.env`, restart, then check with `python auth.py test-email you@example.com`. Use `add --email-only` for admins without an authenticator app.
+- **Other commands:** `list`, `reset` (lost phone), `unlock` (after repeated wrong codes), `remove`.
+- **Scripts:** sign in once and reuse the cookie:
+  ```bash
+  curl -c jar -H 'Content-Type: application/json' -d '{"email": "you@example.com", "code": "123456"}' http://10.0.2.1:5000/auth/login
+  curl -b jar -X POST -H 'Content-Type: application/json' -d '{"action": "stop"}' http://10.0.2.1:5000/services/ai
+  ```
+
+### C. Configuration REST API
 - **Read Active Configuration (`GET /config`):** Returns sanitized runtime configuration.
 - **Update Configuration Live (`PATCH /config`):** Persists updates back to `server.yaml` and reloads runtime engine pragmas immediately (e.g. dynamic memory limits, query threads, and security CIDRs):
   ```bash
@@ -271,14 +300,17 @@ curl -X PUT "http://192.168.18.15:5000/projects/iot_sensors/files/sensor_dump.ta
   -F "file=@sensor_dump.tar.gz"
 ```
 
-#### 3. Direct DuckDB Attachment (`ATTACH`, Local on RV2)
-Per O'Reilly *DuckLake: The Definitive Guide* (Chapters 2 & 3), run locally on the RV2 board (PostgreSQL is restricted to local DuckLake access with no network exposure):
+#### 3. Direct DuckDB Attachment (`ATTACH`, without specifying `DATA_PATH`)
+Because `DATA_PATH` is persisted in PostgreSQL (`ducklake_silver.ducklake_metadata` and `ducklake_gold.ducklake_metadata`), subsequent `ATTACH` statements omit `DATA_PATH`:
 ```sql
--- Connect DuckDB locally on the RV2 to the PostgreSQL metadata catalog and Parquet data files:
-ATTACH 'ducklake:postgres:dbname=orangepi host=localhost' AS iot_sensors
-  (DATA_PATH '/srv/DuckLake/iot_sensors');
+LOAD ducklake;
+LOAD postgres;
 
-SELECT * FROM iot_sensors.readings WHERE temp > 23.0 LIMIT 10;
+-- Trusted network mode (or add sslmode=verify-full sslrootcert=... when mTLS is enabled):
+ATTACH 'ducklake:postgres:dbname=orangepi host=10.0.2.1' AS silver (META_SCHEMA 'ducklake_silver');
+ATTACH 'ducklake:postgres:dbname=orangepi host=10.0.2.1' AS gold   (META_SCHEMA 'ducklake_gold');
+
+SELECT * FROM silver.iot_sensors.readings WHERE temp > 23.0 LIMIT 10;
 ```
 
 ---

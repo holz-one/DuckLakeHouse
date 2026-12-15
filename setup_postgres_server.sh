@@ -38,11 +38,23 @@ fi
 DB_USER="${PG_USER:-orangepi}"
 DB_NAME="${PG_DB:-orangepi}"
 DB_PASSWORD="${PG_PASSWORD:-}"
+PG_NETWORK_MODE="${PG_NETWORK_MODE:-trusted_network}" # local | trusted_network | mtls
+PG_ALLOWED_CIDR="${PG_ALLOWED_CIDR:-10.0.2.0/24}"
 BRIDGE_NAME="br0"
 BRIDGE_IP="10.0.2.1/24"
 BRIDGE_PORTS=("end0" "end1")
 WAN_IFACE="${WAN_INTERFACE:-wlan0}"
 ADMINER_PORT=8080
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --local-only)      PG_NETWORK_MODE="local"; shift ;;
+        --trusted-network) PG_NETWORK_MODE="trusted_network"; shift ;;
+        --mtls)            PG_NETWORK_MODE="mtls"; shift ;;
+        --pg-cidr)         PG_ALLOWED_CIDR="$2"; shift 2 ;;
+        *)                 shift ;;
+    esac
+done
 
 echo -e "${C_CYAN}${C_BOLD}"
 echo "=========================================================="
@@ -128,41 +140,75 @@ else
 fi
 
 # ==============================================================================
-# 4. PostgreSQL Configuration & Local-Only Access Rules (DuckLake Only)
+# 4. PostgreSQL Configuration (local | trusted_network | mtls)
 # ==============================================================================
-log_info "Configuring PostgreSQL for local-only access (no network access)..."
+log_info "Configuring PostgreSQL access rules (mode=${PG_NETWORK_MODE}, cidr=${PG_ALLOWED_CIDR})..."
 
 PG_CONF="/etc/postgresql/16/main/postgresql.conf"
 PG_HBA="/etc/postgresql/16/main/pg_hba.conf"
 
-# Bind ONLY to localhost loopback (disable all external/LAN network listening)
-if grep -qE "^#*listen_addresses\s*=" "$PG_CONF"; then
-    sed -i "s|^#*listen_addresses\s*=.*|listen_addresses = 'localhost'|" "$PG_CONF"
+if [ "$PG_NETWORK_MODE" = "local" ]; then
+    PG_LISTEN="localhost"
 else
-    echo "listen_addresses = 'localhost'" >> "$PG_CONF"
+    PG_LISTEN="*"
 fi
 
-# Backup original pg_hba.conf once and enforce strict local-only access
+if grep -qE "^#*listen_addresses\s*=" "$PG_CONF"; then
+    sed -i "s|^#*listen_addresses\s*=.*|listen_addresses = '${PG_LISTEN}'|" "$PG_CONF"
+else
+    echo "listen_addresses = '${PG_LISTEN}'" >> "$PG_CONF"
+fi
+
+if [ "$PG_NETWORK_MODE" = "mtls" ] && [ -f "/etc/postgresql/ssl/cert.pem" ] && [ -f "/etc/postgresql/ssl/privkey.pem" ]; then
+    sed -i "s|^#*ssl\s*=.*|ssl = on|" "$PG_CONF"
+    grep -qE "^ssl_ca_file" "$PG_CONF" || echo "ssl_ca_file = '/etc/postgresql/ssl/ca.crt'" >> "$PG_CONF"
+    grep -qE "^ssl_cert_file" "$PG_CONF" || echo "ssl_cert_file = '/etc/postgresql/ssl/cert.pem'" >> "$PG_CONF"
+    grep -qE "^ssl_key_file" "$PG_CONF" || echo "ssl_key_file = '/etc/postgresql/ssl/privkey.pem'" >> "$PG_CONF"
+fi
+
+# Backup original pg_hba.conf once
 if [ ! -f "${PG_HBA}.orig" ]; then
     cp "$PG_HBA" "${PG_HBA}.orig"
 fi
 
+if [ "$PG_NETWORK_MODE" = "mtls" ]; then
+cat << EOF > "$PG_HBA"
+# PostgreSQL Client Authentication (mTLS Mode)
+# Note: Any connection pooler (e.g. PgBouncer) MUST use pool_mode = session for DuckLake.
+# TYPE  DATABASE        USER            ADDRESS                 METHOD
+local   all             postgres                                peer
+local   all             ${DB_USER}                              peer
+hostssl all             ${DB_USER}      127.0.0.1/32            cert
+hostssl all             ${DB_USER}      ::1/128                 cert
+hostssl all             ${DB_USER}      ${PG_ALLOWED_CIDR}      cert
+EOF
+elif [ "$PG_NETWORK_MODE" = "trusted_network" ]; then
+cat << EOF > "$PG_HBA"
+# PostgreSQL Client Authentication (Trusted Network Mode - pre-SSL certs)
+# Note: Any connection pooler (e.g. PgBouncer) MUST use pool_mode = session for DuckLake.
+# TYPE  DATABASE        USER            ADDRESS                 METHOD
+local   all             postgres                                peer
+local   all             ${DB_USER}                              peer
+host    all             ${DB_USER}      127.0.0.1/32            scram-sha-256
+host    all             ${DB_USER}      ::1/128                 scram-sha-256
+host    all             ${DB_USER}      ${PG_ALLOWED_CIDR}      scram-sha-256
+EOF
+else
 cat << EOF > "$PG_HBA"
 # PostgreSQL Client Authentication (Local-Only / DuckLake Exclusive)
-# Network access is disabled. Only local DuckLake Unix socket (${DB_USER} peer)
-# and local loopback Adminer (127.0.0.1 / ::1 SCRAM-SHA-256) are allowed.
 # TYPE  DATABASE        USER            ADDRESS                 METHOD
 local   all             postgres                                peer
 local   all             ${DB_USER}                              peer
 host    all             ${DB_USER}      127.0.0.1/32            scram-sha-256
 host    all             ${DB_USER}      ::1/128                 scram-sha-256
 EOF
+fi
 chmod 640 "$PG_HBA"
 chown postgres:postgres "$PG_HBA"
 
-# Restart PostgreSQL so listen_addresses change takes effect immediately
+# Restart PostgreSQL so listen_addresses/ssl changes take effect immediately
 systemctl restart postgresql
-log_success "PostgreSQL locked down to local-only access (listen_addresses = 'localhost', no network access)."
+log_success "PostgreSQL configured (listen_addresses = '${PG_LISTEN}', mode = ${PG_NETWORK_MODE})."
 
 # ==============================================================================
 # 5. Database, User & pgvector Setup
@@ -253,10 +299,13 @@ if ! iptables -C FORWARD -i "$WAN_IFACE" -o "$BRIDGE_NAME" -m conntrack --ctstat
     iptables -A FORWARD -i "$WAN_IFACE" -o "$BRIDGE_NAME" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 fi
 
-# Block PostgreSQL direct TCP connection attempts from ALL non-loopback network interfaces
+# Block PostgreSQL direct TCP connection attempts from untrusted WAN / non-trusted interfaces
+iptables -D INPUT ! -i lo -p tcp --dport 5432 -j DROP 2>/dev/null || true
 iptables -D INPUT -i "$WAN_IFACE" -p tcp --dport 5432 -j DROP 2>/dev/null || true
-if ! iptables -C INPUT ! -i lo -p tcp --dport 5432 -j DROP 2>/dev/null; then
+if [ "$PG_NETWORK_MODE" = "local" ]; then
     iptables -I INPUT ! -i lo -p tcp --dport 5432 -j DROP
+else
+    iptables -I INPUT -i "$WAN_IFACE" -p tcp --dport 5432 -j DROP
 fi
 
 # Save iptables rules
@@ -337,8 +386,9 @@ WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
-systemctl enable --now adminer.service >/dev/null
-log_success "Adminer service running on port ${ADMINER_PORT}."
+systemctl disable adminer.service >/dev/null 2>&1 || true
+systemctl restart adminer.service >/dev/null
+log_success "Adminer service running on port ${ADMINER_PORT} (disabled on boot by default)."
 
 # ==============================================================================
 # 9. Verification & Summary

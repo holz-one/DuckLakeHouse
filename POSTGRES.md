@@ -36,9 +36,18 @@ data_directory = '/srv/postgresql/16/main'
 
 ---
 
-## 3. PostgreSQL Client Authentication (`pg_hba.conf`)
+## 3. PostgreSQL Client Authentication (`pg_hba.conf`) & Schema Isolation
 
-PostgreSQL is configured for **local-only access** (`listen_addresses = 'localhost'` in `/etc/postgresql/16/main/postgresql.conf`) so that the metadata store is accessed exclusively by the DuckLake engine on the board, with **zero external or LAN network access**.
+PostgreSQL supports three modes via `setup_postgres_server.sh` (`--trusted-network`, `--mtls`, `--local-only`):
+* **`trusted_network` (default before SSL certs):** Allows `local` `peer`, loopback `127.0.0.1/32` `scram-sha-256`, and trusted cluster subnet `10.0.2.0/24` `scram-sha-256`, while `iptables` drops port `5432` on WAN (`wlan0`).
+* **`mtls` (when Local CA certs are provisioned):** Enables `ssl = on` and requires `hostssl ... cert` (`sslmode=verify-full` / `verify-ca`).
+* **Pooling note:** If PgBouncer is placed in front of PostgreSQL, it **must** run in `pool_mode = session` (never `transaction` mode) for DuckLake catalog locking safety.
+
+All application tables are isolated from DuckLake's native schemas:
+* `ducklake_silver` / `ducklake_gold`: Managed exclusively by DuckDB's `ducklake` extension (`ducklake_metadata`, `ducklake_snapshot`, `ducklake_schema`, `ducklake_table`, `ducklake_column`, `ducklake_data_file`, `ducklake_delete_file`, `ducklake_inlined_data_*`).
+* `warehouse`: Bronze raw inventory, storage mounts, projects, and query telemetry.
+* `ai`: AI model registry and chat logs.
+* `ca`: Certificate distribution tokens, enrolled apps, and Local Internal CA records.
 
 Client authentication in `/etc/postgresql/16/main/pg_hba.conf`:
 
