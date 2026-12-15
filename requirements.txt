@@ -1,3 +1,5 @@
+# Dependencies now live in pyproject.toml. Prefer: pip install -e ".[server]"
+# This file mirrors the 'server' extra for tools that still read requirements.txt.
 # Core DuckLake Engine & API Server
 flask>=3.0.0
 gunicorn>=21.0.0

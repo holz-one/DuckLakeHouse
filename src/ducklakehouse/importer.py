@@ -519,19 +519,19 @@ class SpreadsheetAdapter(PandasBaseAdapter):
         if ext == ".ods":
             self.engine = "odf"
             try:
-                import odf
+                import odf  # noqa: F401  (availability check)
             except ImportError:
                 raise RuntimeError("LibreOffice Calc (.ods) support requires 'odfpy'. Install via: pip install odfpy")
         elif ext == ".xlsx":
             self.engine = "openpyxl"
             try:
-                import openpyxl
+                import openpyxl  # noqa: F401  (availability check)
             except ImportError:
                 raise RuntimeError("Excel (.xlsx) support requires 'openpyxl'. Install via: pip install openpyxl")
         elif ext == ".xls":
             self.engine = "xlrd"
             try:
-                import xlrd
+                import xlrd  # noqa: F401  (availability check)
             except ImportError:
                 raise RuntimeError("Excel (.xls) support requires 'xlrd'. Install via: pip install xlrd")
 
@@ -702,7 +702,7 @@ def copy_stream(conn, cur, sql_module, schema: str, table: str, columns: List[st
 # ==============================================================================
 # CLI Entry Point & Dispatcher
 # ==============================================================================
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="pg_import.py",
         description="Universal Data Importer for PostgreSQL (SQLite, DuckDB, Parquet, CSV, Excel, LibreOffice Calc)",
@@ -768,7 +768,7 @@ Examples:
     exec_grp.add_argument("-c", "--chunk-size", type=int, default=5000, help="Batch row chunk size for streaming COPY (default: 5000)")
     exec_grp.add_argument("-q", "--quiet", action="store_true", help="Quiet mode (suppress progress output)")
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     # 1. Initialize Adapter
     try:

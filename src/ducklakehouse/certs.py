@@ -18,7 +18,6 @@ import os
 import re
 import secrets
 import shlex
-import shutil
 import subprocess
 import tarfile
 import time

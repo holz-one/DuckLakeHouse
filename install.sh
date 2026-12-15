@@ -305,10 +305,10 @@ fi
 # Install dependencies
 log_info "Installing Python dependencies (DuckDB, Flask, Gunicorn, psycopg, pandas)..."
 if [ "$USE_UV" = true ]; then
-    sudo -u "${APP_USER}" uv pip install --python "${VENV_DIR}/bin/python" -r "${SCRIPT_DIR}/requirements.txt"
+    sudo -u "${APP_USER}" uv pip install --python "${VENV_DIR}/bin/python" -e "${SCRIPT_DIR}[server]"
 else
     sudo -u "${APP_USER}" "${VENV_DIR}/bin/pip" install --upgrade pip -q
-    sudo -u "${APP_USER}" "${VENV_DIR}/bin/pip" install -r "${SCRIPT_DIR}/requirements.txt" -q
+    sudo -u "${APP_USER}" "${VENV_DIR}/bin/pip" install -e "${SCRIPT_DIR}[server]" -q
 fi
 log_success "Python dependencies installed successfully."
 
@@ -433,7 +433,7 @@ User=${APP_USER}
 Group=${APP_GROUP}
 WorkingDirectory=${SCRIPT_DIR}
 Environment=PYTHONUNBUFFERED=1
-ExecStart=${VENV_DIR}/bin/gunicorn --workers 1 --threads 4 --worker-class gthread --bind ${SERVER_HOST}:${SERVER_PORT} --timeout 120 --keep-alive 5 --access-logfile - --error-logfile - app:app
+ExecStart=${VENV_DIR}/bin/gunicorn --workers 1 --threads 4 --worker-class gthread --bind ${SERVER_HOST}:${SERVER_PORT} --timeout 120 --keep-alive 5 --access-logfile - --error-logfile - ducklakehouse.server.app:app
 Restart=always
 RestartSec=3s
 LimitNOFILE=65536

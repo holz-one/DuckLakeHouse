@@ -18,9 +18,8 @@ import json
 import logging
 import os
 import threading
-import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Generator, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Generator, List, Optional, Union
 
 # Optional ONNX Runtime GenAI import (graceful fallback if wheels not present)
 try:

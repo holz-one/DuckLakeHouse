@@ -64,12 +64,35 @@ To deploy the DuckLake & AI Server on a fresh machine (Orange Pi RV2 or any Ubun
 
 ```bash
 # 1. Clone the repository
-git clone https://github.com/kholzm/Opi-RV2_AIsrv.git /cluster
+git clone https://github.com/holz-one/DuckLakeHouse.git /cluster
 cd /cluster
 
 # 2. Run the automated installer
 sudo ./install.sh
 ```
+
+### Python package
+
+The code is packaged as `ducklakehouse` (`src/ducklakehouse/`). The base install is only the
+zero-dependency client; server roles are extras:
+
+```bash
+pip install -e ".[server]"            # from a clone: server, DuckDB, PostgreSQL driver
+pip install -e .                       # client only (other cluster nodes)
+
+ducklakehouse serve --config /cluster/server.yaml            # development server
+ducklakehouse serve --config /cluster/server.yaml --gunicorn # production
+ducklakehouse init-db                                        # create PostgreSQL tables
+ducklakehouse import -- --help                               # pg_import tool
+```
+
+```python
+from ducklakehouse import DuckLakeClient
+client = DuckLakeClient("http://10.0.2.1:5000", project="iot_telemetry")
+```
+
+`app.py` and `ducklake_client.py` at the repo root are compatibility shims, so existing
+`gunicorn app:app` units and `import ducklake_client` scripts keep working.
 
 ### What `install.sh` Does Automatically:
 1. **System Detection & Packages:** Detects CPU architecture (`riscv64`, `aarch64`, `x86_64`) and installs required packages (`postgresql`, `python3-venv`, `libpq-dev`, `build-essential`, `jq`, `curl`).

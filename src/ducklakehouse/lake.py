@@ -15,7 +15,6 @@ Adheres to specifications from 'DuckLake: The Definitive Guide' (Chapters 1-6):
 """
 
 import decimal
-import io
 import json
 import logging
 import os
@@ -24,7 +23,7 @@ import shutil
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple
 
 import duckdb
 import pandas as pd
@@ -1136,8 +1135,6 @@ class DuckLakeEngine:
         if project_id and project_id != "default":
             clean_proj = self.sanitize_table_name(project_id)
             clean_subfolder = f"{clean_proj}/{clean_subfolder}".strip("/")
-
-        target_dir = self.warehouse_dir / clean_subfolder if clean_subfolder else self.warehouse_dir
 
         safe_path = resolve_safe_path(self.warehouse_dir, str(Path(clean_subfolder) / sec_filename))
         if not safe_path:
