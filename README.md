@@ -514,7 +514,19 @@ Open `http://<server-ip>:5000/` (or `https://ducklake.lab.<your-domain>` when HT
 
 ---
 
-## 8. Documentation & Architecture Guides
+## 8. Running the Tests
+
+GitHub runs the linter and tests on every pull request and on every push to `main`. The tests use temporary folders, so they need no PostgreSQL server, AI model or Orange Pi. To run them yourself on a development machine (Python 3.11 or newer):
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
+.venv/bin/ruff check .
+.venv/bin/pytest -q
+```
+
+---
+
+## 9. Documentation & Architecture Guides
 
 * **[POSTGRES.md](POSTGRES.md):** Complete guide to PostgreSQL 16, `pgvector` similarity search, NVMe storage layout, local-only `pg_hba.conf` authentication, Adminer Web UI, and the `pg_import.py` universal dataset importer.
 * **[NETWORK.md](NETWORK.md):** Comprehensive reference for dual-Ethernet hardware bridging (`br0` on `10.0.2.1/24`), Linux kernel IP forwarding, `iptables` NAT masquerading, firewall port hardening, and AdGuard Home DNS deployment.

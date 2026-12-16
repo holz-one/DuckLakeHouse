@@ -21,17 +21,14 @@ Features:
 """
 
 import argparse
-import decimal
 import io
 import ipaddress
 import json
 import logging
 import os
-import re
 import secrets
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 from functools import wraps
@@ -40,9 +37,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 import duckdb
-from flask import Flask, Response, jsonify, render_template, request, send_file, send_from_directory, stream_with_context
-import pandas as pd
-from werkzeug.utils import secure_filename
+from flask import Flask, Response, jsonify, render_template, request, send_file, stream_with_context
 import yaml
 
 # Import dedicated DuckLake, Local AI, and Certificate Manager modules

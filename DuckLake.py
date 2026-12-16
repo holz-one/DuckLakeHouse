@@ -1219,7 +1219,6 @@ class DuckLakeEngine:
         for dl in sources:
             cid = dl["id"]
             info_map: Dict[Tuple[int, str], Dict[str, Any]] = {}
-            schema_id_map: Dict[str, int] = {}
             try:
                 for s_row in conn.execute(
                     f"SELECT schema_name FROM duckdb_schemas() WHERE database_name = {_quote_lit(cid)};"

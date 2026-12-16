@@ -519,19 +519,19 @@ class SpreadsheetAdapter(PandasBaseAdapter):
         if ext == ".ods":
             self.engine = "odf"
             try:
-                import odf
+                import odf  # noqa: F401
             except ImportError:
                 raise RuntimeError("LibreOffice Calc (.ods) support requires 'odfpy'. Install via: pip install odfpy")
         elif ext == ".xlsx":
             self.engine = "openpyxl"
             try:
-                import openpyxl
+                import openpyxl  # noqa: F401
             except ImportError:
                 raise RuntimeError("Excel (.xlsx) support requires 'openpyxl'. Install via: pip install openpyxl")
         elif ext == ".xls":
             self.engine = "xlrd"
             try:
-                import xlrd
+                import xlrd  # noqa: F401
             except ImportError:
                 raise RuntimeError("Excel (.xls) support requires 'xlrd'. Install via: pip install xlrd")
 

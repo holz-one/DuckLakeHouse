@@ -397,7 +397,6 @@ def _pure_python_qr_matrix(payload_str: str) -> List[List[int]]:
             return (((r * c) % 2) + ((r * c) % 3)) % 2 == 0
         return (((r + c) % 2) + ((r * c) % 3)) % 2 == 0
 
-    best_mask = 0
     best_score = 10**9
     best_mat = None
 
@@ -447,7 +446,6 @@ def _pure_python_qr_matrix(payload_str: str) -> List[List[int]]:
 
         if penalty < best_score:
             best_score = penalty
-            best_mask = m_id
             best_mat = cand
 
     return best_mat or grid
