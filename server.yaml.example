@@ -38,13 +38,18 @@ storage:
   # Medallion Silver & Gold DuckLake DATA_PATHs (managed strictly by DuckDB ducklake extension)
   ducklake_silver_dir: "/srv/DuckLakeSilver"
   ducklake_gold_dir: "/srv/DuckLakeGold"
-  # Medallion Bronze raw data warehouse (supports mounted paths & symlinks: default/, cluster/, usb3/)
+  # Medallion Bronze raw data warehouse: one or more stores, usually one per drive. The first is the default.
+  # require_mount: the store is offline unless its drive is mounted, instead of filling the empty mount folder.
+  # Use it for every store that is not on the system drive.
   warehouse_dir: "/srv/Warehouse"
   warehouse_sources:
     - id: "default"
       path: "/srv/Warehouse"
       tier: "bronze"
       read_only: false
+      require_mount: false
+    # - {id: "usb", path: "/mnt/usb/Warehouse", require_mount: true}
+  project_stores: {}        # Where a project's new files go, if not to the default store, e.g. {tvshows: usb}
   # Top-level warehouse folders that belong to one project, so /srv/Warehouse/MailBoxData/... is maildata's.
   # Without this, the first folder is read as a mount and the second as the project.
   project_folders: {}       # e.g. {maildata: [MailBoxData]}

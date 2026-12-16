@@ -43,13 +43,15 @@ import yaml
 # Import dedicated DuckLake, Local AI, and Certificate Manager modules
 from DuckLake import (
     DuckLakeEngine,
+    StoreError,
     close_pg_pool,
+    create_store_dir,
     get_pg_connection,
     init_postgres_metadata,
     normalize_storage_config,
     pg_database_name,
     pg_user_name,
-    resolve_safe_path,
+    store_root,
     validate_storage_sources,
 )
 from aisrv import AIEngine
@@ -268,9 +270,9 @@ _wh_srcs, _dl_srcs = normalize_storage_config(CONFIG)
 validate_storage_sources(_wh_srcs, _dl_srcs)
 for _wh in _wh_srcs:
     try:
-        os.makedirs(_wh["path"], exist_ok=True)
-    except PermissionError:
-        logger.warning(f"Cannot create Bronze warehouse dir {_wh['path']} (permission denied)")
+        create_store_dir(_wh)
+    except OSError as _e:
+        logger.warning(f"Cannot create Bronze warehouse dir {_wh['path']}: {_e}")
 for _dl in _dl_srcs:
     if not _dl["data_path"].startswith("s3://"):
         try:
@@ -514,6 +516,17 @@ def set_service_state(service_name: str, action: str) -> Tuple[Dict[str, Any], i
 # Flask Application & Endpoints
 # ==============================================================================
 app = Flask(__name__)
+
+
+@app.errorhandler(StoreError)
+def warehouse_store_error(error):
+    return jsonify({"status": "error", "error": str(error)}), error.status
+
+
+def requested_store():
+    """The Warehouse store named by the request (?store= or a form field), or None to let the server choose."""
+    return (request.args.get("store") or request.form.get("store") or "").strip() or None
+
 _secret_key = os.getenv("SECRET_KEY", "")
 if not _secret_key or _secret_key == "generate_random_secret_here":
     logger.warning("SECRET_KEY is not set; using a random per-process key. Set SECRET_KEY in .env.")
@@ -1221,6 +1234,7 @@ def project_upload(project_id):
             overwrite=True,
             project_id=project_id,
             warehouse_mount=warehouse_mount,
+            store=requested_store(),
         )
     else:
         res = ducklake_engine.ingest_file_to_ducklake(
@@ -1299,26 +1313,31 @@ def project_table_endpoint(project_id, table_name):
 def project_file_endpoint(project_id, filename):
     """
     RESTful raw Bronze file in a project partition. Subfolders in the name are kept, and the
-    content (a raw body, or a multipart field named "file") is stored byte for byte.
+    content (a raw body, or a multipart field named "file") is stored byte for byte. ?store= picks
+    a Warehouse store; otherwise an existing file is used, or the project's store for a new one.
     """
     mount = (request.args.get("mount") or "default").strip() or "default"
+    store = request.args.get("store") or None
     if request.method in {"GET", "HEAD"}:
-        path = ducklake_engine.find_project_file(project_id, filename, mount)
+        path = ducklake_engine.find_project_file(project_id, filename, mount, store)
         if not path:
-            return jsonify({"status": "error", "error": f"File '{filename}' not found in project '{project_id}'"}), 404
+            return jsonify({"status": "error", "error": f"Project '{project_id}': {ducklake_engine.not_found(filename, store)}"}), 404
         if request.args.get("preview", "false").lower() in {"true", "1", "yes"}:
-            rel = path.relative_to(ducklake_engine.warehouse_dir)
-            res = ducklake_engine.read_warehouse_preview(str(rel), int(request.args.get("max_lines", 100)))
+            res = ducklake_engine.preview_file(path, int(request.args.get("max_lines", 100)))
             return jsonify(res), 200 if res.get("status") == "success" else 404
         return send_file(str(path.resolve()), as_attachment=True, download_name=path.name)
 
     if request.method == "DELETE":
-        res, code = ducklake_engine.delete_project_file(project_id, filename, mount)
+        res, code = ducklake_engine.delete_project_file(project_id, filename, mount, store)
         return jsonify(res), code
 
     ducklake_engine.create_project(project_id)
-    stream = request.files["file"].stream if "file" in request.files else request.stream
-    res = ducklake_engine.save_project_file(project_id, filename, stream, mount)
+    stream = request.stream
+    if request.mimetype == "multipart/form-data":  # checked first: reading request.files uses up any other form body
+        if "file" not in request.files:
+            return jsonify({"status": "error", "error": "No 'file' field in multipart payload"}), 400
+        stream = request.files["file"].stream
+    res = ducklake_engine.save_project_file(project_id, filename, stream, mount, store)
     return jsonify(res), 200 if res.get("status") == "success" else 400
 
 @app.route("/projects/<project_id>/files", methods=["POST"])
@@ -1329,7 +1348,7 @@ def project_files_archive(project_id):
     """
     mount = (request.args.get("mount") or "default").strip() or "default"
     ducklake_engine.create_project(project_id)
-    res = ducklake_engine.save_project_archive(project_id, request.stream, mount)
+    res = ducklake_engine.save_project_archive(project_id, request.stream, mount, request.args.get("store") or None)
     return jsonify(res), 400 if res["status"] == "error" else 200
 
 # ------------------------------------------------------------------------------
@@ -1426,9 +1445,13 @@ def ducklake_catalog():
             with conn.cursor() as cur:
                 cur.execute("""
                     SELECT file_name, file_path, file_format, file_size_bytes, status, schema_info,
-                           last_scanned, relative_path, category, project_id, warehouse_mount
-                    FROM warehouse.raw_files ORDER BY category ASC, relative_path ASC, file_name ASC LIMIT 5000;
-                """)
+                           last_scanned, relative_path, category, project_id, warehouse_mount, source_id
+                    FROM (
+                        SELECT *, row_number() OVER (PARTITION BY source_id ORDER BY category, relative_path, file_name) AS n
+                        FROM warehouse.raw_files
+                    ) files
+                    WHERE n <= 5000 ORDER BY category ASC, relative_path ASC, file_name ASC;
+                """)  # up to 5000 per store, so that a small store isn't crowded out by a large one
                 for r in cur.fetchall():
                     raw_files.append({
                         "file_name": r[0],
@@ -1442,6 +1465,7 @@ def ducklake_catalog():
                         "category": r[8] or "default/general",
                         "project_id": r[9] or "default",
                         "warehouse_mount": r[10] or "default",
+                        "store": r[11] or "default",
                     })
     except Exception as e:
         return jsonify({"status": "error", "message": f"Database catalog error: {e}"}), 500
@@ -1506,7 +1530,7 @@ def ducklake_convert():
     if not source_file:
         return jsonify({"status": "error", "error": "source_file parameter is required"}), 400
 
-    res = ducklake_engine.convert_raw_to_parquet(source_file, table_name, project_id=project_id, tier=tier)
+    res = ducklake_engine.convert_raw_to_parquet(source_file, table_name, project_id=project_id, tier=tier, store=body.get("store") or None)
     status_code = 200 if res.get("status") == "success" else 400
     return jsonify(res), status_code
 
@@ -1744,8 +1768,9 @@ def warehouse_files_list():
     except ValueError:
         limit, offset = 500, 0
 
-    if q or cat or fmt or "limit" in request.args or "offset" in request.args:
-        res = ducklake_engine.search_warehouse_files(query=q, category=cat, format_filter=fmt, limit=limit, offset=offset)
+    store = requested_store()
+    if q or cat or fmt or store or "limit" in request.args or "offset" in request.args:
+        res = ducklake_engine.search_warehouse_files(query=q, category=cat, format_filter=fmt, limit=limit, offset=offset, store=store)
         res["warehouse_directory"] = str(ducklake_engine.warehouse_dir)
         return jsonify(res)
 
@@ -1755,7 +1780,7 @@ def warehouse_files_list():
             with conn.cursor() as cur:
                 cur.execute("""
                     SELECT file_name, file_path, file_format, file_size_bytes, status, schema_info,
-                           last_scanned, relative_path, category, project_id, warehouse_mount
+                           last_scanned, relative_path, category, project_id, warehouse_mount, source_id
                     FROM warehouse.raw_files ORDER BY category ASC, relative_path ASC, file_name ASC LIMIT 5000;
                 """)
                 for r in cur.fetchall():
@@ -1771,6 +1796,7 @@ def warehouse_files_list():
                         "category": r[8] or "default/general",
                         "project_id": r[9] or "default",
                         "warehouse_mount": r[10] or "default",
+                        "store": r[11] or "default",
                     })
     except Exception as e:
         return jsonify({"status": "error", "error": str(e)}), 500
@@ -1789,22 +1815,25 @@ def warehouse_file_resource(filename):
       - GET    : Read/download file, or preview text/JSON with ?preview=true.
       - PUT    : Idempotently create or replace the file at this exact URI.
       - DELETE : Delete the file at this exact URI.
+    ?store= picks a Warehouse store. Without it the file is looked up in every store, and a new
+    file goes to the default one.
     """
+    store = request.args.get("store") or None
     if request.method in {"GET", "HEAD"}:
         preview_mode = request.args.get("preview", "false").lower() in {"true", "1", "yes"}
         if preview_mode:
             max_lines = int(request.args.get("max_lines", 100))
-            res = ducklake_engine.read_warehouse_preview(filename, max_lines)
+            res = ducklake_engine.read_warehouse_preview(filename, max_lines, store)
             status_code = 200 if res.get("status") == "success" else 404
             return jsonify(res), status_code
         else:
-            safe_path = ducklake_engine._find_warehouse_file(filename)
-            if not safe_path or not safe_path.is_file():
-                return jsonify({"status": "error", "error": f"File '{filename}' not found in Warehouse"}), 404
+            safe_path = ducklake_engine._find_warehouse_file(filename, store)
+            if not safe_path:
+                return jsonify({"status": "error", "error": ducklake_engine.not_found(filename, store)}), 404
             return send_file(str(safe_path.resolve()), as_attachment=True, download_name=safe_path.name)
 
     elif request.method == "PUT":
-        safe_path = resolve_safe_path(ducklake_engine.warehouse_dir, filename, allow_mounted_symlinks=True)
+        safe_path = ducklake_engine.warehouse_write_path(filename, store)
         if not safe_path:
             return jsonify({"status": "error", "error": "Invalid filename or path traversal detected"}), 400
 
@@ -1827,19 +1856,20 @@ def warehouse_file_resource(filename):
 
         ducklake_engine._catalog_changes([safe_path])
         status_code = 201 if is_new else 200
-        rel_out = str(safe_path.relative_to(Path(os.path.normpath(os.path.abspath(str(ducklake_engine.warehouse_dir))))))
+        wh = ducklake_engine._store_of(safe_path)
         return jsonify({
             "status": "success",
             "message": "File created" if is_new else "File replaced",
             "file_name": safe_path.name,
-            "relative_path": rel_out,
+            "store": wh["id"],
+            "relative_path": str(safe_path.relative_to(store_root(wh))),
             "file_path": str(safe_path),
             "file_size_bytes": safe_path.stat().st_size,
             "format": safe_path.suffix.lower().lstrip(".")
         }), status_code
 
     elif request.method == "DELETE":
-        result, status_code = ducklake_engine.delete_warehouse_file(filename)
+        result, status_code = ducklake_engine.delete_warehouse_file(filename, store)
         return jsonify(result), status_code
 
 # ------------------------------------------------------------------------------
@@ -1901,7 +1931,8 @@ def warehouse_upload():
     overwrite = request.form.get("overwrite", "true").lower() in {"true", "1", "yes"}
 
     result = ducklake_engine.save_warehouse_file(
-        file_storage, file_storage.filename, dest_subfolder, overwrite, project_id=project_id, warehouse_mount=warehouse_mount
+        file_storage, file_storage.filename, dest_subfolder, overwrite, project_id=project_id, warehouse_mount=warehouse_mount,
+        store=requested_store(),
     )
     status_code = 200 if result.get("status") == "success" else 400
     return jsonify(result), status_code
@@ -1921,7 +1952,7 @@ def warehouse_write():
     if mode not in {"overwrite", "append"}:
         mode = "overwrite"
 
-    result = ducklake_engine.write_warehouse_text(filename, str(content), mode)
+    result = ducklake_engine.write_warehouse_text(filename, str(content), mode, body.get("store") or None)
     status_code = 200 if result.get("status") == "success" else 400
     return jsonify(result), status_code
 
@@ -2197,6 +2228,13 @@ def generate_service_manifest(client_ip: str) -> Dict[str, Any]:
                 "method": "GET",
                 "description": "List all raw files stored in the Warehouse collection.",
                 "curl_example": "curl http://<host>:5000/warehouse/files"
+            },
+            {
+                "path": "/warehouse/sources",
+                "method": "GET",
+                "description": "Warehouse stores (one per drive) with free space, and whether each is online. "
+                               "Add ?store=<id> to any Warehouse or project file request to use one of them.",
+                "curl_example": "curl http://<host>:5000/warehouse/sources"
             }
         ],
         "project_partition_endpoints": [

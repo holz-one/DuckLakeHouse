@@ -35,6 +35,7 @@ def _tar(*members):
 @pytest.mark.parametrize("kwargs", [
     {"data": BODY, "content_type": "application/octet-stream"},
     {"data": {"file": (io.BytesIO(BODY), "other.name")}},
+    {"data": BODY, "content_type": "application/x-www-form-urlencoded"},  # what curl --data-binary sends
 ])
 def test_upload_keeps_folders_and_bytes(server, kwargs):
     r = server.http.put(f"/projects/maildata/files/{NAME}", **kwargs)
@@ -44,6 +45,11 @@ def test_upload_keeps_folders_and_bytes(server, kwargs):
     assert server.http.get(f"/projects/maildata/files/{NAME}").data == BODY
     assert server.http.delete(f"/projects/maildata/files/{NAME}").status_code == 200
     assert server.http.get(f"/projects/maildata/files/{NAME}").status_code == 404
+
+
+def test_form_without_a_file_is_refused(server):
+    r = server.http.put("/projects/maildata/files/a.txt", data={"other": "x"}, content_type="multipart/form-data")
+    assert r.status_code == 400 and not (server.root / "default/maildata/a.txt").exists()
 
 
 def test_files_from_before_mounts_are_still_found(server):

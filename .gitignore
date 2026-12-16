@@ -10,3 +10,5 @@ __pycache__/
 /models/*/*
 !/models/*/.gitkeep
 /server.yaml
+# Raw data, if a Warehouse store is kept inside this folder
+/warehouse/

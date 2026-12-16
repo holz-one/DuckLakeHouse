@@ -229,7 +229,7 @@ class DuckLakeClient:
     # 4. DuckLake Parquet Table Operations (RESTful)
     # ==========================================================================
     def list_sources(self) -> Dict[str, Any]:
-        """Lists Bronze warehouse sources (and mounts) and Silver/Gold DuckLake sources."""
+        """Lists Bronze warehouse stores (with free space, and whether each is online) and Silver/Gold DuckLake sources."""
         return self._http_request("GET", "/ducklake/sources")
 
     def promote_to_gold(
@@ -338,10 +338,12 @@ class DuckLakeClient:
         remote_filename: str,
         file_path_or_data: Union[str, bytes],
         project_id: Optional[str] = None,
+        store: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Uploads or replaces a raw file in the Warehouse partition, keeping any folders in its name.
-        Accepts a local file path or raw bytes.
+        Accepts a local file path or raw bytes. store: the id of a Warehouse store (see list_sources);
+        by default an existing file is replaced where it is, and a new one goes to the project's store.
         """
         pid = project_id or self.project
         remote_filename = urllib.parse.quote(remote_filename)
@@ -358,15 +360,18 @@ class DuckLakeClient:
         else:
             data = file_path_or_data
 
-        return self._http_request("PUT", path, data=data, headers={"Content-Type": "application/octet-stream"})
+        return self._http_request("PUT", path, data=data, headers={"Content-Type": "application/octet-stream"}, params={"store": store})
 
-    def upload_warehouse_archive(self, tar_bytes: bytes, project_id: Optional[str] = None) -> Dict[str, Any]:
+    def upload_warehouse_archive(
+        self, tar_bytes: bytes, project_id: Optional[str] = None, store: Optional[str] = None
+    ) -> Dict[str, Any]:
         """
         Uploads many raw files in one request, as an uncompressed tar whose folders are kept.
         Returns {"files": {name: {"file_size_bytes", "sha256"}}, "errors": {name: reason}}.
         """
         pid = project_id or self.project or "default"
-        return self._http_request("POST", f"/projects/{pid}/files", data=tar_bytes, headers={"Content-Type": "application/x-tar"})
+        return self._http_request("POST", f"/projects/{pid}/files", data=tar_bytes, headers={"Content-Type": "application/x-tar"},
+                                  params={"store": store})
 
     def read_warehouse_file(
         self,
@@ -374,6 +379,7 @@ class DuckLakeClient:
         preview: bool = False,
         max_lines: int = 100,
         project_id: Optional[str] = None,
+        store: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Downloads or previews a raw file from the Warehouse."""
         pid = project_id or self.project
@@ -382,10 +388,12 @@ class DuckLakeClient:
             path = f"/projects/{pid}/files/{remote_filename}"
         else:
             path = f"/warehouse/files/{remote_filename}"
-        params = {"preview": "true" if preview else None, "max_lines": max_lines}
+        params = {"preview": "true" if preview else None, "max_lines": max_lines, "store": store}
         return self._http_request("GET", path, params=params)
 
-    def delete_warehouse_file(self, remote_filename: str, project_id: Optional[str] = None) -> Dict[str, Any]:
+    def delete_warehouse_file(
+        self, remote_filename: str, project_id: Optional[str] = None, store: Optional[str] = None
+    ) -> Dict[str, Any]:
         """Deletes a raw file from the Warehouse."""
         pid = project_id or self.project
         remote_filename = urllib.parse.quote(remote_filename)
@@ -393,7 +401,7 @@ class DuckLakeClient:
             path = f"/projects/{pid}/files/{remote_filename}"
         else:
             path = f"/warehouse/files/{remote_filename}"
-        return self._http_request("DELETE", path)
+        return self._http_request("DELETE", path, params={"store": store})
 
     # ==========================================================================
     # 6. DuckLake Guide Specifications & Maintenance Operations

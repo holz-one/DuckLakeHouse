@@ -132,7 +132,7 @@ postgres:
 
 storage:
   ducklake_dir: "/srv/DuckLake"       # Columnar Parquet data lake
-  warehouse_dir: "/srv/Warehouse"     # Sole raw data warehouse (no symlinks)
+  warehouse_dir: "/srv/Warehouse"     # Raw data warehouse; see "Several drives" for more than one
   models_dir: "models"                # AI models, one folder per backend
   db_cache_dir: "/cluster/database"
   max_upload_size_mb: 250             # Max upload size in Megabytes
@@ -450,6 +450,26 @@ storage:
 ```
 Everything in `/srv/Warehouse/MailBoxData/` then belongs to `maildata`, and the project's file API reads and writes it as `MailBoxData/...`.
 CSV, JSON and Parquet files in such a folder get no automatic `raw_*` views, because it may hold files from outside, such as mail attachments.
+
+#### Several drives (Warehouse stores)
+The Warehouse can be spread over several drives. List each as a store in `server.yaml`; the first one is the default:
+```yaml
+storage:
+  warehouse_sources:
+    - {id: default, path: /srv/Warehouse, require_mount: true}
+    - {id: usb, path: /mnt/usb/Warehouse, require_mount: true}
+    - {id: archive, path: /mnt/old/Warehouse, read_only: true}
+  project_stores:
+    tvshows: usb            # new files of this project go to the usb store
+```
+- Files are found in every store. Add `?store=usb` to a `/warehouse/files/...`, `/projects/<id>/files/...` or `/warehouse/upload` request to use one store, or pass `store="usb"` to the Python client.
+- Without `store`, an existing file is replaced where it is. A new file goes to the project's store, or the default one.
+- `require_mount: true` takes a store offline while its drive isn't mounted. Its catalog entries are kept, and nothing is written to the empty mount folder. Without it, an unmounted drive looks like deleted files.
+- `read_only: true` refuses uploads and deletions.
+- `GET /warehouse/sources` shows each store's state, files and free space, as does the Warehouse tab.
+- In SQL, files outside the default store get views named `raw_<store>_<mount>_<file>`, besides the short `raw_<file>` if that name is free.
+
+Restart the server after adding a store. Files are not moved between stores automatically.
 
 #### 2. Convert Raw Dataset to Parquet (`POST /ducklake/convert`)
 Transforms a raw Warehouse dataset (CSV, JSON) into a high-speed columnar Parquet table in `/srv/DuckLake`:
