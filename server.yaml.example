@@ -1,5 +1,5 @@
 # ==============================================================================
-# server.yaml.example - DuckLake & AI Server Configuration Template
+# server.yaml.example - DuckLakeHouse Configuration Template
 # ==============================================================================
 
 # HTTP Server Settings
@@ -16,8 +16,8 @@ server:
 postgres:
   host: ""                  # Empty = local Unix socket; set to host/IP for multi-node connections
   port: 5432
-  dbname: "orangepi"
-  user: "orangepi"
+  dbname: ""                # Empty = same name as the user
+  user: ""                  # Empty = the account that runs the server
   password: ""              # Overridden by PG_PASSWORD in .env if provided
   network_mode: "trusted_network"  # local | trusted_network | mtls
   allowed_cidrs:
@@ -58,8 +58,8 @@ storage:
       tier: "gold"
       default: false
       read_only: false
-  # ONNX AI models directory
-  models_dir: "/cluster/RV2-AI"
+  # AI models (relative to this folder, or a full path)
+  models_dir: "models"      # Has one folder per AI backend: rv2, rkllm, huggingface
   # DuckDB local database / cache directory
   db_cache_dir: "/cluster/database"
   # Maximum file upload size in Megabytes
@@ -77,6 +77,8 @@ ducklake:
 # Local AI LLM Inference Settings (onnxruntime-genai)
 ai:
   enabled: true
+  backends: auto            # auto = by machine: RV2 -> rv2, Orange Pi 5+ -> rkllm, x86_64 -> huggingface + ollama. Or a list
+  ollama_url: ""            # Ollama web service, e.g. "http://192.168.1.20:11434"; empty = this machine
   default_context_length: 2048
   default_max_tokens: 256
   default_temperature: 0.7
@@ -104,6 +106,7 @@ auth:
   enabled: true
   session_idle_minutes: 30
   session_max_hours: 12
+  require_api_key: false    # true = all data requests need an app API key or admin sign-in
 
 # Certificates, CA Automation & Secure SSL Key Distribution
 certificates:

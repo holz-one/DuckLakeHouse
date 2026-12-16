@@ -7,3 +7,6 @@ RV2-AI
 __pycache__/
 *.pyc
 *.sqlite3
+/models/*/*
+!/models/*/.gitkeep
+/server.yaml

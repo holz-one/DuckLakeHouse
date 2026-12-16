@@ -1,9 +1,13 @@
-# test_model.py
-import onnxruntime as ort
+#!/usr/bin/env python3
+"""Loads a model.onnx file and prints its inputs. Usage: check_model.py <path/to/model.onnx>"""
 import os
+import sys
 
-# Choose one of your local models from /cluster
-model_path = "/cluster/RV2-AI/qwen2-int4-1.5b/model.onnx"
+import onnxruntime as ort
+
+if len(sys.argv) != 2:
+    sys.exit(__doc__)
+model_path = sys.argv[1]
 
 print(f"Checking model path: {model_path}")
 if os.path.exists(model_path):

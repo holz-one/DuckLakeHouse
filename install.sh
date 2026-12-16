@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Orange Pi RV2 DuckLake & Local AI Server - Automated Installer
+# DuckLakeHouse - Automated Installer
 # ==============================================================================
 # Sets up a complete, production-ready DuckLake Analytical Server and Local AI
 # Engine with PostgreSQL metadata store, Parquet lake storage, Gunicorn WSGI,
@@ -46,7 +46,6 @@ SERVER_HOST="0.0.0.0"
 DUCKLAKE_SILVER_DIR="/srv/DuckLakeSilver"
 DUCKLAKE_GOLD_DIR="/srv/DuckLakeGold"
 WAREHOUSE_DIR="/srv/Warehouse"
-MODELS_DIR="${APP_HOME}/RV2-AI"
 DB_USER="$APP_USER"
 DB_NAME="$APP_USER"
 PG_NETWORK_MODE="trusted_network"
@@ -59,7 +58,7 @@ CA_DOMAIN=""
 # --- Parse Arguments ---
 print_help() {
     cat << EOF
-Orange Pi RV2 DuckLake & Local AI Server Installer
+DuckLakeHouse Installer
 
 Usage: $0 [OPTIONS]
 
@@ -138,7 +137,7 @@ done
 
 echo -e "${C_CYAN}${C_BOLD}"
 echo "=================================================================="
-echo "    🦆 Orange Pi RV2 DuckLake & Local AI Server Installer        "
+echo "    🦆 DuckLakeHouse Installer"
 echo "=================================================================="
 echo -e "${C_RESET}"
 log_info "Target User     : ${C_BOLD}${APP_USER}:${APP_GROUP}${C_RESET}"
@@ -424,8 +423,8 @@ server:
 postgres:
   host: ""
   port: 5432
-  dbname: "orangepi"
-  user: "orangepi"
+  dbname: ""
+  user: ""
   password: ""
   network_mode: "trusted_network"
   sslmode: "prefer"
@@ -438,7 +437,7 @@ storage:
   ducklake_silver_dir: "/srv/DuckLakeSilver"
   ducklake_gold_dir: "/srv/DuckLakeGold"
   warehouse_dir: "/srv/Warehouse"
-  models_dir: "/cluster/RV2-AI"
+  models_dir: "models"
   db_cache_dir: "/cluster/database"
   max_upload_size_mb: 250
 
@@ -466,8 +465,8 @@ security:
 EOF
     fi
     # Substitute customized user, database & Medallion paths
-    sed -i "s/user: \"orangepi\"/user: \"${DB_USER}\"/g" "${SCRIPT_DIR}/server.yaml"
-    sed -i "s/dbname: \"orangepi\"/dbname: \"${DB_NAME}\"/g" "${SCRIPT_DIR}/server.yaml"
+    sed -i "s/^  user: \"\"/  user: \"${DB_USER}\"/" "${SCRIPT_DIR}/server.yaml"
+    sed -i "s/^  dbname: \"\"/  dbname: \"${DB_NAME}\"/" "${SCRIPT_DIR}/server.yaml"
     sed -i "s|network_mode: \"trusted_network\"|network_mode: \"${PG_NETWORK_MODE}\"|g" "${SCRIPT_DIR}/server.yaml"
     sed -i "s|ducklake_silver_dir: \"/srv/DuckLakeSilver\"|ducklake_silver_dir: \"${DUCKLAKE_SILVER_DIR}\"|g" "${SCRIPT_DIR}/server.yaml"
     sed -i "s|ducklake_gold_dir: \"/srv/DuckLakeGold\"|ducklake_gold_dir: \"${DUCKLAKE_GOLD_DIR}\"|g" "${SCRIPT_DIR}/server.yaml"
@@ -524,7 +523,7 @@ if [ "$INSTALL_SERVICE" = true ]; then
 
     cat << EOF > "$SERVICE_FILE"
 [Unit]
-Description=Orange Pi RV2 DuckLake & Local AI Server (Gunicorn WSGI)
+Description=DuckLakeHouse (Gunicorn WSGI)
 After=network.target postgresql.service
 Wants=postgresql.service
 
@@ -612,7 +611,7 @@ PRIMARY_IP="${PRIMARY_IP:-127.0.0.1}"
 echo ""
 echo -e "${C_GREEN}${C_BOLD}"
 echo "=================================================================="
-echo "    ✓ DuckLake & Local AI Server Installation Complete!           "
+echo "    ✓ DuckLakeHouse Installation Complete!"
 echo "=================================================================="
 echo -e "${C_RESET}"
 echo -e "Web Analytics Console   : ${C_BOLD}http://${PRIMARY_IP}:${SERVER_PORT}/${C_RESET}"

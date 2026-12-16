@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Admin sign-in for the DuckLake server.
+Admin sign-in for the DuckLakeHouse server.
 
 Administrators are email addresses enrolled from the server's command line. They sign in
 with an authenticator app code or a one-time recovery code, both of which work without any
@@ -72,7 +72,20 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at REAL NOT NULL,
     last_seen_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS api_keys (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    app_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    key_hash TEXT NOT NULL UNIQUE,
+    key_hint TEXT NOT NULL,
+    can_pull_certs INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    last_used_at REAL,
+    last_used_ip TEXT
+);
 """
+
+API_KEY_PREFIX = "dlh_"
+
 
 
 def _hash(value: str) -> str:
@@ -186,6 +199,43 @@ class AuthStore:
                 "UPDATE admins SET failures = 0, locked_until = 0 WHERE email = ?", (normalize_email(email),)
             ).rowcount > 0
 
+    # -- Application API keys ----------------------------------------------
+    def create_api_key(self, app_name: str, can_pull_certs: bool = False) -> str:
+        """Creates an application's key and returns it. Only a hash is stored, so it cannot be shown again."""
+        app_name = str(app_name or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}", app_name):
+            raise ValueError("Use 1-64 letters, digits, spaces, dots, dashes or underscores for the app name")
+        key = API_KEY_PREFIX + secrets.token_urlsafe(32)
+        with self._db() as db:
+            if db.execute("SELECT 1 FROM api_keys WHERE app_name = ?", (app_name,)).fetchone():
+                raise ValueError(f"'{app_name}' already has a key. Revoke it first to make a new one.")
+            db.execute(
+                "INSERT INTO api_keys (app_name, key_hash, key_hint, can_pull_certs, created_at) VALUES (?, ?, ?, ?, ?)",
+                (app_name, _hash(key), f"{key[:8]}...{key[-4:]}", int(can_pull_certs), time.time()),
+            )
+        return key
+
+    def list_api_keys(self) -> List[Dict[str, Any]]:
+        with self._db() as db:
+            return [{**dict(r), "can_pull_certs": bool(r["can_pull_certs"])} for r in db.execute(
+                "SELECT id, app_name, key_hint, can_pull_certs, created_at, last_used_at, last_used_ip"
+                " FROM api_keys ORDER BY app_name")]
+
+    def revoke_api_key(self, key_id: int) -> bool:
+        with self._db() as db:
+            return db.execute("DELETE FROM api_keys WHERE id = ?", (key_id,)).rowcount > 0
+
+    def check_api_key(self, key: str, client_ip: str) -> Optional[Dict[str, Any]]:
+        """Returns the application a key belongs to, or None."""
+        with self._db() as db:
+            row = db.execute("SELECT * FROM api_keys WHERE key_hash = ?", (_hash(key),)).fetchone()
+            if not row:
+                return None
+            now = time.time()
+            if row["last_used_ip"] != client_ip or now - (row["last_used_at"] or 0) > 60:  # avoid a write per request
+                db.execute("UPDATE api_keys SET last_used_at = ?, last_used_ip = ? WHERE id = ?", (now, client_ip, row["id"]))
+            return {"app_name": row["app_name"], "can_pull_certs": bool(row["can_pull_certs"])}
+
     # -- Sign-in -----------------------------------------------------------
     def _start_session(self, db, email: str) -> str:
         now = time.time()
@@ -291,8 +341,8 @@ def send_login_code(email: str, code: str):
     """Emails a sign-in code in the background so response time does not reveal valid emails."""
     def _send():
         try:
-            send_email(email, "DuckLake sign-in code",
-                       f"Your DuckLake sign-in code is {code}\n\n"
+            send_email(email, "DuckLakeHouse sign-in code",
+                       f"Your DuckLakeHouse sign-in code is {code}\n\n"
                        f"It expires in {EMAIL_CODE_TTL // 60} minutes. If you did not request it, ignore this email.\n")
         except Exception as e:
             logger.error(f"Could not send sign-in email: {e}")
@@ -331,7 +381,7 @@ def main():
     import yaml
     from dotenv import load_dotenv
 
-    parser = argparse.ArgumentParser(description="Manage DuckLake administrators")
+    parser = argparse.ArgumentParser(description="Manage DuckLakeHouse administrators")
     sub = parser.add_subparsers(dest="command", required=True)
     for name, text in (("add", "enroll an admin"), ("reset", "replace an admin's authenticator and recovery codes"),
                        ("remove", "remove an admin"), ("unlock", "clear a sign-in lock"),
@@ -349,7 +399,7 @@ def main():
     config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
     db_dir = Path((config.get("storage") or {}).get("db_cache_dir") or "/cluster/database")
     if not db_dir.is_dir():
-        sys.exit(f"{db_dir} does not exist. Run this on the DuckLake server.")
+        sys.exit(f"{db_dir} does not exist. Run this on the DuckLakeHouse server.")
     if db_dir.stat().st_uid != os.geteuid():
         sys.exit(f"Run this as the user that owns {db_dir}, so the server can read the accounts.")
     store = AuthStore(db_dir / "auth.sqlite3")
@@ -365,7 +415,7 @@ def main():
         if not known:
             print("No admins enrolled; admin changes are limited by security.admin_cidrs only.")
     elif args.command == "test-email":
-        send_email(email, "DuckLake test email", "Email sign-in is configured correctly.\n")
+        send_email(email, "DuckLakeHouse test email", "Email sign-in is configured correctly.\n")
         print("Sent.")
     elif args.command == "add":
         if email in known:

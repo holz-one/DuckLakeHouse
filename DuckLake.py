@@ -18,6 +18,7 @@ multi-drive Bronze raw warehouse layer:
 """
 
 import decimal
+import getpass
 import json
 import logging
 import os
@@ -81,8 +82,8 @@ _MODULE_CONFIG: Dict[str, Any] = {
         ],
     },
     "postgres": {
-        "dbname": "orangepi",
-        "user": "orangepi",
+        "dbname": "",
+        "user": "",
         "host": "",
         "port": 5432,
         "password": "",
@@ -281,6 +282,16 @@ def set_config(config: Dict[str, Any]):
     _MODULE_CONFIG.update(config)
 
 
+def pg_user_name(config: Dict[str, Any]) -> str:
+    """postgres.user, or the account running this process (the PostgreSQL default)."""
+    return str((config.get("postgres") or {}).get("user") or "").strip() or getpass.getuser()
+
+
+def pg_database_name(config: Dict[str, Any]) -> str:
+    """postgres.dbname, or the same name as the user (the PostgreSQL default)."""
+    return str((config.get("postgres") or {}).get("dbname") or "").strip() or pg_user_name(config)
+
+
 def build_pg_conninfo(config: Optional[Dict[str, Any]] = None) -> str:
     """
     Constructs a libpq connection string respecting PostgreSQL network_mode:
@@ -295,8 +306,8 @@ def build_pg_conninfo(config: Optional[Dict[str, Any]] = None) -> str:
         raise ValueError(f"Unsupported postgres.network_mode '{mode}'. Use local, trusted_network, or mtls.")
 
     parts = [
-        f"dbname={pg.get('dbname', 'orangepi')}",
-        f"user={pg.get('user', 'orangepi')}",
+        f"dbname={pg_database_name(cfg)}",
+        f"user={pg_user_name(cfg)}",
         f"connect_timeout={int(pg.get('connect_timeout', 10))}",
     ]
 

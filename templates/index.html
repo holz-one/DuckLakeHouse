@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Orange Pi RV2 | DuckLake & AI Server</title>
+    <title>DuckLakeHouse</title>
     <style>
         :root {
             --bg-color: #0d1117;
@@ -386,8 +386,8 @@
     <div class="container">
         <header style="gap: 20px; flex-wrap: wrap;">
             <div class="title-group" style="flex: 1; min-width: 280px;">
-                <h1>🦆 DuckLake & AI Server</h1>
-                <p style="margin-bottom: 10px;">Orange Pi RV2 (RISC-V 8-core) &bull; DuckDB Engine &bull; PostgreSQL Metadata &bull; Project Partitions &bull; Warehouse &bull; Local ONNX LLMs</p>
+                <h1>🦆 DuckLakeHouse</h1>
+                <p style="margin-bottom: 10px;">DuckDB Engine &bull; PostgreSQL Metadata &bull; Project Partitions &bull; Warehouse &bull; Local AI</p>
                 <span id="headerNetBadge" class="badge badge-blue">Checking Network...</span>
                 <button id="adminAuthBtn" class="btn" style="display:none; padding: 3px 10px; font-size: 0.8rem;" onclick="toggleAdminSession()"></button>
             </div>
@@ -402,7 +402,7 @@
             <button class="tab-btn" onclick="switchTab('lake-tab')">🦆 Analytics</button>
             <button class="tab-btn" onclick="switchTab('warehouse-tab')">📦 Warehouse</button>
             <button class="tab-btn" onclick="switchTab('import-tab')">📥 Import</button>
-            <button class="tab-btn" onclick="switchTab('ai-tab')">🍊🥧 AI</button>
+            <button class="tab-btn" onclick="switchTab('ai-tab')">🤖 AI</button>
             <button class="tab-btn" onclick="switchTab('local-ca-tab')">🔏 Local CA</button>
             <button class="tab-btn" onclick="switchTab('config-tab')">⚙️ Settings</button>
             <button class="tab-btn" onclick="switchTab('manifest-tab')">📜 Manifest</button>
@@ -647,14 +647,15 @@
             <!-- AI Models List Section -->
             <div class="panel">
                 <div class="panel-header">
-                    <h2>🤖 Registered Local AI Models (ONNX Runtime GenAI)</h2>
+                    <h2>🤖 AI Models</h2>
                     <div class="btn-group">
                         <button class="btn" onclick="rescanAiModels()">🔄 Rescan Models on Disk</button>
                     </div>
                 </div>
                 <p style="font-size: 0.85rem; color: #8b949e; margin-bottom: 12px;">
-                    Local models hosted on the Orange Pi RV2 NVMe storage (<code>/cluster/RV2-AI</code>). AI inference is restricted to allowed CIDRs unless <b>Allow Remote AI</b> is enabled in Settings.
+                    Model files are kept in <code>{{ models_dir }}</code>. AI inference is restricted to allowed CIDRs unless <b>Allow Remote AI</b> is enabled in Settings.
                 </p>
+                <div id="aiBackends" style="font-size:0.85rem; margin-bottom:12px;"></div>
                 <div id="aiModelsContainer" class="model-grid">
                     <div style="color:#8b949e;">Loading registered models...</div>
                 </div>
@@ -679,7 +680,7 @@
                 <div class="chat-container">
                     <div id="chatBox" class="chat-box">
                         <div class="msg msg-assistant">
-                            Welcome to the RV2 AI Console. Select an ONNX model variant and start chatting.
+                            Welcome to the DuckLakeHouse AI Console. Select a model and start chatting.
                             (Network access is governed by CIDR rules and the <b>Allow Remote AI</b> toggle in Settings).
                         </div>
                     </div>
@@ -704,8 +705,8 @@
                 <div class="toggle-grid">
                     <div class="toggle-card">
                         <div class="toggle-info">
-                            <h4>🤖 AI Chat Runtime (ONNX)</h4>
-                            <p>Enable or unload local ONNX models to free RAM for DuckDB analytical queries.</p>
+                            <h4>🤖 AI Chat Runtime</h4>
+                            <p>Enable AI chat, or unload local models to free RAM for DuckDB analytical queries.</p>
                             <div id="settingsAiStatusText" class="toggle-status" style="color:#8b949e;">Checking...</div>
                         </div>
                         <label class="switch" title="Toggle AI Chat Inference">
@@ -766,12 +767,48 @@
                 </div>
             </div>
 
+            <!-- Application API Keys -->
+            <div class="panel">
+                <div class="panel-header">
+                    <h2>🗝️ Application API Keys</h2>
+                </div>
+                <p style="font-size:0.85rem; color:#8b949e; margin-bottom:12px;">
+                    Give each app that uses DuckLakeHouse its own key. Keys can read and write data, but cannot change server settings.
+                </p>
+                <form onsubmit="event.preventDefault(); createApiKey();" style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+                    <input type="text" id="apiKeyAppName" class="form-input" style="flex:1; min-width:200px;" maxlength="64" placeholder="App name, e.g. MailData" aria-label="App name" required>
+                    <label style="font-size:0.82rem; display:flex; align-items:center; gap:6px;">
+                        <input type="checkbox" id="apiKeyCerts"> Can download the SSL certificate and private key
+                    </label>
+                    <button type="submit" class="btn btn-primary">Generate key</button>
+                </form>
+                <div id="apiKeyResult" style="display:none; margin-top:12px; padding:12px; border:1px solid var(--border-color); border-radius:6px; background:#0d1117;">
+                    <p style="font-size:0.85rem; margin-bottom:8px;">Key for <b id="apiKeyResultName"></b>. Copy it now: it won't be shown again.</p>
+                    <div style="display:flex; gap:8px; align-items:center;">
+                        <code id="apiKeyValue" style="flex:1; word-break:break-all; color:#79c0ff;"></code>
+                        <button class="btn" onclick="copyCodeBlock('apiKeyValue')">📋 Copy</button>
+                        <button class="btn" onclick="hideApiKey()">Done</button>
+                    </div>
+                </div>
+                <p id="apiKeyMsg" role="status" style="font-size:0.85rem; color:#f85149; margin-top:8px;"></p>
+                <div class="table-responsive">
+                    <table class="data-table">
+                        <thead><tr><th>App</th><th>Key</th><th>SSL certificate</th><th>Created</th><th>Last used</th><th></th></tr></thead>
+                        <tbody id="apiKeysBody"><tr><td colspan="6" style="color:#8b949e;">Loading...</td></tr></tbody>
+                    </table>
+                </div>
+                <label style="font-size:0.85rem; display:flex; align-items:center; gap:8px; margin-top:14px;">
+                    <input type="checkbox" id="apiKeyRequired" onchange="setApiKeyRequired(this)"> Require a key or admin sign-in for all data access
+                </label>
+                <p style="font-size:0.8rem; color:#8b949e;">Turn this on only when every app has a key. Apps without one stop working straight away.</p>
+            </div>
+
             <!-- Certificates & App SSL Enrollment (Simplified Default View) -->
             <div class="panel">
                 <div class="panel-header">
                     <h2>🔐 Certificates &amp; App SSL Enrollment</h2>
                     <div class="btn-group">
-                        <button class="btn btn-primary" onclick="openEnrollAppModal()">➕ Enroll App (SSH SSL)</button>
+                        <button class="btn btn-primary" onclick="openEnrollAppModal()">➕ Enroll App (SSH push)</button>
                         <button class="btn" onclick="deployAllApps()">🚀 Push SSL to All</button>
                         <button class="btn" onclick="generateLabCert(false)">📜 Renew / Issue Cert</button>
                         <button class="btn" onclick="openModal('advancedCaModal')">⚙️ Advanced CA &amp; Key Distribution</button>
@@ -843,11 +880,11 @@
                 <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap:12px;">
                     <div class="form-group" style="margin-bottom:0;">
                         <label class="form-label">Key / Cert Name (slug)</label>
-                        <input type="text" id="localCertName" class="form-input" placeholder="e.g. pg-client-orangepi" oninput="syncLocalCaDirFromName()">
+                        <input type="text" id="localCertName" class="form-input" placeholder="e.g. pg-client-myapp" oninput="syncLocalCaDirFromName()">
                     </div>
                     <div class="form-group" style="margin-bottom:0;">
                         <label class="form-label" id="localCertCnLabel">Common Name (PostgreSQL Role / User)</label>
-                        <input type="text" id="localCertCn" class="form-input" placeholder="e.g. orangepi" oninput="refreshLocalCaSnippets()">
+                        <input type="text" id="localCertCn" class="form-input" placeholder="e.g. myapp" oninput="refreshLocalCaSnippets()">
                     </div>
                     <div class="form-group" id="localCertSansGroup" style="margin-bottom:0; display:none;">
                         <label class="form-label">SANs (Hosts / IPs, comma-separated)</label>
@@ -1028,7 +1065,7 @@
                         <div id="statAdminerStatus" class="value" style="font-size:1.05rem;">--</div>
                     </div>
                     <div class="status-card">
-                        <div class="label">AI Chat Inference (ONNX)</div>
+                        <div class="label">AI Chat Inference</div>
                         <div id="statAiServiceStatus" class="value" style="font-size:1.05rem;">--</div>
                     </div>
                     <div class="status-card">
@@ -1545,7 +1582,7 @@
                 <div class="form-group" style="margin-bottom:0;">
                     <label class="form-label">SSH User &amp; Port</label>
                     <div style="display:flex; gap:8px;">
-                        <input type="text" id="enrollSshUser" class="form-input" value="orangepi" placeholder="user">
+                        <input type="text" id="enrollSshUser" class="form-input" placeholder="user">
                         <input type="number" id="enrollSshPort" class="form-input" style="width:95px;" value="22">
                     </div>
                 </div>
@@ -1565,10 +1602,10 @@
             </div>
             <div style="background:#0d1117; border:1px solid var(--border-color); border-radius:6px; padding:10px; font-size:0.78rem;">
                 <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
-                    <span style="color:#8b949e;">RV2 Keyless SSH Public Key (authorize on target host in <code>~/.ssh/authorized_keys</code>):</span>
-                    <button class="btn" style="padding:2px 8px; font-size:0.72rem;" onclick="copyCodeBlock('rv2SshPubKey')">📋 Copy Key</button>
+                    <span style="color:#8b949e;">Server Keyless SSH Public Key (authorize on target host in <code>~/.ssh/authorized_keys</code>):</span>
+                    <button class="btn" style="padding:2px 8px; font-size:0.72rem;" onclick="copyCodeBlock('serverSshPubKey')">📋 Copy Key</button>
                 </div>
-                <code id="rv2SshPubKey" style="word-break:break-all; color:#79c0ff;">Loading...</code>
+                <code id="serverSshPubKey" style="word-break:break-all; color:#79c0ff;">Loading...</code>
             </div>
             <div class="btn-group" style="justify-content: flex-end; margin-top: 4px;">
                 <button class="btn" onclick="closeModal('enrollAppModal')">Cancel</button>
@@ -1674,6 +1711,7 @@
                 fetchAiChatStatus();
                 fetchRemoteAiStatus();
                 fetchCertStatus();
+                fetchApiKeys();
             }
             if (tabId === 'projects-tab') fetchProjects();
             if (tabId === 'ai-tab') fetchAiModels();
@@ -1690,10 +1728,14 @@
             if (el) el.classList.remove('open');
         }
 
+        const PG_DBNAME = {{ pg_dbname|tojson }};
+        const PG_USER = {{ pg_user|tojson }};
+
         // ==================== Admin Sign-In ====================
         const ADMIN_LOGIN_HINT = 'Enter the code from your authenticator app, or a recovery code.';
         const rawFetch = window.fetch.bind(window);
         let adminLogin = null;       // { promise, resolve } while the sign-in dialog is open
+        let adminLoginDeclined = false;
         let adminChallenge = null;   // set once an email code has been requested
 
         // When an admin change needs sign-in, ask for it and then repeat the request
@@ -1701,7 +1743,9 @@
             const res = await rawFetch(...args);
             if (res.status !== 401) return res;
             const body = await res.clone().json().catch(() => null);
-            if (!body || body.type !== 'admin_login_required') return res;
+            if (!body || !['admin_login_required', 'api_key_required'].includes(body.type)) return res;
+            // When all data needs sign-in, cancelling once must not reopen the dialog on every refresh
+            if (body.type === 'api_key_required' && adminLoginDeclined && !adminLogin) return res;
             return (await openAdminLogin()) ? rawFetch(...args) : res;
         };
 
@@ -1734,6 +1778,7 @@
 
         function finishAdminLogin(success) {
             closeModal('adminLoginModal');
+            adminLoginDeclined = !success;
             if (adminLogin) adminLogin.resolve(success);
             adminLogin = null;
             refreshAdminStatus();
@@ -2020,8 +2065,7 @@
         }
 
         function openSnippetsModal(pid, displayName) {
-            const host = window.location.host;
-            const cleanHost = host.split(':')[0];
+            const origin = window.location.origin;
             document.getElementById('snippetModalProjTitle').textContent = `${displayName} (${pid})`;
 
             // 1. Python SDK Snippet
@@ -2029,7 +2073,7 @@
 `from ducklake_client import DuckLakeClient
 
 # 1. Connect to DuckLake partition for '${pid}'
-lake = DuckLakeClient(base_url="http://${host}", project="${pid}")
+lake = DuckLakeClient(base_url="${origin}", project="${pid}", api_key="<your_api_key>")
 
 # 2. Execute SQL analytics (DuckDB compute engine)
 res = lake.query("SELECT * FROM <table_name> LIMIT 10")
@@ -2058,40 +2102,45 @@ lake.write_table("<table_name>", [
             document.getElementById('snippetPython').textContent = 
 `import requests
 
-BASE_URL = "http://${host}"
+BASE_URL = "${origin}"
 PROJECT = "${pid}"
+HEADERS = {"Authorization": "Bearer <your_api_key>"}
 
 # 1. Append records to project DuckLake table
 records = [{"sensor_id": "sensor_01", "reading": 24.5}]
-res = requests.patch(f"{BASE_URL}/projects/{PROJECT}/tables/<table_name>", json=records)
+res = requests.patch(f"{BASE_URL}/projects/{PROJECT}/tables/<table_name>", json=records, headers=HEADERS)
 print("Insert result:", res.json())
 
 # 2. Execute SQL query on DuckDB
 query = {"query": f"SELECT * FROM <table_name> LIMIT 5;"}
-res = requests.post(f"{BASE_URL}/ducklake/query", json=query)
+res = requests.post(f"{BASE_URL}/ducklake/query", json=query, headers=HEADERS)
 print("Query result:", res.json())
 
 # 3. Archive raw file into Warehouse partition
 with open("sensor_log.jsonl", "rb") as f:
-    res = requests.put(f"{BASE_URL}/projects/{PROJECT}/files/sensor_log.jsonl", files={"file": f})
+    res = requests.put(f"{BASE_URL}/projects/{PROJECT}/files/sensor_log.jsonl", files={"file": f}, headers=HEADERS)
 print("Upload result:", res.json())`;
 
             // 3. cURL snippets
             document.getElementById('snippetTablePut').textContent = 
-`curl -X PUT "http://${host}/projects/${pid}/tables/<table_name>" \\
+`curl -X PUT "${origin}/projects/${pid}/tables/<table_name>" \\
+  -H "Authorization: Bearer $DUCKLAKE_API_KEY" \\
   -F "file=@my_data.csv"`;
 
             document.getElementById('snippetTablePatch').textContent = 
-`curl -X PATCH "http://${host}/projects/${pid}/tables/<table_name>" \\
+`curl -X PATCH "${origin}/projects/${pid}/tables/<table_name>" \\
+  -H "Authorization: Bearer $DUCKLAKE_API_KEY" \\
   -H "Content-Type: application/json" \\
   -d '[{"device_id": "sensor_01", "temp": 24.5, "status": "active"}]'`;
 
             document.getElementById('snippetRawPut').textContent = 
-`curl -X PUT "http://${host}/projects/${pid}/files/<filename>" \\
+`curl -X PUT "${origin}/projects/${pid}/files/<filename>" \\
+  -H "Authorization: Bearer $DUCKLAKE_API_KEY" \\
   -F "file=@raw_archive.tar.gz"`;
 
             document.getElementById('snippetQueryPost').textContent = 
-`curl -X POST "http://${host}/ducklake/query" \\
+`curl -X POST "${origin}/ducklake/query" \\
+  -H "Authorization: Bearer $DUCKLAKE_API_KEY" \\
   -H "Content-Type: application/json" \\
   -d '{"query": "SELECT * FROM <table_name> LIMIT 10;"}'`;
 
@@ -2099,8 +2148,8 @@ print("Upload result:", res.json())`;
             const schemaName = pid === 'default' ? 'main' : pid;
             document.getElementById('snippetDuckdbDirect').textContent = 
 `-- Native DuckDB Lakehouse Attachment (DATA_PATH is stored in ducklake_silver/ducklake_gold metadata)
-ATTACH 'ducklake:postgres:dbname=orangepi host=10.0.2.1' AS silver (META_SCHEMA 'ducklake_silver');
-ATTACH 'ducklake:postgres:dbname=orangepi host=10.0.2.1' AS gold   (META_SCHEMA 'ducklake_gold');
+ATTACH 'ducklake:postgres:dbname=${PG_DBNAME} host=10.0.2.1' AS silver (META_SCHEMA 'ducklake_silver');
+ATTACH 'ducklake:postgres:dbname=${PG_DBNAME} host=10.0.2.1' AS gold   (META_SCHEMA 'ducklake_gold');
 
 -- Run analytics with partition pruning & projection pushdown:
 SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
@@ -2239,7 +2288,16 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
         }
 
         // ==================== AI Models Listing & Chat ====================
+        function renderAiBackends(backends) {
+            document.getElementById('aiBackends').innerHTML = (backends || []).map(b => `
+                <div style="margin-bottom:4px;">
+                    <span class="badge ${b.available ? 'badge-green' : 'badge-amber'}">${b.available ? 'Available' : 'Unavailable'}</span>
+                    ${escapeHtml(b.label)} &bull; <code>${escapeHtml(b.location)}</code>${b.reason ? ` &bull; ${escapeHtml(b.reason)}` : ''}
+                </div>`).join('') || 'No AI backend is set up for this type of machine.';
+        }
+
         async function fetchAiModels() {
+            fetch('/services/ai').then(r => r.json()).then(d => renderAiBackends(d.backends)).catch(() => {});
             try {
                 const res = await fetch('/ai/models');
                 const data = await res.json();
@@ -2266,21 +2324,21 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                                 <span class="badge ${m.status === 'ready' ? 'badge-green' : 'badge-amber'}">${m.status}</span>
                             </div>
                             <div style="font-size:0.8rem; color:#8b949e; word-break:break-all;">
-                                <b>Path:</b> <code>${escapeHtml(m.directory_path)}</code>
+                                <b>Location:</b> <code>${escapeHtml(m.directory_path)}</code>
                             </div>
                             <div style="display:flex; gap:6px; flex-wrap:wrap;">
-                                <span class="project-stat-pill">⚙️ ${m.model_type}</span>
+                                <span class="project-stat-pill">⚙️ ${escapeHtml(m.model_type)}</span>
                                 <span class="project-stat-pill">🧠 Context: ${m.context_length}</span>
                                 <span class="project-stat-pill">💾 ${m.disk_size_mb} MB</span>
                             </div>
                             <div style="margin-top:auto; padding-top:6px;">
-                                <button class="btn btn-primary" style="font-size:0.8rem; padding:4px 10px; width:100%;" onclick="selectModelForChat('${m.id}')">💬 Test Model in Chat</button>
+                                <button class="btn btn-primary" style="font-size:0.8rem; padding:4px 10px; width:100%;" data-model="${escapeHtml(m.id)}" onclick="selectModelForChat(this.dataset.model)">💬 Test Model in Chat</button>
                             </div>
                         `;
                         container.appendChild(card);
                     });
                 } else {
-                    container.innerHTML = '<div style="color:#8b949e;">No ONNX models registered in /cluster/RV2-AI yet.</div>';
+                    container.innerHTML = '<div style="color:#8b949e;">No models found yet.</div>';
                     select.innerHTML = '<option value="">No models available</option>';
                 }
             } catch (err) {
@@ -2387,6 +2445,72 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
             }
         }
 
+        // ==================== Application API Keys ====================
+        async function apiKeyRequest(path, method, body) {
+            const msg = document.getElementById('apiKeyMsg');
+            msg.textContent = '';
+            try {
+                const res = await fetch(path, {
+                    method,
+                    headers: { 'Content-Type': 'application/json' },
+                    body: body && JSON.stringify(body)
+                });
+                const data = await res.json();
+                if (data.status === 'success') return data;
+                msg.textContent = data.error;
+            } catch (err) {
+                msg.textContent = 'Could not reach the server: ' + err.message;
+            }
+            return null;
+        }
+
+        async function fetchApiKeys() {
+            const data = await apiKeyRequest('/api-keys', 'GET');
+            if (!data) return;
+            document.getElementById('apiKeyRequired').checked = data.required;
+            const when = t => t ? new Date(t * 1000).toLocaleString() : 'Never';
+            document.getElementById('apiKeysBody').innerHTML = data.keys.map(k => `
+                <tr>
+                    <td>${escapeHtml(k.app_name)}</td>
+                    <td><code>${escapeHtml(k.key_hint)}</code></td>
+                    <td>${k.can_pull_certs ? 'Allowed' : 'No'}</td>
+                    <td>${when(k.created_at)}</td>
+                    <td>${when(k.last_used_at)}${k.last_used_ip ? ` from ${escapeHtml(k.last_used_ip)}` : ''}</td>
+                    <td><button class="btn" data-name="${escapeHtml(k.app_name)}" onclick="revokeApiKey(${k.id}, this.dataset.name)">Revoke</button></td>
+                </tr>`).join('') || '<tr><td colspan="6" style="color:#8b949e;">No keys yet</td></tr>';
+        }
+
+        async function createApiKey() {
+            const name = document.getElementById('apiKeyAppName');
+            const certs = document.getElementById('apiKeyCerts');
+            const data = await apiKeyRequest('/api-keys', 'POST', { app_name: name.value.trim(), can_pull_certs: certs.checked });
+            if (!data) return;
+            document.getElementById('apiKeyResultName').textContent = data.app_name;
+            document.getElementById('apiKeyValue').textContent = data.api_key;
+            document.getElementById('apiKeyResult').style.display = '';
+            name.value = '';
+            certs.checked = false;
+            fetchApiKeys();
+        }
+
+        function hideApiKey() {
+            document.getElementById('apiKeyValue').textContent = '';
+            document.getElementById('apiKeyResult').style.display = 'none';
+        }
+
+        async function revokeApiKey(id, name) {
+            if (!confirm(`Revoke the key for ${name}? It stops working until you give it a new key.`)) return;
+            if (await apiKeyRequest(`/api-keys/${id}`, 'DELETE')) fetchApiKeys();
+        }
+
+        async function setApiKeyRequired(box) {
+            if (box.checked && !confirm('Require a key for all data access? Apps without a key stop working straight away.')) {
+                box.checked = false;
+                return;
+            }
+            if (!await apiKeyRequest('/config', 'PATCH', { auth: { require_api_key: box.checked } })) box.checked = !box.checked;
+        }
+
         // ==================== Certificates & App Enrollment ====================
         let cachedCertServices = [];
         let cachedEnrolledApps = [];
@@ -2406,7 +2530,7 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                 cachedSshPubKey = data.ssh_public_key || '';
                 cachedEnrolledApps = data.enrolled_apps || [];
 
-                const pubKeyEl = document.getElementById('rv2SshPubKey');
+                const pubKeyEl = document.getElementById('serverSshPubKey');
                 if (pubKeyEl) pubKeyEl.textContent = cachedSshPubKey || 'No SSH public key found in ~/.ssh/';
 
                 document.getElementById('certBaseDomain').value = cachedCertBaseDomain;
@@ -2564,7 +2688,7 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
         }
 
         function openEnrollAppModal(appId = null) {
-            document.getElementById('rv2SshPubKey').textContent = cachedSshPubKey || 'No SSH public key found in ~/.ssh/';
+            document.getElementById('serverSshPubKey').textContent = cachedSshPubKey || 'No SSH public key found in ~/.ssh/';
             const sslInput = document.getElementById('enrollSslDir');
             sslInput.dataset.manual = '';
             if (appId) {
@@ -2590,7 +2714,7 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                 document.getElementById('enrollAppSubdomain').value = '';
                 document.getElementById('enrollAppType').value = 'flask';
                 document.getElementById('enrollSshHost').value = '';
-                document.getElementById('enrollSshUser').value = 'orangepi';
+                document.getElementById('enrollSshUser').value = '';
                 document.getElementById('enrollSshPort').value = 22;
                 document.getElementById('enrollAutoSync').checked = true;
                 applyAppTypePreset();
@@ -2607,7 +2731,7 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                 app_type: document.getElementById('enrollAppType').value,
                 app_port: parseInt(document.getElementById('enrollAppPort').value) || 5000,
                 ssh_host: document.getElementById('enrollSshHost').value.trim(),
-                ssh_user: document.getElementById('enrollSshUser').value.trim() || 'orangepi',
+                ssh_user: document.getElementById('enrollSshUser').value.trim(),
                 ssh_port: parseInt(document.getElementById('enrollSshPort').value) || 22,
                 remote_ssl_dir: document.getElementById('enrollSslDir').value.trim() || `~/.ssl/${document.getElementById('enrollAppName').value.trim() || 'app'}`,
                 reload_cmd: document.getElementById('enrollReloadCmd').value.trim(),
@@ -2703,7 +2827,7 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
             } else if (app.app_type === 'caddy') {
                 code = `# Caddyfile site block (${app.fqdn})\n${app.fqdn} {\n    tls ${certPath} ${keyPath}\n    reverse_proxy 127.0.0.1:${app.app_port}\n}`;
             } else {
-                code = `# Custom SSL paths pushed by RV2 CA (${app.fqdn})\nSSL_CERT_FILE=${certPath}\nSSL_KEY_FILE=${keyPath}\nAPP_DOMAIN=${app.fqdn}\nAPP_PORT=${app.app_port}`;
+                code = `# Custom SSL paths pushed by DuckLakeHouse CA (${app.fqdn})\nSSL_CERT_FILE=${certPath}\nSSL_KEY_FILE=${keyPath}\nAPP_DOMAIN=${app.fqdn}\nAPP_PORT=${app.app_port}`;
             }
 
             document.getElementById('appSnippetTitle').textContent = `${app.app_name} (${app.app_type})`;
@@ -3614,7 +3738,7 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                 const statusDesc = document.getElementById('aiServiceStatusDesc');
                 if (statusDesc) {
                     statusDesc.textContent = isEnabled
-                        ? (loadedCount > 0 ? `AI Runtime is active. ${loadedCount} ONNX model(s) cached in RAM.` : `AI Runtime is active. Ready to load models on demand.`)
+                        ? (loadedCount > 0 ? `AI Runtime is active. ${loadedCount} model(s) cached in RAM.` : `AI Runtime is active. Ready to load models on demand.`)
                         : `AI inference is disabled. All models unloaded from RAM (maximum memory allocated to DuckDB).`;
                 }
                 const notice = document.getElementById('aiDisabledNotice');
@@ -3828,11 +3952,11 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                 cnLabel.textContent = 'Common Name (PostgreSQL Username / Role)';
                 sansGroup.style.display = 'none';
                 p12Group.style.display = 'none';
-                nameEl.value = 'pg-client-orangepi';
-                cnEl.value = 'orangepi';
+                nameEl.value = `pg-client-${PG_USER}`;
+                cnEl.value = PG_USER;
                 sansEl.value = '';
                 dirEl.value = '~/.postgresql';
-                hint.innerHTML = 'PostgreSQL <code>cert</code> authentication maps the certificate <b>CN</b> directly to the database role (e.g. <code>orangepi</code> or <code>ducklake</code>).';
+                hint.innerHTML = 'PostgreSQL <code>cert</code> authentication maps the certificate <b>CN</b> directly to the database role (e.g. <code>' + escapeHtml(PG_USER) + '</code> or <code>ducklake</code>).';
             } else if (preset === 'postgres-server') {
                 cnLabel.textContent = 'Common Name (PostgreSQL Host / FQDN)';
                 sansGroup.style.display = 'block';
@@ -4036,13 +4160,13 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
             const origin = window.location.origin;
             const base = (cachedLocalCaStatus && cachedLocalCaStatus.base_domain) || cachedCertBaseDomain || 'lab.holz.one';
             const certObj = selectedSnippetCert || {
-                name: document.getElementById('localCertName')?.value.trim() || 'pg-client-orangepi',
-                common_name: document.getElementById('localCertCn')?.value.trim() || 'orangepi',
+                name: document.getElementById('localCertName')?.value.trim() || 'pg-client-myapp',
+                common_name: document.getElementById('localCertCn')?.value.trim() || PG_USER,
                 install_dir: document.getElementById('localCertInstallDir')?.value.trim() || '~/.postgresql',
                 profile: activeLocalCaPreset
             };
             const dir = (certObj.install_dir || `~/.ssl/${certObj.name}`).replace(/\/+$/, '');
-            const role = certObj.common_name || 'orangepi';
+            const role = certObj.common_name || PG_USER;
 
             document.getElementById('localSnippetCurlCode').textContent =
 `# 1. Install ONLY public Local Root CA certificate (~/.ssl/local-ca/ca.crt)
@@ -4074,13 +4198,13 @@ hostssl   all   ${role}   127.0.0.1/32     cert`;
 
             document.getElementById('localSnippetDuckPgCode').textContent =
 `# psql passwordless SSL client auth (reads ~/.postgresql/{root.crt,postgresql.crt,postgresql.key}):
-psql "host=postgres.${base} port=5432 dbname=orangepi user=${role} sslmode=verify-full"
+psql "host=postgres.${base} port=5432 dbname=${PG_DBNAME} user=${role} sslmode=verify-full"
 
 # Explicit paths from ${dir} (mTLS verify-full):
-psql "host=postgres.${base} dbname=orangepi user=${role} sslmode=verify-full sslrootcert=${dir}/ca.crt sslcert=${dir}/cert.pem sslkey=${dir}/privkey.pem"
+psql "host=postgres.${base} dbname=${PG_DBNAME} user=${role} sslmode=verify-full sslrootcert=${dir}/ca.crt sslcert=${dir}/cert.pem sslkey=${dir}/privkey.pem"
 
 # DuckDB attaching PostgreSQL with client certificate authentication:
-ATTACH 'dbname=orangepi user=${role} host=postgres.${base} sslmode=verify-full sslrootcert=${dir}/ca.crt sslcert=${dir}/cert.pem sslkey=${dir}/privkey.pem' AS pg (TYPE postgres);`;
+ATTACH 'dbname=${PG_DBNAME} user=${role} host=postgres.${base} sslmode=verify-full sslrootcert=${dir}/ca.crt sslcert=${dir}/cert.pem sslkey=${dir}/privkey.pem' AS pg (TYPE postgres);`;
 
             document.getElementById('localSnippetPythonCode').textContent =
 `# Client: Python requests calling an internal mTLS-protected service
