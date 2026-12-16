@@ -19,11 +19,13 @@ multi-drive Bronze raw warehouse layer:
 
 import decimal
 import getpass
+import hashlib
 import json
 import logging
 import os
 import re
 import shutil
+import tarfile
 import tempfile
 import threading
 import time
@@ -646,6 +648,13 @@ _PASSTHROUGH_SQL_RE = re.compile(
 )
 
 
+# Bronze formats that are also exposed as SQL views
+_RAW_VIEW_READERS = {
+    ".csv": "read_csv_auto", ".tsv": "read_csv_auto",
+    ".json": "read_json_auto", ".jsonl": "read_json_auto",
+}
+
+
 class DuckLakeEngine:
     """
     Core Native DuckLake Medallion Engine.
@@ -1055,6 +1064,167 @@ class DuckLakeEngine:
                     results.append((base_path, fpath))
         return results, len(results)
 
+    @staticmethod
+    def _raw_file_entry(source_id: str, base_path: Path, fpath: Path, schema_info: List[Dict[str, str]]) -> Tuple:
+        """A warehouse.raw_files row for one Bronze file."""
+        str(fpath).encode()  # PostgreSQL cannot store a name that isn't UTF-8; fail for this file only
+        # Slicing, because Path.relative_to dominates a scan of many files
+        rel = Path(str(fpath)[len(str(base_path)):].lstrip("/"))
+        mount, project_id, category = parse_warehouse_rel_path(rel)
+        return (
+            str(fpath), source_id, mount, project_id, fpath.name, str(rel), category,
+            fpath.suffix.lower().lstrip(".")[:32] or "unknown", fpath.stat().st_size, schema_info,
+        )
+
+    def _save_raw_file_entries(self, entries: List[Tuple]):
+        """
+        Records Bronze files in PostgreSQL in one transaction, writing only new or changed rows.
+        `last_scanned` is therefore when a file was first seen or last changed.
+        """
+        if not entries:
+            return
+        try:
+            with self.get_pg_connection() as pg_conn:
+                with pg_conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT file_path, source_id, warehouse_mount, project_id, file_name, relative_path,
+                               category, file_format, file_size_bytes, schema_info
+                        FROM warehouse.raw_files WHERE file_path = ANY(%s);
+                        """,
+                        ([e[0] for e in entries],),
+                    )
+                    known = {row[0]: row for row in cur.fetchall()}
+                    entries = [e for e in entries if known.get(e[0]) != e]
+                    if not entries:
+                        return
+                    cur.executemany(
+                        "INSERT INTO warehouse.projects (project_id, display_name, description)"
+                        " VALUES (%s, %s, %s) ON CONFLICT (project_id) DO NOTHING;",
+                        [(p, p, f"Project partition for {p}") for p in sorted({e[3] for e in entries}) if p != "default"],
+                    )
+                    cur.executemany(
+                        """
+                        INSERT INTO warehouse.raw_files (
+                            file_path, source_id, warehouse_mount, project_id, file_name,
+                            relative_path, category, file_format, file_size_bytes, schema_info, last_scanned
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                        ON CONFLICT (file_path) DO UPDATE SET
+                            source_id = EXCLUDED.source_id,
+                            warehouse_mount = EXCLUDED.warehouse_mount,
+                            project_id = EXCLUDED.project_id,
+                            file_name = EXCLUDED.file_name,
+                            relative_path = EXCLUDED.relative_path,
+                            category = EXCLUDED.category,
+                            file_format = EXCLUDED.file_format,
+                            file_size_bytes = EXCLUDED.file_size_bytes,
+                            schema_info = EXCLUDED.schema_info,
+                            last_scanned = CURRENT_TIMESTAMP;
+                        """,
+                        [(*e[:-1], json.dumps(e[-1])) for e in entries],
+                    )
+                    pg_conn.commit()
+        except Exception as e:
+            logger.warning(f"Could not record {len(entries)} warehouse file(s) in PostgreSQL: {e}")
+
+    def _catalog_changes(self, paths: List[Path]):
+        """Catalogs files that were just written. Data files need the full scan, which also creates their SQL views."""
+        if any(p.suffix.lower() in _RAW_VIEW_READERS for p in paths):
+            self.scan_and_sync()
+            return
+        base = Path(self.warehouse_sources[0]["path"])
+        self._save_raw_file_entries([self._raw_file_entry(self.warehouse_sources[0]["id"], base, p, []) for p in paths])
+
+    # -- Project files -----------------------------------------------------
+    def _project_dir(self, project_id: str, mount: str = "default") -> Path:
+        return Path(self.warehouse_sources[0]["path"]) / self.sanitize_table_name(mount) / self.sanitize_table_name(project_id)
+
+    def _project_file_path(self, project_id: str, filename: str, mount: str = "default") -> Optional[Path]:
+        """Where a project's file belongs, or None if the name is unsafe or would never be catalogued."""
+        path = resolve_safe_path(self._project_dir(project_id, mount), filename, allow_mounted_symlinks=True)
+        if not path or len(os.fsencode(path.name)) > 240 or path.name.endswith((".tmp", ".part")):
+            return None
+        if any(part.startswith(".") for part in Path(filename).parts):
+            return None
+        return path
+
+    def find_project_file(self, project_id: str, filename: str, mount: str = "default") -> Optional[Path]:
+        """Finds a project's file, including in the folder used before projects moved under a mount."""
+        legacy_dir = Path(self.warehouse_sources[0]["path"]) / self.sanitize_table_name(project_id)
+        for base in (self._project_dir(project_id, mount), legacy_dir):
+            path = resolve_safe_path(base, filename, allow_mounted_symlinks=True)
+            if path and path.is_file():
+                return path
+        return None
+
+    @staticmethod
+    def _write_stream(stream, path: Path) -> Tuple[int, str]:
+        """Writes bytes exactly as received, replacing the file only once it is complete. Returns size and SHA-256."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        digest, size = hashlib.sha256(), 0
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".upload-", suffix=".part")
+        try:
+            with os.fdopen(fd, "wb") as out:
+                while chunk := stream.read(1024 * 1024):
+                    out.write(chunk)
+                    digest.update(chunk)
+                    size += len(chunk)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, path)
+        except BaseException:
+            os.unlink(tmp)
+            raise
+        return size, digest.hexdigest()
+
+    def save_project_file(self, project_id: str, filename: str, stream, mount: str = "default") -> Dict[str, Any]:
+        """Stores one file at exactly this path inside a project, keeping its subfolders."""
+        path = self._project_file_path(project_id, filename, mount)
+        if not path:
+            return {"status": "error", "error": "Invalid filename or path traversal detected"}
+        size, sha256 = self._write_stream(stream, path)
+        self._catalog_changes([path])
+        return {
+            "status": "success",
+            "file_name": path.name,
+            "warehouse_mount": mount,
+            "project_id": project_id,
+            "relative_path": str(path.relative_to(Path(self.warehouse_sources[0]["path"]))),
+            "file_path": str(path),
+            "file_size_bytes": size,
+            "sha256": sha256,
+            "format": path.suffix.lower().lstrip("."),
+        }
+
+    def save_project_archive(self, project_id: str, stream, mount: str = "default") -> Dict[str, Any]:
+        """Stores every file of an uncompressed tar stream in a project. Only regular files are accepted."""
+        saved: Dict[str, Dict[str, Any]] = {}
+        errors: Dict[str, str] = {}
+        paths: List[Path] = []
+        try:
+            with tarfile.open(fileobj=stream, mode="r|") as tar:
+                for member in tar:
+                    if member.isdir():
+                        continue
+                    path = self._project_file_path(project_id, member.name, mount) if member.isreg() else None
+                    if not path:
+                        errors[member.name] = "Invalid name or not a regular file"
+                        continue
+                    try:
+                        size, sha256 = self._write_stream(tar.extractfile(member), path)
+                    except OSError as e:
+                        errors[member.name] = e.strerror or str(e)
+                        continue
+                    paths.append(path)
+                    saved[member.name] = {"file_size_bytes": size, "sha256": sha256}
+        except tarfile.TarError as e:
+            return {"status": "error", "error": f"Not a readable tar archive: {e}", "files": saved, "errors": errors}
+        finally:
+            if paths:
+                os.sync()  # clients may delete their own copy once this returns
+                self._catalog_changes(paths)
+        return {"status": "success" if not errors else "partial", "files": saved, "errors": errors}
+
     def scan_and_sync(self) -> Dict[str, Any]:
         """
         Syncs Bronze /srv/Warehouse mounts & files into PostgreSQL `warehouse.raw_files`,
@@ -1082,106 +1252,45 @@ class DuckLakeEngine:
 
         # 2. Scan all Bronze warehouse_sources (followlinks=True for cluster/, usb3/, etc.)
         existing_wh_paths = set()
-        discovered_mounts: Dict[str, str] = {}
+        discovered_mounts = set()
         new_raw_views: Dict[str, str] = {}
         raw_stem_counts: Dict[str, int] = {}
 
+        entries: List[Tuple] = []
         for wh in self.warehouse_sources:
             wh_files, _ = self._walk_warehouse_root(wh)
             for base_path, fpath in wh_files:
                 try:
                     f_str = str(fpath)
                     existing_wh_paths.add(f_str)
-                    f_size = fpath.stat().st_size
-                    rel_p = fpath.relative_to(base_path)
-                    mount_name, proj_id, category = parse_warehouse_rel_path(rel_p)
-                    discovered_projects.add(proj_id)
+                    schema_info: List[Dict[str, str]] = []  # filled in below, for data files
+                    entry = self._raw_file_entry(wh["id"], base_path, fpath, schema_info)
+                    mount_name = entry[2]
+                    discovered_projects.add(entry[3])
+                    discovered_mounts.add(f"{wh['id']}:{mount_name}")
 
-                    mount_dir = base_path / rel_p.parts[0] if len(rel_p.parts) >= 2 else base_path
-                    discovered_mounts[f"{wh['id']}:{mount_name}"] = str(mount_dir)
-
-                    ext = fpath.suffix.lower()
-                    f_format = ext.lstrip(".") or "unknown"
-                    schema_info: List[Dict[str, str]] = []
-                    escaped_f = _quote_lit(str(fpath.resolve()))
-
-                    if ext in {".csv", ".tsv"}:
+                    reader = _RAW_VIEW_READERS.get(fpath.suffix.lower())
+                    if reader:
+                        source = f"{reader}({_quote_lit(str(fpath.resolve()))})"
                         try:
-                            d_schema = conn.execute(f"DESCRIBE SELECT * FROM read_csv_auto({escaped_f}) LIMIT 0").fetchall()
-                            schema_info = [{"name": r[0], "type": r[1]} for r in d_schema]
+                            d_schema = conn.execute(f"DESCRIBE SELECT * FROM {source} LIMIT 0").fetchall()
+                            schema_info.extend({"name": r[0], "type": r[1]} for r in d_schema)
                             stem_id = _sanitize_ident(fpath.stem, "raw")
                             raw_stem_counts[stem_id] = raw_stem_counts.get(stem_id, 0) + 1
-                            new_raw_views[f"raw_{mount_name}_{stem_id}"] = f"read_csv_auto({escaped_f})"
+                            new_raw_views[f"raw_{mount_name}_{stem_id}"] = source
                             if raw_stem_counts[stem_id] == 1:
-                                new_raw_views[f"raw_{stem_id}"] = f"read_csv_auto({escaped_f})"
-                        except Exception:
-                            pass
-                    elif ext in {".json", ".jsonl"}:
-                        try:
-                            d_schema = conn.execute(f"DESCRIBE SELECT * FROM read_json_auto({escaped_f}) LIMIT 0").fetchall()
-                            schema_info = [{"name": r[0], "type": r[1]} for r in d_schema]
-                            stem_id = _sanitize_ident(fpath.stem, "raw")
-                            raw_stem_counts[stem_id] = raw_stem_counts.get(stem_id, 0) + 1
-                            new_raw_views[f"raw_{mount_name}_{stem_id}"] = f"read_json_auto({escaped_f})"
-                            if raw_stem_counts[stem_id] == 1:
-                                new_raw_views[f"raw_{stem_id}"] = f"read_json_auto({escaped_f})"
+                                new_raw_views[f"raw_{stem_id}"] = source
                         except Exception:
                             pass
 
-                    try:
-                        with self.get_pg_connection() as pg_conn:
-                            with pg_conn.cursor() as cur:
-                                if proj_id != "default":
-                                    cur.execute(
-                                        """
-                                        INSERT INTO warehouse.projects (project_id, display_name, description)
-                                        VALUES (%s, %s, %s)
-                                        ON CONFLICT (project_id) DO NOTHING;
-                                        """,
-                                        (proj_id, proj_id, f"Project partition for {proj_id}"),
-                                    )
-                                cur.execute(
-                                    """
-                                    INSERT INTO warehouse.raw_files (
-                                        file_path, source_id, warehouse_mount, project_id, file_name,
-                                        relative_path, category, file_format, file_size_bytes,
-                                        schema_info, last_scanned
-                                    )
-                                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
-                                    ON CONFLICT (file_path) DO UPDATE SET
-                                        source_id = EXCLUDED.source_id,
-                                        warehouse_mount = EXCLUDED.warehouse_mount,
-                                        project_id = EXCLUDED.project_id,
-                                        file_name = EXCLUDED.file_name,
-                                        relative_path = EXCLUDED.relative_path,
-                                        category = EXCLUDED.category,
-                                        file_format = EXCLUDED.file_format,
-                                        file_size_bytes = EXCLUDED.file_size_bytes,
-                                        schema_info = EXCLUDED.schema_info,
-                                        last_scanned = CURRENT_TIMESTAMP;
-                                    """,
-                                    (
-                                        f_str,
-                                        wh["id"],
-                                        mount_name,
-                                        proj_id,
-                                        fpath.name,
-                                        str(rel_p),
-                                        category,
-                                        f_format,
-                                        f_size,
-                                        json.dumps(schema_info),
-                                    ),
-                                )
-                                pg_conn.commit()
-                    except Exception as pg_err:
-                        logger.debug(f"PG warehouse sync skipped for {f_str}: {pg_err}")
-
+                    entries.append(entry)
                     stats["warehouse_files"] += 1
                 except Exception as e:
                     err_msg = f"Failed to catalog raw file {fpath}: {e}"
                     logger.error(err_msg)
                     stats["errors"].append(err_msg)
+
+        self._save_raw_file_entries(entries)
 
         # Register discovered projects from DuckLake schemas & prune deleted Bronze files
         try:
@@ -1199,7 +1308,8 @@ class DuckLakeEngine:
                             )
                     cur.execute("SELECT file_path FROM warehouse.raw_files;")
                     db_paths = [r[0] for r in cur.fetchall()]
-                    deleted_paths = [p for p in db_paths if p not in existing_wh_paths]
+                    # Checked on disk too: a file may have been uploaded since the walk above
+                    deleted_paths = [p for p in db_paths if p not in existing_wh_paths and not os.path.exists(p)]
                     if deleted_paths:
                         cur.execute("DELETE FROM warehouse.raw_files WHERE file_path = ANY(%s);", (deleted_paths,))
                     pg_conn.commit()
@@ -1214,7 +1324,7 @@ class DuckLakeEngine:
                 except Exception:
                     pass
 
-        stats["warehouse_mounts"] = sorted(discovered_mounts.keys())
+        stats["warehouse_mounts"] = sorted(discovered_mounts)
         stats["projects"] = len(discovered_projects)
         return stats
 
@@ -1806,7 +1916,7 @@ class DuckLakeEngine:
 
         os.makedirs(safe_path.parent, exist_ok=True)
         file_storage.save(str(safe_path))
-        self.scan_and_sync()
+        self._catalog_changes([safe_path])
 
         rel = safe_path.relative_to(Path(os.path.normpath(os.path.abspath(str(self.warehouse_dir)))))
         mount, pid, _ = parse_warehouse_rel_path(rel)
@@ -1832,7 +1942,7 @@ class DuckLakeEngine:
         with open(safe_path, write_mode, encoding="utf-8") as f:
             f.write(content)
 
-        self.scan_and_sync()
+        self._catalog_changes([safe_path])
         rel = safe_path.relative_to(Path(os.path.normpath(os.path.abspath(str(self.warehouse_dir)))))
         return {
             "status": "success",
@@ -2159,7 +2269,12 @@ class DuckLakeEngine:
 
     def delete_warehouse_file(self, filename: str) -> Tuple[Dict[str, Any], int]:
         """Deletes a raw Bronze file from /srv/Warehouse and removes it from warehouse.raw_files."""
-        safe_path = self._find_warehouse_file(filename)
+        return self._delete_bronze_file(self._find_warehouse_file(filename), filename)
+
+    def delete_project_file(self, project_id: str, filename: str, mount: str = "default") -> Tuple[Dict[str, Any], int]:
+        return self._delete_bronze_file(self.find_project_file(project_id, filename, mount), filename)
+
+    def _delete_bronze_file(self, safe_path: Optional[Path], filename: str) -> Tuple[Dict[str, Any], int]:
         if not safe_path or not safe_path.is_file():
             return {"status": "error", "error": f"File '{filename}' not found in Warehouse"}, 404
         try:
@@ -2172,7 +2287,8 @@ class DuckLakeEngine:
                         conn.commit()
             except Exception:
                 pass
-            self.scan_and_sync()
+            if safe_path.suffix.lower() in _RAW_VIEW_READERS:
+                self.scan_and_sync()
             return {"status": "success", "message": f"File '{filename}' deleted"}, 200
         except Exception as e:
             logger.error(f"Failed to delete warehouse file {filename}: {e}")
@@ -2277,8 +2393,8 @@ class DuckLakeEngine:
             "warehouse_dir": f"{self.warehouse_dir}/default/{pid}",
         }
 
-    def get_project(self, project_id: str) -> Optional[Dict[str, Any]]:
-        """Retrieves project details, Silver/Gold tables, and Bronze raw files."""
+    def get_project(self, project_id: str, files_limit: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        """Retrieves project details, Silver/Gold tables, and Bronze raw files (the first files_limit, if given)."""
         pid, schema_name = self._project_to_schema(project_id)
         try:
             with self.get_pg_connection() as conn:
@@ -2300,9 +2416,10 @@ class DuckLakeEngine:
                         """
                         SELECT file_name, file_format, file_size_bytes, file_path, last_scanned,
                                relative_path, category, warehouse_mount
-                        FROM warehouse.raw_files WHERE project_id = %s ORDER BY relative_path ASC, file_name ASC;
+                        FROM warehouse.raw_files WHERE project_id = %s ORDER BY relative_path ASC, file_name ASC
+                        LIMIT %s;
                         """,
-                        (pid,),
+                        (pid, files_limit),
                     )
                     raw_files = [
                         {
@@ -2317,6 +2434,11 @@ class DuckLakeEngine:
                         }
                         for r in cur.fetchall()
                     ]
+                    cur.execute(
+                        "SELECT count(*), COALESCE(sum(file_size_bytes), 0) FROM warehouse.raw_files WHERE project_id = %s;",
+                        (pid,),
+                    )
+                    files_count, files_bytes = cur.fetchone()
 
                     return {
                         "project_id": p_row[0],
@@ -2329,10 +2451,10 @@ class DuckLakeEngine:
                         "raw_files": raw_files,
                         "stats": {
                             "tables_count": len(tables),
-                            "raw_files_count": len(raw_files),
+                            "raw_files_count": files_count,
                             "total_rows": sum(t.get("row_count") or 0 for t in tables),
                             "total_bytes": sum(t.get("file_size_bytes") or 0 for t in tables)
-                            + sum(f.get("file_size_bytes") or 0 for f in raw_files),
+                            + int(files_bytes),
                         },
                     }
         except Exception as e:

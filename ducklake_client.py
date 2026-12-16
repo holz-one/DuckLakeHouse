@@ -202,10 +202,10 @@ class DuckLakeClient:
         }
         return self._http_request("POST", "/projects", json_data=payload)
 
-    def get_project_details(self, project_id: Optional[str] = None) -> Dict[str, Any]:
-        """Retrieves details, tables, and files for a project partition."""
+    def get_project_details(self, project_id: Optional[str] = None, files_limit: Optional[int] = None) -> Dict[str, Any]:
+        """Retrieves details, tables, and files (the first files_limit, if given) for a project partition."""
         pid = project_id or self.project or "default"
-        return self._http_request("GET", f"/projects/{pid}")
+        return self._http_request("GET", f"/projects/{pid}", params={"files_limit": files_limit})
 
     def delete_project(self, project_id: Optional[str] = None) -> Dict[str, Any]:
         """Deletes a project partition and drops all its tables and files."""
@@ -329,10 +329,11 @@ class DuckLakeClient:
         project_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Uploads or replaces a raw file in the Warehouse partition.
+        Uploads or replaces a raw file in the Warehouse partition, keeping any folders in its name.
         Accepts a local file path or raw bytes.
         """
         pid = project_id or self.project
+        remote_filename = urllib.parse.quote(remote_filename)
         if pid and pid != "default":
             path = f"/projects/{pid}/files/{remote_filename}"
         else:
@@ -348,6 +349,14 @@ class DuckLakeClient:
 
         return self._http_request("PUT", path, data=data, headers={"Content-Type": "application/octet-stream"})
 
+    def upload_warehouse_archive(self, tar_bytes: bytes, project_id: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Uploads many raw files in one request, as an uncompressed tar whose folders are kept.
+        Returns {"files": {name: {"file_size_bytes", "sha256"}}, "errors": {name: reason}}.
+        """
+        pid = project_id or self.project or "default"
+        return self._http_request("POST", f"/projects/{pid}/files", data=tar_bytes, headers={"Content-Type": "application/x-tar"})
+
     def read_warehouse_file(
         self,
         remote_filename: str,
@@ -357,8 +366,9 @@ class DuckLakeClient:
     ) -> Dict[str, Any]:
         """Downloads or previews a raw file from the Warehouse."""
         pid = project_id or self.project
+        remote_filename = urllib.parse.quote(remote_filename)
         if pid and pid != "default":
-            path = f"/warehouse/files/{pid}/{remote_filename}"
+            path = f"/projects/{pid}/files/{remote_filename}"
         else:
             path = f"/warehouse/files/{remote_filename}"
         params = {"preview": "true" if preview else None, "max_lines": max_lines}
@@ -367,6 +377,7 @@ class DuckLakeClient:
     def delete_warehouse_file(self, remote_filename: str, project_id: Optional[str] = None) -> Dict[str, Any]:
         """Deletes a raw file from the Warehouse."""
         pid = project_id or self.project
+        remote_filename = urllib.parse.quote(remote_filename)
         if pid and pid != "default":
             path = f"/projects/{pid}/files/{remote_filename}"
         else:
