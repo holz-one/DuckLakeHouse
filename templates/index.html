@@ -2232,7 +2232,7 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
             document.getElementById('projectAssetsModal').classList.add('open');
 
             try {
-                const res = await fetch(`/projects/${pid}`);
+                const res = await fetch(`/projects/${pid}?files_limit=500`);
                 const data = await res.json();
                 if (data.status === 'success') {
                     const p = data.project;
@@ -2258,7 +2258,7 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                         tBody.innerHTML = '<tr><td colspan="5" style="color:#8b949e">No Parquet tables in this project partition.</td></tr>';
                     }
 
-                    // Files
+                    // Files (the first 500; projects can hold many thousands)
                     fBody.innerHTML = '';
                     if (p.raw_files && p.raw_files.length > 0) {
                         p.raw_files.forEach(f => {

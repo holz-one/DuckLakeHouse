@@ -1186,7 +1186,8 @@ def projects_collection():
 def project_item(project_id):
     """Retrieve details or delete a project partition."""
     if request.method == "GET":
-        data = ducklake_engine.get_project(project_id)
+        limit = request.args.get("files_limit", type=int)
+        data = ducklake_engine.get_project(project_id, files_limit=None if limit is None else max(0, limit))
         if not data:
             return jsonify({"status": "error", "error": f"Project '{project_id}' not found"}), 404
         return jsonify({"status": "success", "project": data})
@@ -1257,29 +1258,42 @@ def project_table_endpoint(project_id, table_name):
         code = 200 if res.get("status") == "success" else 400
         return jsonify(res), code
 
-@app.route("/projects/<project_id>/files/<path:filename>", methods=["PUT", "DELETE"])
+@app.route("/projects/<project_id>/files/<path:filename>", methods=["GET", "HEAD", "PUT", "DELETE"])
 def project_file_endpoint(project_id, filename):
-    """RESTful upload (PUT) or delete (DELETE) a raw Bronze warehouse file in a project partition."""
-    ducklake_engine.create_project(project_id)
+    """
+    RESTful raw Bronze file in a project partition. Subfolders in the name are kept, and the
+    content (a raw body, or a multipart field named "file") is stored byte for byte.
+    """
     mount = (request.args.get("mount") or "default").strip() or "default"
-    if request.method == "PUT":
-        if "file" in request.files:
-            file_storage = request.files["file"]
-            res = ducklake_engine.save_warehouse_file(
-                file_storage, filename, subfolder=f"{mount}/{project_id}", overwrite=True, project_id=project_id, warehouse_mount=mount
-            )
-            code = 200 if res.get("status") == "success" else 400
-            return jsonify(res), code
-        else:
-            raw_data = request.get_data(as_text=True)
-            res = ducklake_engine.write_warehouse_text(f"{mount}/{project_id}/{filename}", raw_data, mode="overwrite")
-            code = 200 if res.get("status") == "success" else 400
-            return jsonify(res), code
-    elif request.method == "DELETE":
-        res, code = ducklake_engine.delete_warehouse_file(f"{mount}/{project_id}/{filename}")
-        if code == 404:
-            res, code = ducklake_engine.delete_warehouse_file(f"{project_id}/{filename}")
+    if request.method in {"GET", "HEAD"}:
+        path = ducklake_engine.find_project_file(project_id, filename, mount)
+        if not path:
+            return jsonify({"status": "error", "error": f"File '{filename}' not found in project '{project_id}'"}), 404
+        if request.args.get("preview", "false").lower() in {"true", "1", "yes"}:
+            rel = path.relative_to(ducklake_engine.warehouse_dir)
+            res = ducklake_engine.read_warehouse_preview(str(rel), int(request.args.get("max_lines", 100)))
+            return jsonify(res), 200 if res.get("status") == "success" else 404
+        return send_file(str(path.resolve()), as_attachment=True, download_name=path.name)
+
+    if request.method == "DELETE":
+        res, code = ducklake_engine.delete_project_file(project_id, filename, mount)
         return jsonify(res), code
+
+    ducklake_engine.create_project(project_id)
+    stream = request.files["file"].stream if "file" in request.files else request.stream
+    res = ducklake_engine.save_project_file(project_id, filename, stream, mount)
+    return jsonify(res), 200 if res.get("status") == "success" else 400
+
+@app.route("/projects/<project_id>/files", methods=["POST"])
+def project_files_archive(project_id):
+    """
+    Uploads many raw files at once as an uncompressed tar, keeping its folders. Far faster than one
+    request per file. Returns the size and SHA-256 of each stored file, so clients can verify them.
+    """
+    mount = (request.args.get("mount") or "default").strip() or "default"
+    ducklake_engine.create_project(project_id)
+    res = ducklake_engine.save_project_archive(project_id, request.stream, mount)
+    return jsonify(res), 400 if res["status"] == "error" else 200
 
 # ------------------------------------------------------------------------------
 # AI Models Listing & Sync API
@@ -1376,7 +1390,7 @@ def ducklake_catalog():
                 cur.execute("""
                     SELECT file_name, file_path, file_format, file_size_bytes, status, schema_info,
                            last_scanned, relative_path, category, project_id, warehouse_mount
-                    FROM warehouse.raw_files ORDER BY category ASC, relative_path ASC, file_name ASC;
+                    FROM warehouse.raw_files ORDER BY category ASC, relative_path ASC, file_name ASC LIMIT 5000;
                 """)
                 for r in cur.fetchall():
                     raw_files.append({
@@ -1759,7 +1773,7 @@ def warehouse_files_list():
                 cur.execute("""
                     SELECT file_name, file_path, file_format, file_size_bytes, status, schema_info,
                            last_scanned, relative_path, category, project_id, warehouse_mount
-                    FROM warehouse.raw_files ORDER BY category ASC, relative_path ASC, file_name ASC;
+                    FROM warehouse.raw_files ORDER BY category ASC, relative_path ASC, file_name ASC LIMIT 5000;
                 """)
                 for r in cur.fetchall():
                     files.append({
@@ -1828,7 +1842,7 @@ def warehouse_file_resource(filename):
             with open(safe_path, "wb") as f:
                 f.write(data)
 
-        ducklake_engine.scan_and_sync()
+        ducklake_engine._catalog_changes([safe_path])
         status_code = 201 if is_new else 200
         rel_out = str(safe_path.relative_to(Path(os.path.normpath(os.path.abspath(str(ducklake_engine.warehouse_dir))))))
         return jsonify({
@@ -1955,7 +1969,7 @@ def generate_service_manifest(client_ip: str) -> Dict[str, Any]:
             with conn.cursor() as cur:
                 cur.execute("""
                     SELECT file_name, file_path, file_format, file_size_bytes, status, schema_info, relative_path, warehouse_mount
-                    FROM warehouse.raw_files ORDER BY file_name ASC;
+                    FROM warehouse.raw_files ORDER BY file_name ASC LIMIT 500;
                 """)
                 for r in cur.fetchall():
                     warehouse_files.append({
@@ -2246,6 +2260,12 @@ def generate_service_manifest(client_ip: str) -> Dict[str, Any]:
                 "method": "PUT",
                 "description": "RESTful Upload or Replace raw file in project warehouse.",
                 "curl_example": "curl -X PUT http://<host>:5000/projects/my_app/files/logs/run.log --data-binary @run.log"
+            },
+            {
+                "path": "/projects/<project_id>/files",
+                "method": "POST",
+                "description": "Upload many raw files at once as an uncompressed tar, keeping folders. Returns each file's size and SHA-256.",
+                "curl_example": "tar -cf - logs | curl -X POST http://<host>:5000/projects/my_app/files -H 'Content-Type: application/x-tar' --data-binary @-"
             },
             {
                 "path": "/projects/<project_id>/files/<path:filename>",
@@ -2633,6 +2653,14 @@ def generate_openapi_spec() -> Dict[str, Any]:
                         {"name": "table_name", "in": "path", "required": True, "schema": {"type": "string"}}
                     ],
                     "responses": {"200": {"description": "Rows appended"}}
+                }
+            },
+            "/projects/{project_id}/files": {
+                "post": {
+                    "summary": "Upload many raw files as an uncompressed tar",
+                    "parameters": [{"name": "project_id", "in": "path", "required": True, "schema": {"type": "string"}}],
+                    "requestBody": {"content": {"application/x-tar": {"schema": {"type": "string", "format": "binary"}}}},
+                    "responses": {"200": {"description": "Size and SHA-256 of each stored file, and any rejected names"}}
                 }
             },
             "/projects/{project_id}/files/{filename}": {
