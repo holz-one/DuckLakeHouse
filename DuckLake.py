@@ -29,7 +29,7 @@ import tarfile
 import tempfile
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -106,6 +106,7 @@ _MODULE_CONFIG: Dict[str, Any] = {
         "auto_scan_on_startup": True,
         "auto_create_views": True,
         "max_query_rows": 5000,
+        "max_query_rows_limit": 100_000,
         "data_inlining_row_limit": 10,
         "expire_older_than_days": 30,
     },
@@ -434,9 +435,30 @@ def resolve_safe_path(
         return None
 
 
+def project_folders() -> Dict[str, str]:
+    """Top-level Warehouse folders that belong to one project, as {folder: project_id} (storage.project_folders)."""
+    owners: Dict[str, str] = {}
+    for project_id, folders in ((_MODULE_CONFIG.get("storage") or {}).get("project_folders") or {}).items():
+        for folder in [folders] if isinstance(folders, str) else folders or []:
+            if not folder or "/" in folder or folder.startswith("."):
+                raise ValueError(f"storage.project_folders: '{folder}' must be the name of a top-level Warehouse folder")
+            owners[folder] = _sanitize_ident(project_id, "p")
+    return owners
+
+
+def raw_view_reader(rel_path: Path) -> Optional[str]:
+    """
+    The DuckDB function for a data file that gets an automatic raw_* view. Files in a project's own
+    top-level folder don't: those hold whatever the app stores, such as attachments from strangers.
+    """
+    reader = _RAW_VIEW_READERS.get(rel_path.suffix.lower())
+    return reader if reader and not (len(rel_path.parts) >= 2 and rel_path.parts[0] in project_folders()) else None
+
+
 def parse_warehouse_rel_path(rel_path: Path) -> Tuple[str, str, str]:
     """
     Parses a Bronze warehouse relative path into (warehouse_mount, project_id, category):
+      - Folder/a/file.csv          -> ('default', 'app', 'Folder/a') if storage.project_folders gives Folder to app
       - default/app/file.csv       -> ('default', 'app', 'default/app')
       - cluster/project/file.json  -> ('cluster', 'project', 'cluster/project')
       - usb3/tvshows/ep.csv        -> ('usb3', 'tvshows', 'usb3/tvshows')
@@ -444,6 +466,9 @@ def parse_warehouse_rel_path(rel_path: Path) -> Tuple[str, str, str]:
       - file.csv (1 part)          -> ('default', 'default', 'default/general')
     """
     parts = rel_path.parts
+    owner = project_folders().get(parts[0]) if len(parts) >= 2 else None
+    if owner:
+        return "default", owner, "/".join(parts[:2] if len(parts) >= 3 else parts[:1])
     if len(parts) >= 3:
         mount = _sanitize_ident(parts[0], "wh")
         proj = _sanitize_ident(parts[1], "p")
@@ -649,6 +674,7 @@ _PASSTHROUGH_SQL_RE = re.compile(
 
 
 # Bronze formats that are also exposed as SQL views
+_READ_STATEMENTS = {duckdb.StatementType.SELECT, duckdb.StatementType.EXPLAIN}
 _RAW_VIEW_READERS = {
     ".csv": "read_csv_auto", ".tsv": "read_csv_auto",
     ".json": "read_json_auto", ".jsonl": "read_json_auto",
@@ -689,6 +715,7 @@ class DuckLakeEngine:
         self._conn_epoch: int = 0
         self._thread_local = threading.local()
         self._init_lock = threading.RLock()
+        self._write_lock = threading.Lock()
         self._raw_views: Dict[str, str] = {}
         self._sandbox_paths: Optional[Tuple[List[str], List[str]]] = None
         self.staging_dir = self._init_staging_dir()
@@ -1130,19 +1157,29 @@ class DuckLakeEngine:
 
     def _catalog_changes(self, paths: List[Path]):
         """Catalogs files that were just written. Data files need the full scan, which also creates their SQL views."""
-        if any(p.suffix.lower() in _RAW_VIEW_READERS for p in paths):
+        base = Path(self.warehouse_sources[0]["path"])
+        if any(raw_view_reader(p.relative_to(base) if p.is_relative_to(base) else p) for p in paths):
             self.scan_and_sync()
             return
-        base = Path(self.warehouse_sources[0]["path"])
         self._save_raw_file_entries([self._raw_file_entry(self.warehouse_sources[0]["id"], base, p, []) for p in paths])
 
     # -- Project files -----------------------------------------------------
     def _project_dir(self, project_id: str, mount: str = "default") -> Path:
         return Path(self.warehouse_sources[0]["path"]) / self.sanitize_table_name(mount) / self.sanitize_table_name(project_id)
 
+    def _owned_folder_file(self, project_id: str, filename: str) -> Optional[Path]:
+        """The path of 'Folder/...' when that top-level Warehouse folder belongs to this project."""
+        folder, _, rest = filename.partition("/")
+        if not rest or project_folders().get(folder) != _sanitize_ident(project_id, "p"):
+            return None
+        return resolve_safe_path(Path(self.warehouse_sources[0]["path"]) / folder, rest, allow_mounted_symlinks=True)
+
     def _project_file_path(self, project_id: str, filename: str, mount: str = "default") -> Optional[Path]:
         """Where a project's file belongs, or None if the name is unsafe or would never be catalogued."""
-        path = resolve_safe_path(self._project_dir(project_id, mount), filename, allow_mounted_symlinks=True)
+        if filename.partition("/")[0] in project_folders():
+            path = self._owned_folder_file(project_id, filename)
+        else:
+            path = resolve_safe_path(self._project_dir(project_id, mount), filename, allow_mounted_symlinks=True)
         if not path or len(os.fsencode(path.name)) > 240 or path.name.endswith((".tmp", ".part")):
             return None
         if any(part.startswith(".") for part in Path(filename).parts):
@@ -1151,6 +1188,9 @@ class DuckLakeEngine:
 
     def find_project_file(self, project_id: str, filename: str, mount: str = "default") -> Optional[Path]:
         """Finds a project's file, including in the folder used before projects moved under a mount."""
+        owned = self._owned_folder_file(project_id, filename)
+        if owned and owned.is_file():
+            return owned
         legacy_dir = Path(self.warehouse_sources[0]["path"]) / self.sanitize_table_name(project_id)
         for base in (self._project_dir(project_id, mount), legacy_dir):
             path = resolve_safe_path(base, filename, allow_mounted_symlinks=True)
@@ -1269,7 +1309,7 @@ class DuckLakeEngine:
                     discovered_projects.add(entry[3])
                     discovered_mounts.add(f"{wh['id']}:{mount_name}")
 
-                    reader = _RAW_VIEW_READERS.get(fpath.suffix.lower())
+                    reader = raw_view_reader(Path(entry[5]))
                     if reader:
                         source = f"{reader}({_quote_lit(str(fpath.resolve()))})"
                         try:
@@ -1444,24 +1484,49 @@ class DuckLakeEngine:
     # ==========================================================================
     # Analytical SQL Query Execution
     # ==========================================================================
-    def execute_query(self, sql_query: str, client_ip: str = "127.0.0.1") -> Dict[str, Any]:
-        """Executes analytical SQL on DuckDB across DuckLake catalogs and Bronze raw views."""
+    def execute_query(
+        self,
+        sql_query: str,
+        client_ip: str = "127.0.0.1",
+        params: Optional[List[Any]] = None,
+        project_id: Optional[str] = None,
+        tier: Optional[str] = None,
+        max_rows: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """
+        Executes SQL on DuckDB across DuckLake catalogs and Bronze raw views.
+
+        params are bound to the query's ? placeholders, and are never written to the query history.
+        With project_id, unqualified table names refer to that project's tables.
+        Results are cut at max_rows (max_query_rows unless asked otherwise); `truncated` says if they were.
+        """
         start_time = time.time()
-        max_rows = int(self.config.get("ducklake", {}).get("max_query_rows", 5000))
+        limits = self.config.get("ducklake", {})
+        default_rows = int(limits.get("max_query_rows", 5000))
+        ceiling = max(default_rows, int(limits.get("max_query_rows_limit", 100_000)))
+        max_rows = default_rows if max_rows is None else min(max(1, int(max_rows)), ceiling)
 
         violation = self._validate_sql_storage_isolation(sql_query)
         if violation:
             return {"status": "error", "error": violation, "execution_time_ms": 0.0}
 
         conn = self._get_conn()
+        home = _quote_ident(self._get_ducklake_source(None)["id"])
         try:
-            rel = conn.execute(sql_query)
+            if project_id:
+                schema = self._project_to_schema(project_id)[1]
+                conn.execute(f"USE {_quote_ident(self._get_ducklake_source(tier)['id'])}.{_quote_ident(schema)};")
+            # DuckLake has no unique keys, so two writers merging the same new row at once would both insert it
+            writes = any(s.type not in _READ_STATEMENTS for s in conn.extract_statements(sql_query))
+            with self._write_lock if writes else nullcontext():
+                rel = conn.execute(sql_query, params) if params else conn.execute(sql_query)
             cols = [desc[0] for desc in rel.description] if rel.description else []
             col_types = [str(desc[1]) for desc in rel.description] if rel.description else []
 
-            raw_rows = rel.fetchmany(max_rows)
+            raw_rows = rel.fetchmany(max_rows + 1)
+            truncated = len(raw_rows) > max_rows
             rows = []
-            for r in raw_rows:
+            for r in raw_rows[:max_rows]:
                 formatted_row = []
                 for val in r:
                     if hasattr(val, "isoformat"):
@@ -1497,6 +1562,7 @@ class DuckLakeEngine:
                 "types": col_types,
                 "rows": rows,
                 "row_count": row_count,
+                "truncated": truncated,
                 "execution_time_ms": duration_ms,
             }
         except Exception as e:
@@ -1510,12 +1576,19 @@ class DuckLakeEngine:
                             INSERT INTO warehouse.query_history (query_text, client_ip, execution_time_ms, status, error_message)
                             VALUES (%s, %s, %s, 'error', %s);
                             """,
-                            (sql_query, client_ip, duration_ms, err_text),
+                            # The message can quote the values that were sent
+                            (sql_query, client_ip, duration_ms, type(e).__name__ if params else err_text),
                         )
                         pg_conn.commit()
             except Exception:
                 pass
             return {"status": "error", "error": err_text, "execution_time_ms": duration_ms}
+        finally:
+            if project_id:
+                try:
+                    conn.execute(f"USE {home};")
+                except Exception:
+                    self._thread_local.conn = None  # never reuse a connection left in a project
 
     # ==========================================================================
     # SQL-Only Medallion Ingestion & Promotion (Bronze -> Silver -> Gold)
@@ -1526,6 +1599,8 @@ class DuckLakeEngine:
             candidate = resolve_safe_path(base, filename, allow_mounted_symlinks=True)
             if candidate and candidate.is_file():
                 return candidate
+            if "/" in filename:  # an exact path, which the check above already settled
+                continue
             wh_files, _ = self._walk_warehouse_root(wh)
             for _, fpath in wh_files:
                 if fpath.name == filename or str(fpath.relative_to(base)) == filename:
@@ -2449,6 +2524,7 @@ class DuckLakeEngine:
                         "updated_at": p_row[4].isoformat() if p_row[4] else None,
                         "tables": tables,
                         "raw_files": raw_files,
+                        "folders": sorted(f for f, owner in project_folders().items() if owner == pid),
                         "stats": {
                             "tables_count": len(tables),
                             "raw_files_count": files_count,
@@ -2466,6 +2542,13 @@ class DuckLakeEngine:
         pid, schema_name = self._project_to_schema(project_id)
         if pid == "default":
             return {"status": "error", "error": "The 'default' project cannot be deleted."}, 400
+        owned = [f for f, owner in project_folders().items() if owner == pid]
+        if purge_files and owned:
+            return {
+                "status": "error",
+                "error": f"Project '{pid}' owns the Warehouse folder(s) {', '.join(owned)}. "
+                         "Remove them from storage.project_folders in server.yaml first.",
+            }, 409
 
         try:
             with self.get_pg_connection() as conn:

@@ -63,6 +63,7 @@ class DuckLakeQueryResult:
         self.types: List[str] = data.get("types", [])
         self.rows: List[List[Any]] = data.get("rows", [])
         self.row_count: int = data.get("row_count", len(self.rows))
+        self.truncated: bool = bool(data.get("truncated"))
         self.execution_time_ms: float = data.get("execution_time_ms", 0.0)
         self.error: Optional[str] = data.get("error")
 
@@ -173,12 +174,22 @@ class DuckLakeClient:
     # ==========================================================================
     # 2. Analytical SQL Queries (DuckDB Compute Layer)
     # ==========================================================================
-    def query(self, sql_query: str) -> DuckLakeQueryResult:
+    def query(
+        self,
+        sql_query: str,
+        params: Optional[List[Any]] = None,
+        project_id: Optional[str] = None,
+        max_rows: Optional[int] = None,
+    ) -> DuckLakeQueryResult:
         """
         Executes an analytical SQL query on the DuckDB compute engine.
-        Returns a DuckLakeQueryResult object.
+
+        params fill the query's ? placeholders: always pass values this way rather than inside the SQL.
+        With project_id, unqualified table names refer to that project's tables.
+        Returns a DuckLakeQueryResult object; its `truncated` is True if there were more than max_rows rows.
         """
-        res = self._http_request("POST", "/ducklake/query", json_data={"query": sql_query})
+        body = {"query": sql_query, "params": params, "project_id": project_id, "max_rows": max_rows}
+        res = self._http_request("POST", "/ducklake/query", json_data={k: v for k, v in body.items() if v is not None})
         return DuckLakeQueryResult(res)
 
     def execute(self, sql_query: str) -> DuckLakeQueryResult:

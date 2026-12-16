@@ -30,7 +30,6 @@ import platform
 import secrets
 import shutil
 import subprocess
-import tempfile
 import time
 from functools import wraps
 from pathlib import Path
@@ -1231,32 +1230,70 @@ def project_upload(project_id):
     code = 200 if res.get("status") == "success" else 400
     return jsonify(res), code
 
+class _RequestBody:
+    """The raw request body, offered like an uploaded file so that it goes straight to disk."""
+
+    def __init__(self, start: bytes):
+        self.start = start
+
+    def save(self, dst):
+        with open(dst, "wb") as f:
+            f.write(self.start)
+            shutil.copyfileobj(request.stream, f, 1024 * 1024)
+
+
+def _write_table(table_name, project_id, tier):
+    """Replaces (PUT) or appends to (PATCH) a table with the request's file, raw data or JSON records."""
+    mode = "replace" if request.method == "PUT" else "append"
+    content_type = request.headers.get("Content-Type", "").lower()
+
+    # 1. Multipart form upload
+    if "multipart/form-data" in content_type and "file" in request.files:
+        file_storage = request.files["file"]
+        if not file_storage.filename:
+            return jsonify({"status": "error", "error": "Uploaded file has no filename"}), 400
+        result = ducklake_engine.ingest_file_to_ducklake(file_storage, file_storage.filename, table_name, mode, project_id=project_id, tier=tier)
+
+    # 2. JSON body (array of records or {"records": [...]})
+    elif "application/json" in content_type:
+        body = request.get_json(silent=True)
+        if body is None:
+            return jsonify({"status": "error", "error": "Invalid or missing JSON payload"}), 400
+        records = body
+        if isinstance(body, dict):
+            records = body.get("records") or body.get("data")
+            project_id = project_id or body.get("project_id")
+            tier = (body.get("tier") or tier).strip().lower()
+        if not records or not isinstance(records, list):
+            return jsonify({"status": "error", "error": "JSON payload must be an array of objects or contain a 'records' list"}), 400
+        result = ducklake_engine.insert_records(table_name, records, mode, project_id=project_id, tier=tier)
+
+    # 3. Raw data (CSV, TSV, Parquet, JSON lines)
+    else:
+        start = request.stream.read(4)
+        if not start:
+            return jsonify({"status": "error", "error": "Empty request body for table creation/update"}), 400
+        ext = ".csv"
+        if "parquet" in content_type or start == b"PAR1":
+            ext = ".parquet"
+        elif "tsv" in content_type or "tab-separated" in content_type:
+            ext = ".tsv"
+        elif "json" in content_type:
+            ext = ".json"
+        result = ducklake_engine.ingest_file_to_ducklake(_RequestBody(start), f"{table_name}{ext}", table_name, mode, project_id=project_id, tier=tier)
+
+    if result.get("status") != "success":
+        return jsonify(result), 400
+    return jsonify(result), 201 if request.method == "PUT" else 200
+
+
 @app.route("/projects/<project_id>/tables/<table_name>", methods=["PUT", "PATCH"])
 def project_table_endpoint(project_id, table_name):
-    """RESTful upload/replace (PUT) or append records (PATCH) for a project table."""
+    """Replaces (PUT) or appends to (PATCH) a project table, from a data file or JSON records."""
     tier = (request.args.get("tier") or "silver").lower()
     ducklake_engine.create_project(project_id)
-    if request.method == "PUT":
-        if "file" in request.files:
-            file_storage = request.files["file"]
-            res = ducklake_engine.ingest_file_to_ducklake(file_storage, file_storage.filename, table_name=table_name, mode="replace", project_id=project_id, tier=tier)
-            code = 200 if res.get("status") == "success" else 400
-            return jsonify(res), code
-        else:
-            body = request.get_json(silent=True)
-            if isinstance(body, list):
-                res = ducklake_engine.insert_records(table_name, body, mode="replace", project_id=project_id, tier=tier)
-                code = 200 if res.get("status") == "success" else 400
-                return jsonify(res), code
-            return jsonify({"status": "error", "error": "Provide multipart 'file' or JSON array of records"}), 400
-
-    elif request.method == "PATCH":
-        body = request.get_json(silent=True)
-        if not isinstance(body, list):
-            return jsonify({"status": "error", "error": "Body must be a JSON array of record objects"}), 400
-        res = ducklake_engine.insert_records(table_name, body, mode="append", project_id=project_id, tier=tier)
-        code = 200 if res.get("status") == "success" else 400
-        return jsonify(res), code
+    response, code = _write_table(table_name, project_id, tier)
+    return response, 200 if code == 201 else code
 
 @app.route("/projects/<project_id>/files/<path:filename>", methods=["GET", "HEAD", "PUT", "DELETE"])
 def project_file_endpoint(project_id, filename):
@@ -1429,14 +1466,25 @@ def medallion_sources():
 
 @app.route("/ducklake/query", methods=["POST"])
 def ducklake_query():
-    """Executes analytical SQL query on DuckDB across DuckLake catalogs and Bronze datasets."""
+    """
+    Executes SQL on DuckDB across DuckLake catalogs and Bronze datasets.
+
+    Optional: `params` (a list for the query's ? placeholders), `project_id` and `tier` (where unqualified
+    table names are looked up) and `max_rows`. `truncated` in the answer says whether rows were left out.
+    """
     body = request.get_json(silent=True) or {}
-    sql = body.get("query", "").strip()
+    sql = str(body.get("query") or "").strip()
     if not sql:
         return jsonify({"status": "error", "error": "Query string is required"}), 400
+    params, max_rows = body.get("params"), body.get("max_rows")
+    if params is not None and not isinstance(params, list):
+        return jsonify({"status": "error", "error": "'params' must be a list"}), 400
+    if max_rows is not None and (not isinstance(max_rows, int) or max_rows < 1):
+        return jsonify({"status": "error", "error": "'max_rows' must be a positive number"}), 400
 
-    client_ip = get_client_ip()
-    result = ducklake_engine.execute_query(sql, client_ip)
+    result = ducklake_engine.execute_query(
+        sql, get_client_ip(), params=params, project_id=body.get("project_id"), tier=body.get("tier"), max_rows=max_rows,
+    )
     status_code = 200 if result.get("status") == "success" else 400
     return jsonify(result), status_code
 
@@ -1649,72 +1697,7 @@ def ducklake_table_resource(table_name):
         return jsonify(result), status_code
 
     elif request.method in {"PUT", "PATCH"}:
-        mode = "replace" if request.method == "PUT" else "append"
-        content_type = request.headers.get("Content-Type", "").lower()
-
-        # 1. Multipart Form Upload
-        if "multipart/form-data" in content_type and "file" in request.files:
-            file_storage = request.files["file"]
-            if not file_storage or not file_storage.filename:
-                return jsonify({"status": "error", "error": "Uploaded file has no filename"}), 400
-            result = ducklake_engine.ingest_file_to_ducklake(file_storage, file_storage.filename, table_name, mode, project_id=project_id, tier=tier)
-            status_code = 201 if (request.method == "PUT" and result.get("status") == "success") else (200 if result.get("status") == "success" else 400)
-            return jsonify(result), status_code
-
-        # 2. JSON Body (Array of records or {"records": [...]})
-        elif "application/json" in content_type:
-            body = request.get_json(silent=True)
-            if body is None:
-                return jsonify({"status": "error", "error": "Invalid or missing JSON payload"}), 400
-            if isinstance(body, list):
-                records = body
-            elif isinstance(body, dict):
-                records = body.get("records") or body.get("data")
-                project_id = project_id or body.get("project_id")
-                tier = (body.get("tier") or tier).strip().lower()
-            else:
-                records = None
-
-            if not records or not isinstance(records, list):
-                return jsonify({"status": "error", "error": "JSON payload must be an array of objects or contain a 'records' list"}), 400
-
-            result = ducklake_engine.insert_records(table_name, records, mode, project_id=project_id, tier=tier)
-            status_code = 201 if (request.method == "PUT" and result.get("status") == "success") else (200 if result.get("status") == "success" else 400)
-            return jsonify(result), status_code
-
-        # 3. Raw Data Stream (CSV, TSV, Parquet, JSON lines)
-        else:
-            raw_data = request.get_data()
-            if not raw_data:
-                return jsonify({"status": "error", "error": "Empty request body for table creation/update"}), 400
-
-            ext = ".csv"
-            if "csv" in content_type:
-                ext = ".csv"
-            elif "tsv" in content_type or "tab-separated" in content_type:
-                ext = ".tsv"
-            elif "json" in content_type:
-                ext = ".json"
-            elif "parquet" in content_type or raw_data.startswith(b"PAR1"):
-                ext = ".parquet"
-
-            temp_fd, temp_path = tempfile.mkstemp(prefix="raw_stream_", suffix=ext)
-            try:
-                with os.fdopen(temp_fd, "wb") as f:
-                    f.write(raw_data)
-
-                class MockStorage:
-                    def __init__(self, p):
-                        self.p = p
-                    def save(self, dst):
-                        shutil.copy2(self.p, dst)
-
-                result = ducklake_engine.ingest_file_to_ducklake(MockStorage(temp_path), f"{table_name}{ext}", table_name, mode, project_id=project_id, tier=tier)
-                status_code = 201 if (request.method == "PUT" and result.get("status") == "success") else (200 if result.get("status") == "success" else 400)
-                return jsonify(result), status_code
-            finally:
-                if os.path.exists(temp_path):
-                    os.remove(temp_path)
+        return _write_table(table_name, project_id, tier)
 
     elif request.method == "DELETE":
         result, status_code = ducklake_engine.delete_table(table_name, project_id=project_id, tier=tier)
@@ -2280,7 +2263,13 @@ def generate_service_manifest(client_ip: str) -> Dict[str, Any]:
                 "method": "POST",
                 "content_type": "application/json",
                 "description": "Command: Execute analytical SQL query across DuckLake Parquet tables and warehouse datasets.",
-                "body_example": {"query": "SELECT * FROM cluster_nodes LIMIT 5;"},
+                "body_example": {"query": "SELECT * FROM cluster_nodes WHERE role = ? LIMIT 5;", "params": ["compute"]},
+                "optional_fields": {
+                    "params": "Values for the ? placeholders. They are not written to the query history.",
+                    "project_id": "Project whose tables unqualified names refer to.",
+                    "tier": "silver (default) or gold, used with project_id.",
+                    "max_rows": "Rows to return at most; 'truncated' in the answer says if there were more."
+                },
                 "curl_example": "curl -X POST http://<host>:5000/ducklake/query -H 'Content-Type: application/json' -d '{\"query\":\"SELECT * FROM cluster_nodes LIMIT 5;\"}'"
             },
             {
@@ -2523,7 +2512,13 @@ def generate_openapi_spec() -> Dict[str, Any]:
                             "application/json": {
                                 "schema": {
                                     "type": "object",
-                                    "properties": {"query": {"type": "string"}},
+                                    "properties": {
+                                        "query": {"type": "string"},
+                                        "params": {"type": "array", "items": {}},
+                                        "project_id": {"type": "string"},
+                                        "tier": {"type": "string", "enum": ["silver", "gold"]},
+                                        "max_rows": {"type": "integer", "minimum": 1}
+                                    },
                                     "required": ["query"]
                                 }
                             }
