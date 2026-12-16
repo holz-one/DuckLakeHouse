@@ -154,10 +154,14 @@ def normalize_storage_config(config: Optional[Dict[str, Any]] = None) -> Tuple[L
                 "path": str(item["path"]).rstrip("/") or "/",
                 "tier": "bronze",
                 "read_only": bool(item.get("read_only", False)),
+                "require_mount": bool(item.get("require_mount", False)),
             })
     if not wh_sources:
         wh_dir = str(storage.get("warehouse_dir") or "/srv/Warehouse").rstrip("/") or "/"
-        wh_sources = [{"id": "default", "path": wh_dir, "tier": "bronze", "read_only": False}]
+        wh_sources = [{"id": "default", "path": wh_dir, "tier": "bronze", "read_only": False, "require_mount": False}]
+    for project_id, store in project_stores(cfg).items():
+        if store not in {w["id"] for w in wh_sources}:
+            raise ValueError(f"storage.project_stores: '{project_id}' is set to '{store}', which is not in warehouse_sources")
 
     # 2. Silver & Gold ducklake_sources
     raw_dl = storage.get("ducklake_sources")
@@ -239,6 +243,17 @@ def validate_storage_sources(
     """
     seen_schemas = set()
     seen_ids = set()
+    app_dir = Path(__file__).resolve().parent
+    for i, wh in enumerate(warehouse_sources):
+        if wh["id"] in seen_ids:
+            raise ValueError(f"Duplicate warehouse source id '{wh['id']}'")
+        seen_ids.add(wh["id"])
+        if app_dir.is_relative_to(Path(wh["path"]).resolve()):
+            raise ValueError(f"Warehouse path '{wh['path']}' contains this application, with its configuration and keys")
+        for other in warehouse_sources[i + 1 :]:
+            if _paths_overlap(wh["path"], other["path"]):
+                raise ValueError(f"Warehouse sources '{wh['id']}' and '{other['id']}' overlap ({wh['path']}, {other['path']})")
+
     for dl in ducklake_sources:
         sid = dl["id"]
         ms = dl["meta_schema"]
@@ -433,6 +448,53 @@ def resolve_safe_path(
         return candidate_abs
     except Exception:
         return None
+
+
+class StoreError(ValueError):
+    """A Warehouse store that is unknown, offline or read-only. `status` is the matching HTTP status."""
+
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+def project_stores(config: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
+    """Which Warehouse store gets a project's new files, as {project_id: store id} (storage.project_stores)."""
+    entries = ((config or _MODULE_CONFIG).get("storage") or {}).get("project_stores") or {}
+    return {_sanitize_ident(project_id, "p"): _sanitize_ident(store, "wh") for project_id, store in entries.items()}
+
+
+def _on_system_drive(path: str) -> bool:
+    """Whether a path, or the nearest folder above it that exists, is on the drive mounted at /."""
+    while not os.path.exists(path) and path != os.path.dirname(path):
+        path = os.path.dirname(path)
+    return os.stat(path).st_dev == os.stat("/").st_dev
+
+
+def store_root(store: Dict[str, Any]) -> Path:
+    return Path(os.path.abspath(store["path"]))
+
+
+def store_online(store: Dict[str, Any]) -> bool:
+    """
+    Whether a Warehouse store can be used now. With require_mount, its folder must be on a drive of its
+    own: otherwise the drive isn't mounted, and what is there is only the empty folder it mounts on.
+    """
+    try:
+        return not _is_uri(store["path"]) and os.path.isdir(store["path"]) and not (
+            store.get("require_mount") and _on_system_drive(os.path.abspath(store["path"])))
+    except OSError:
+        return False
+
+
+def create_store_dir(store: Dict[str, Any]):
+    """Creates a store's folder, but never in place of a drive that isn't mounted."""
+    if _is_uri(store["path"]) or os.path.isdir(store["path"]):
+        return
+    if store.get("require_mount") and _on_system_drive(os.path.abspath(store["path"])):
+        logger.warning(f"Warehouse store '{store['id']}' is offline: no drive is mounted for {store['path']}")
+        return
+    os.makedirs(store["path"], exist_ok=True)
 
 
 def project_folders() -> Dict[str, str]:
@@ -695,11 +757,14 @@ class DuckLakeEngine:
         self.warehouse_sources, self.ducklake_sources = normalize_storage_config(config)
         validate_storage_sources(self.warehouse_sources, self.ducklake_sources)
 
-        self.warehouse_dir = Path(self.warehouse_sources[0]["path"])
-        self.warehouse_dir.mkdir(parents=True, exist_ok=True)
-        for wh in self.warehouse_sources:
-            if not _is_uri(wh["path"]):
-                Path(wh["path"]).mkdir(parents=True, exist_ok=True)
+        self.warehouse_dir = Path(self.warehouse_sources[0]["path"])  # the default store
+        for i, wh in enumerate(self.warehouse_sources):
+            try:
+                create_store_dir(wh)
+            except OSError as e:
+                if i == 0:
+                    raise
+                logger.warning(f"Warehouse store '{wh['id']}' is offline: {e}")
 
         default_silver = next((d for d in self.ducklake_sources if d.get("default")), self.ducklake_sources[0])
         gold_src = next((d for d in self.ducklake_sources if d["tier"] == "gold"), None)
@@ -964,6 +1029,7 @@ class DuckLakeEngine:
     def _apply_pragmas(self):
         self.warehouse_sources, self.ducklake_sources = normalize_storage_config(self.config)
         validate_storage_sources(self.warehouse_sources, self.ducklake_sources)
+        self.warehouse_dir = Path(self.warehouse_sources[0]["path"])
         self._reset_thread_connections()
 
     def _ensure_project_schema(self, conn: duckdb.DuckDBPyConnection, catalog_id: str, schema_name: str):
@@ -1062,11 +1128,50 @@ class DuckLakeEngine:
     # ==========================================================================
     # Bronze Warehouse Scanning & DuckLake Catalog Sync
     # ==========================================================================
+    def _stores(self, store_id: Optional[str] = None, project_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """The stores to look in: the named one, or all of them with the project's own store first."""
+        if store_id:
+            found = [w for w in self.warehouse_sources if w["id"] == _sanitize_ident(store_id, "wh")]
+            if not found:
+                names = ", ".join(w["id"] for w in self.warehouse_sources)
+                raise StoreError(f"Unknown Warehouse store '{store_id}'. Stores: {names}")
+            return found
+        preferred = project_stores(self.config).get(_sanitize_ident(project_id, "p")) if project_id else None
+        return sorted(self.warehouse_sources, key=lambda w: w["id"] != preferred)
+
+    def _store_of(self, path: Path) -> Dict[str, Any]:
+        return next(w for w in self.warehouse_sources if path.is_relative_to(store_root(w)))
+
+    @staticmethod
+    def _check_writable(store: Dict[str, Any]) -> Dict[str, Any]:
+        if store["read_only"]:
+            raise StoreError(f"Warehouse store '{store['id']}' is read-only", 403)
+        if not store_online(store):
+            raise StoreError(f"Warehouse store '{store['id']}' is offline. Is its drive mounted at {store['path']}?", 503)
+        return store
+
+    def _write_path(self, locate, store_id: Optional[str] = None, project_id: Optional[str] = None) -> Optional[Path]:
+        """
+        Where to write a file, given locate(store) -> its path in a store, or None if the name is unsafe.
+        Without store_id, a file that already exists is replaced where it is, so there is never a second copy.
+        """
+        stores = self._stores(store_id, project_id)
+        paths = [(w, locate(w)) for w in stores]
+        if not paths[0][1]:
+            return None
+        store, path = next(((w, p) for w, p in paths if p and store_online(w) and p.is_file()), paths[0])
+        self._check_writable(store)
+        return path
+
+    def warehouse_write_path(self, filename: str, store: Optional[str] = None, project_id: Optional[str] = None) -> Optional[Path]:
+        """Where to write a file given its path within a store."""
+        return self._write_path(lambda w: resolve_safe_path(store_root(w), filename), store, project_id)
+
     def _walk_warehouse_root(self, wh_source: Dict[str, Any]) -> Tuple[List[Tuple[Path, Path]], int]:
         """Cycle-safe recursive walk across a Bronze root including mounted/symlinked subdirs."""
-        base_path = Path(wh_source["path"])
+        base_path = store_root(wh_source)
         results: List[Tuple[Path, Path]] = []
-        if not base_path.exists():
+        if not store_online(wh_source):
             return results, 0
 
         visited_dirs = set()
@@ -1157,46 +1262,60 @@ class DuckLakeEngine:
 
     def _catalog_changes(self, paths: List[Path]):
         """Catalogs files that were just written. Data files need the full scan, which also creates their SQL views."""
-        base = Path(self.warehouse_sources[0]["path"])
-        if any(raw_view_reader(p.relative_to(base) if p.is_relative_to(base) else p) for p in paths):
+        placed = [(self._store_of(p), p) for p in paths]
+        if any(raw_view_reader(p.relative_to(store_root(w))) for w, p in placed):
             self.scan_and_sync()
             return
-        self._save_raw_file_entries([self._raw_file_entry(self.warehouse_sources[0]["id"], base, p, []) for p in paths])
+        self._save_raw_file_entries([self._raw_file_entry(w["id"], store_root(w), p, []) for w, p in placed])
 
     # -- Project files -----------------------------------------------------
-    def _project_dir(self, project_id: str, mount: str = "default") -> Path:
-        return Path(self.warehouse_sources[0]["path"]) / self.sanitize_table_name(mount) / self.sanitize_table_name(project_id)
+    def _project_dir(self, store: Dict[str, Any], project_id: str, mount: str = "default") -> Path:
+        return store_root(store) / self.sanitize_table_name(mount) / self.sanitize_table_name(project_id)
 
-    def _owned_folder_file(self, project_id: str, filename: str) -> Optional[Path]:
+    @staticmethod
+    def _owned_folder_file(store: Dict[str, Any], project_id: str, filename: str) -> Optional[Path]:
         """The path of 'Folder/...' when that top-level Warehouse folder belongs to this project."""
         folder, _, rest = filename.partition("/")
         if not rest or project_folders().get(folder) != _sanitize_ident(project_id, "p"):
             return None
-        return resolve_safe_path(Path(self.warehouse_sources[0]["path"]) / folder, rest, allow_mounted_symlinks=True)
+        return resolve_safe_path(store_root(store) / folder, rest, allow_mounted_symlinks=True)
 
-    def _project_file_path(self, project_id: str, filename: str, mount: str = "default") -> Optional[Path]:
-        """Where a project's file belongs, or None if the name is unsafe or would never be catalogued."""
+    def _project_file_path(self, store: Dict[str, Any], project_id: str, filename: str, mount: str = "default") -> Optional[Path]:
+        """Where a project's file belongs in a store, or None if the name is unsafe or would never be catalogued."""
         if filename.partition("/")[0] in project_folders():
-            path = self._owned_folder_file(project_id, filename)
+            path = self._owned_folder_file(store, project_id, filename)
         else:
-            path = resolve_safe_path(self._project_dir(project_id, mount), filename, allow_mounted_symlinks=True)
+            path = resolve_safe_path(self._project_dir(store, project_id, mount), filename, allow_mounted_symlinks=True)
         if not path or len(os.fsencode(path.name)) > 240 or path.name.endswith((".tmp", ".part")):
             return None
         if any(part.startswith(".") for part in Path(filename).parts):
             return None
         return path
 
-    def find_project_file(self, project_id: str, filename: str, mount: str = "default") -> Optional[Path]:
+    def _project_write_path(self, project_id: str, filename: str, mount: str, store: Optional[str]) -> Optional[Path]:
+        return self._write_path(lambda w: self._project_file_path(w, project_id, filename, mount), store, project_id)
+
+    def find_project_file(
+        self, project_id: str, filename: str, mount: str = "default", store: Optional[str] = None
+    ) -> Optional[Path]:
         """Finds a project's file, including in the folder used before projects moved under a mount."""
-        owned = self._owned_folder_file(project_id, filename)
-        if owned and owned.is_file():
-            return owned
-        legacy_dir = Path(self.warehouse_sources[0]["path"]) / self.sanitize_table_name(project_id)
-        for base in (self._project_dir(project_id, mount), legacy_dir):
-            path = resolve_safe_path(base, filename, allow_mounted_symlinks=True)
-            if path and path.is_file():
-                return path
+        for wh in self._stores(store, project_id):
+            if not store_online(wh):
+                continue
+            legacy_dir = store_root(wh) / self.sanitize_table_name(project_id)
+            candidates = [self._owned_folder_file(wh, project_id, filename)]
+            for base in (self._project_dir(wh, project_id, mount), legacy_dir):
+                candidates.append(resolve_safe_path(base, filename, allow_mounted_symlinks=True))
+            for path in candidates:
+                if path and path.is_file():
+                    return path
         return None
+
+    def not_found(self, filename: str, store: Optional[str] = None) -> str:
+        """The message for a missing file, which says so if it may be on a drive that isn't mounted."""
+        offline = [w["id"] for w in self._stores(store) if not store_online(w)]
+        hint = f". It may be in a store that is offline: {', '.join(offline)}" if offline else ""
+        return f"File '{filename}' not found in Warehouse{hint}"
 
     @staticmethod
     def _write_stream(stream, path: Path) -> Tuple[int, str]:
@@ -1217,9 +1336,9 @@ class DuckLakeEngine:
             raise
         return size, digest.hexdigest()
 
-    def save_project_file(self, project_id: str, filename: str, stream, mount: str = "default") -> Dict[str, Any]:
+    def save_project_file(self, project_id: str, filename: str, stream, mount: str = "default", store: Optional[str] = None) -> Dict[str, Any]:
         """Stores one file at exactly this path inside a project, keeping its subfolders."""
-        path = self._project_file_path(project_id, filename, mount)
+        path = self._project_write_path(project_id, filename, mount, store)
         if not path:
             return {"status": "error", "error": "Invalid filename or path traversal detected"}
         size, sha256 = self._write_stream(stream, path)
@@ -1229,15 +1348,17 @@ class DuckLakeEngine:
             "file_name": path.name,
             "warehouse_mount": mount,
             "project_id": project_id,
-            "relative_path": str(path.relative_to(Path(self.warehouse_sources[0]["path"]))),
+            "store": self._store_of(path)["id"],
+            "relative_path": str(path.relative_to(store_root(self._store_of(path)))),
             "file_path": str(path),
             "file_size_bytes": size,
             "sha256": sha256,
             "format": path.suffix.lower().lstrip("."),
         }
 
-    def save_project_archive(self, project_id: str, stream, mount: str = "default") -> Dict[str, Any]:
+    def save_project_archive(self, project_id: str, stream, mount: str = "default", store: Optional[str] = None) -> Dict[str, Any]:
         """Stores every file of an uncompressed tar stream in a project. Only regular files are accepted."""
+        self._check_writable(self._stores(store, project_id)[0])  # before reading what may be a large upload
         saved: Dict[str, Dict[str, Any]] = {}
         errors: Dict[str, str] = {}
         paths: List[Path] = []
@@ -1246,7 +1367,11 @@ class DuckLakeEngine:
                 for member in tar:
                     if member.isdir():
                         continue
-                    path = self._project_file_path(project_id, member.name, mount) if member.isreg() else None
+                    try:
+                        path = self._project_write_path(project_id, member.name, mount, store) if member.isreg() else None
+                    except StoreError as e:
+                        errors[member.name] = str(e)
+                        continue
                     if not path:
                         errors[member.name] = "Invalid name or not a regular file"
                         continue
@@ -1297,7 +1422,12 @@ class DuckLakeEngine:
         raw_stem_counts: Dict[str, int] = {}
 
         entries: List[Tuple] = []
+        offline = [wh["id"] for wh in self.warehouse_sources if not store_online(wh)]
         for wh in self.warehouse_sources:
+            if wh["id"] in offline:
+                stats["errors"].append(f"Warehouse store '{wh['id']}' is offline ({wh['path']}); its catalog entries are kept")
+                continue
+            view_prefix = "raw" if wh is self.warehouse_sources[0] else f"raw_{wh['id']}"
             wh_files, _ = self._walk_warehouse_root(wh)
             for base_path, fpath in wh_files:
                 try:
@@ -1317,7 +1447,7 @@ class DuckLakeEngine:
                             schema_info.extend({"name": r[0], "type": r[1]} for r in d_schema)
                             stem_id = _sanitize_ident(fpath.stem, "raw")
                             raw_stem_counts[stem_id] = raw_stem_counts.get(stem_id, 0) + 1
-                            new_raw_views[f"raw_{mount_name}_{stem_id}"] = source
+                            new_raw_views[f"{view_prefix}_{mount_name}_{stem_id}"] = source
                             if raw_stem_counts[stem_id] == 1:
                                 new_raw_views[f"raw_{stem_id}"] = source
                         except Exception:
@@ -1346,10 +1476,8 @@ class DuckLakeEngine:
                                 """,
                                 (pid, pid, f"Project partition for {pid}"),
                             )
-                    cur.execute("SELECT file_path FROM warehouse.raw_files;")
-                    db_paths = [r[0] for r in cur.fetchall()]
-                    # Checked on disk too: a file may have been uploaded since the walk above
-                    deleted_paths = [p for p in db_paths if p not in existing_wh_paths and not os.path.exists(p)]
+                    cur.execute("SELECT file_path, source_id FROM warehouse.raw_files;")
+                    deleted_paths = self._gone_files(cur.fetchall(), existing_wh_paths, offline)
                     if deleted_paths:
                         cur.execute("DELETE FROM warehouse.raw_files WHERE file_path = ANY(%s);", (deleted_paths,))
                     pg_conn.commit()
@@ -1367,6 +1495,16 @@ class DuckLakeEngine:
         stats["warehouse_mounts"] = sorted(discovered_mounts)
         stats["projects"] = len(discovered_projects)
         return stats
+
+    def _gone_files(self, rows: List[Tuple[str, str]], seen: set, offline: List[str]) -> List[str]:
+        """
+        Catalog entries to remove after a scan, from (path, store) rows: deleted files, and files of stores
+        that are no longer configured. Those of an offline store are kept, as its drive may come back.
+        """
+        configured = {w["id"] for w in self.warehouse_sources}
+        # Checked on disk too: a file may have been uploaded since the walk
+        return [p for p, store in rows if p not in seen and store not in offline
+                and (store not in configured or not os.path.exists(p))]
 
     def list_ducklake_tables(self, tier: Optional[str] = None, project_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """Queries registered tables directly from attached DuckLake catalogs (Silver & Gold)."""
@@ -1446,11 +1584,24 @@ class DuckLakeEngine:
 
     def list_sources(self) -> Dict[str, Any]:
         """Returns configured Bronze warehouse sources (with discovered mounts) and Silver/Gold DuckLake sources."""
+        counts: Dict[str, Tuple[int, int]] = {}
+        try:
+            with self.get_pg_connection() as conn, conn.cursor() as cur:
+                cur.execute("SELECT source_id, count(*), COALESCE(sum(file_size_bytes), 0) FROM warehouse.raw_files GROUP BY source_id;")
+                counts = {r[0]: (int(r[1]), int(r[2])) for r in cur.fetchall()}
+        except Exception as e:
+            logger.debug(f"Failed to count files per Warehouse store: {e}")
         wh_out = []
         for wh in self.warehouse_sources:
+            online = store_online(wh)
+            files, size = counts.get(wh["id"], (0, 0))
+            info = {"online": online, "default": wh is self.warehouse_sources[0], "file_count": files, "file_size_bytes": size}
+            if online:
+                disk = shutil.disk_usage(wh["path"])
+                info.update(disk_total_bytes=disk.total, disk_free_bytes=disk.free)
             mounts = []
             wp = Path(wh["path"])
-            if wp.is_dir():
+            if online:
                 try:
                     for child in sorted(wp.iterdir()):
                         if child.is_dir() and not child.name.startswith("."):
@@ -1462,7 +1613,7 @@ class DuckLakeEngine:
                             })
                 except OSError:
                     pass
-            wh_out.append({**wh, "mounts": mounts})
+            wh_out.append({**wh, **info, "mounts": mounts})
 
         dl_out = []
         for dl in self.ducklake_sources:
@@ -1593,18 +1744,18 @@ class DuckLakeEngine:
     # ==========================================================================
     # SQL-Only Medallion Ingestion & Promotion (Bronze -> Silver -> Gold)
     # ==========================================================================
-    def _find_warehouse_file(self, filename: str) -> Optional[Path]:
-        for wh in self.warehouse_sources:
-            base = Path(wh["path"])
-            candidate = resolve_safe_path(base, filename, allow_mounted_symlinks=True)
+    def _find_warehouse_file(self, filename: str, store: Optional[str] = None) -> Optional[Path]:
+        """Finds a file by its exact path in a store or, for a plain name, anywhere in the Warehouse."""
+        stores = [w for w in self._stores(store) if store_online(w)]
+        for wh in stores:
+            candidate = resolve_safe_path(store_root(wh), filename, allow_mounted_symlinks=True)
             if candidate and candidate.is_file():
                 return candidate
-            if "/" in filename:  # an exact path, which the check above already settled
-                continue
-            wh_files, _ = self._walk_warehouse_root(wh)
-            for _, fpath in wh_files:
-                if fpath.name == filename or str(fpath.relative_to(base)) == filename:
-                    return fpath
+        if "/" not in filename:
+            for wh in stores:
+                for _, fpath in self._walk_warehouse_root(wh)[0]:
+                    if fpath.name == filename:
+                        return fpath
         return None
 
     def convert_raw_to_parquet(
@@ -1613,25 +1764,19 @@ class DuckLakeEngine:
         target_table: Optional[str] = None,
         project_id: Optional[str] = None,
         tier: str = "silver",
+        store: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Bronze -> Silver/Gold ingestion: reads a raw file from a Bronze warehouse
         source and loads it into the attached DuckLake catalog strictly via DuckDB SQL.
         """
-        source_path = self._find_warehouse_file(raw_filename)
+        source_path = self._find_warehouse_file(raw_filename, store)
         if not source_path:
-            return {"status": "error", "error": f"File {raw_filename} not found in Bronze warehouse sources"}
+            return {"status": "error", "error": self.not_found(raw_filename, store)}
 
         dl = self._get_ducklake_source(tier)
         if not project_id:
-            for wh in self.warehouse_sources:
-                try:
-                    rel = source_path.relative_to(Path(wh["path"]))
-                    _, parsed_proj, _ = parse_warehouse_rel_path(rel)
-                    project_id = parsed_proj
-                    break
-                except ValueError:
-                    continue
+            _, project_id, _ = parse_warehouse_rel_path(source_path.relative_to(store_root(self._store_of(source_path))))
 
         pid, schema_name = self._project_to_schema(project_id)
         table_name = self.sanitize_table_name(target_table or source_path.stem)
@@ -1966,8 +2111,9 @@ class DuckLakeEngine:
         overwrite: bool = True,
         project_id: Optional[str] = None,
         warehouse_mount: str = "default",
+        store: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Saves a raw Bronze file into /srv/Warehouse/<mount>/<project>/<filename>."""
+        """Saves a raw Bronze file as <mount>/<project>/<filename> in a Warehouse store."""
         sec_filename = secure_filename(filename)
         if not sec_filename:
             return {"status": "error", "error": "Invalid filename"}
@@ -1982,7 +2128,7 @@ class DuckLakeEngine:
         elif not clean_sub:
             clean_sub = f"{self.sanitize_table_name(warehouse_mount)}/general"
 
-        safe_path = resolve_safe_path(self.warehouse_dir, str(Path(clean_sub) / sec_filename), allow_mounted_symlinks=True)
+        safe_path = self.warehouse_write_path(str(Path(clean_sub) / sec_filename), store, project_id)
         if not safe_path:
             return {"status": "error", "error": "Path traversal detected or invalid destination"}
 
@@ -1993,22 +2139,24 @@ class DuckLakeEngine:
         file_storage.save(str(safe_path))
         self._catalog_changes([safe_path])
 
-        rel = safe_path.relative_to(Path(os.path.normpath(os.path.abspath(str(self.warehouse_dir)))))
+        wh = self._store_of(safe_path)
+        rel = safe_path.relative_to(store_root(wh))
         mount, pid, _ = parse_warehouse_rel_path(rel)
         return {
             "status": "success",
             "file_name": sec_filename,
             "warehouse_mount": mount,
             "project_id": pid,
+            "store": wh["id"],
             "relative_path": str(rel),
             "file_path": str(safe_path),
             "file_size_bytes": safe_path.stat().st_size,
             "format": safe_path.suffix.lower().lstrip("."),
         }
 
-    def write_warehouse_text(self, filename: str, content: str, mode: str = "overwrite") -> Dict[str, Any]:
-        """Writes or appends raw text / JSON / CSV content into Bronze /srv/Warehouse."""
-        safe_path = resolve_safe_path(self.warehouse_dir, filename, allow_mounted_symlinks=True)
+    def write_warehouse_text(self, filename: str, content: str, mode: str = "overwrite", store: Optional[str] = None) -> Dict[str, Any]:
+        """Writes or appends raw text / JSON / CSV content into a Warehouse store."""
+        safe_path = self.warehouse_write_path(filename, store)
         if not safe_path:
             return {"status": "error", "error": "Path traversal detected or invalid filename"}
 
@@ -2018,10 +2166,12 @@ class DuckLakeEngine:
             f.write(content)
 
         self._catalog_changes([safe_path])
-        rel = safe_path.relative_to(Path(os.path.normpath(os.path.abspath(str(self.warehouse_dir)))))
+        wh = self._store_of(safe_path)
+        rel = safe_path.relative_to(store_root(wh))
         return {
             "status": "success",
             "file_name": safe_path.name,
+            "store": wh["id"],
             "relative_path": str(rel),
             "file_path": str(safe_path),
             "bytes_written": len(content.encode("utf-8")),
@@ -2143,23 +2293,20 @@ class DuckLakeEngine:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
 
-    def read_warehouse_preview(self, filename: str, max_lines: int = 100) -> Dict[str, Any]:
+    def read_warehouse_preview(self, filename: str, max_lines: int = 100, store: Optional[str] = None) -> Dict[str, Any]:
         """Reads a preview or structured view of a raw Bronze warehouse file."""
-        safe_path = self._find_warehouse_file(filename)
-        if not safe_path or not safe_path.is_file():
-            return {"status": "error", "error": f"File '{filename}' not found in Warehouse"}
+        safe_path = self._find_warehouse_file(filename, store)
+        if not safe_path:
+            return {"status": "error", "error": self.not_found(filename, store)}
+        return self.preview_file(safe_path, max_lines)
 
+    def preview_file(self, safe_path: Path, max_lines: int = 100) -> Dict[str, Any]:
         ext = safe_path.suffix.lower()
         file_size = safe_path.stat().st_size
         max_lines = min(max(1, max_lines), 1000)
 
-        rel_str = safe_path.name
-        for wh in self.warehouse_sources:
-            try:
-                rel_str = str(safe_path.relative_to(Path(os.path.normpath(os.path.abspath(wh["path"])))))
-                break
-            except ValueError:
-                continue
+        wh = self._store_of(safe_path)
+        rel_str = str(safe_path.relative_to(store_root(wh)))
 
         text_exts = {
             ".csv", ".tsv", ".json", ".jsonl", ".txt", ".log", ".xml", ".yaml",
@@ -2178,6 +2325,7 @@ class DuckLakeEngine:
                 return {
                     "status": "success",
                     "file_name": safe_path.name,
+                    "store": wh["id"],
                     "relative_path": rel_str,
                     "file_size_bytes": file_size,
                     "format": ext.lstrip(".") or "text",
@@ -2191,6 +2339,7 @@ class DuckLakeEngine:
         return {
             "status": "success",
             "file_name": safe_path.name,
+            "store": wh["id"],
             "relative_path": rel_str,
             "file_size_bytes": file_size,
             "format": ext.lstrip("."),
@@ -2207,25 +2356,26 @@ class DuckLakeEngine:
                     cur.execute(
                         """
                         SELECT
-                            COALESCE(category, 'default/general') AS cat_name,
+                            COALESCE(category, 'default/general') AS cat_name, source_id,
                             count(*) AS file_count,
                             COALESCE(sum(file_size_bytes), 0) AS total_bytes,
                             array_agg(DISTINCT file_format) FILTER (WHERE file_format IS NOT NULL) AS formats
                         FROM warehouse.raw_files
-                        GROUP BY category
-                        ORDER BY cat_name ASC;
+                        GROUP BY category, source_id
+                        ORDER BY cat_name ASC, source_id ASC;
                         """
                     )
-                    for r in cur.fetchall():
-                        cat_name = r[0]
+                    roots = {w["id"]: w["path"] for w in self.warehouse_sources}
+                    for cat_name, store, *r in cur.fetchall():
                         dir_path = "" if cat_name == "default/general" else cat_name
                         categories.append({
                             "category": cat_name,
-                            "directory": f"{self.warehouse_dir}/{dir_path}".rstrip("/"),
+                            "store": store,
+                            "directory": f"{roots.get(store, self.warehouse_dir)}/{dir_path}".rstrip("/"),
                             "relative_directory": dir_path or ".",
-                            "file_count": int(r[1] or 0),
-                            "total_size_bytes": int(r[2] or 0),
-                            "formats": [f for f in (r[3] or []) if f],
+                            "file_count": int(r[0] or 0),
+                            "total_size_bytes": int(r[1] or 0),
+                            "formats": [f for f in (r[2] or []) if f],
                         })
         except Exception as e:
             logger.debug(f"Failed to fetch warehouse categories: {e}")
@@ -2238,6 +2388,7 @@ class DuckLakeEngine:
         format_filter: Optional[str] = None,
         limit: int = 200,
         offset: int = 0,
+        store: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Performs recursive search across all Bronze raw warehouse files."""
         conditions = []
@@ -2254,6 +2405,10 @@ class DuckLakeEngine:
             conditions.append("LOWER(file_format) = %s")
             params.append(format_filter.strip().lstrip(".").lower())
 
+        if store and store.lower() != "all":
+            conditions.append("source_id = %s")
+            params.append(_sanitize_ident(store, "wh"))
+
         where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         limit = min(max(1, limit), 1000)
         offset = max(0, offset)
@@ -2268,7 +2423,7 @@ class DuckLakeEngine:
                     cur.execute(
                         f"""
                         SELECT file_name, relative_path, category, project_id, warehouse_mount,
-                               file_format, file_size_bytes, status, schema_info, last_scanned, file_path
+                               file_format, file_size_bytes, status, schema_info, last_scanned, file_path, source_id
                         FROM warehouse.raw_files
                         {where_clause}
                         ORDER BY category ASC, relative_path ASC, file_name ASC
@@ -2289,6 +2444,7 @@ class DuckLakeEngine:
                             "schema": r[8] if isinstance(r[8], list) else (json.loads(r[8]) if r[8] else []),
                             "last_scanned": r[9].isoformat() if r[9] else None,
                             "file_path": r[10],
+                            "store": r[11] or "default",
                         })
         except Exception as e:
             logger.error(f"Failed to search warehouse files: {e}")
@@ -2342,16 +2498,21 @@ class DuckLakeEngine:
             logger.error(f"Failed to drop table {fq_table}: {e}")
             return {"status": "error", "error": str(e)}, 500
 
-    def delete_warehouse_file(self, filename: str) -> Tuple[Dict[str, Any], int]:
-        """Deletes a raw Bronze file from /srv/Warehouse and removes it from warehouse.raw_files."""
-        return self._delete_bronze_file(self._find_warehouse_file(filename), filename)
+    def delete_warehouse_file(self, filename: str, store: Optional[str] = None) -> Tuple[Dict[str, Any], int]:
+        """Deletes a raw Bronze file from the Warehouse and removes it from warehouse.raw_files."""
+        return self._delete_bronze_file(self._find_warehouse_file(filename, store), filename, store)
 
-    def delete_project_file(self, project_id: str, filename: str, mount: str = "default") -> Tuple[Dict[str, Any], int]:
-        return self._delete_bronze_file(self.find_project_file(project_id, filename, mount), filename)
+    def delete_project_file(
+        self, project_id: str, filename: str, mount: str = "default", store: Optional[str] = None
+    ) -> Tuple[Dict[str, Any], int]:
+        return self._delete_bronze_file(self.find_project_file(project_id, filename, mount, store), filename, store)
 
-    def _delete_bronze_file(self, safe_path: Optional[Path], filename: str) -> Tuple[Dict[str, Any], int]:
+    def _delete_bronze_file(
+        self, safe_path: Optional[Path], filename: str, store: Optional[str] = None
+    ) -> Tuple[Dict[str, Any], int]:
         if not safe_path or not safe_path.is_file():
-            return {"status": "error", "error": f"File '{filename}' not found in Warehouse"}, 404
+            return {"status": "error", "error": self.not_found(filename, store)}, 404
+        self._check_writable(self._store_of(safe_path))
         try:
             full_str = str(safe_path)
             os.remove(safe_path)
@@ -2417,7 +2578,7 @@ class DuckLakeEngine:
                             "total_bytes": parquet_b + wh_b,
                             "silver_dir": f"{self.silver_dir}/{schema_dir}",
                             "gold_dir": f"{self.gold_dir}/{schema_dir}",
-                            "warehouse_dir": f"{self.warehouse_dir}/default/{pid}",
+                            "warehouse_dir": str(self._project_dir(self._stores(None, pid)[0], pid)),
                         })
         except Exception as e:
             logger.debug(f"Failed to list projects from PG: {e}")
@@ -2437,7 +2598,9 @@ class DuckLakeEngine:
             self._ensure_project_schema(conn, dl["id"], schema_name)
 
         if pid != "default":
-            (self.warehouse_dir / "default" / pid).mkdir(parents=True, exist_ok=True)
+            store = self._stores(None, pid)[0]
+            if store_online(store) and not store["read_only"]:
+                self._project_dir(store, pid).mkdir(parents=True, exist_ok=True)
 
         try:
             with self.get_pg_connection() as pg_conn:
@@ -2465,7 +2628,7 @@ class DuckLakeEngine:
             "description": description,
             "silver_dir": f"{self.silver_dir}/{schema_name}",
             "gold_dir": f"{self.gold_dir}/{schema_name}",
-            "warehouse_dir": f"{self.warehouse_dir}/default/{pid}",
+            "warehouse_dir": str(self._project_dir(self._stores(None, pid)[0], pid)),
         }
 
     def get_project(self, project_id: str, files_limit: Optional[int] = None) -> Optional[Dict[str, Any]]:
@@ -2490,7 +2653,7 @@ class DuckLakeEngine:
                     cur.execute(
                         """
                         SELECT file_name, file_format, file_size_bytes, file_path, last_scanned,
-                               relative_path, category, warehouse_mount
+                               relative_path, category, warehouse_mount, source_id
                         FROM warehouse.raw_files WHERE project_id = %s ORDER BY relative_path ASC, file_name ASC
                         LIMIT %s;
                         """,
@@ -2506,6 +2669,7 @@ class DuckLakeEngine:
                             "relative_path": r[5] or r[0],
                             "category": r[6] or "default/general",
                             "warehouse_mount": r[7] or "default",
+                            "store": r[8] or "default",
                         }
                         for r in cur.fetchall()
                     ]
@@ -2550,9 +2714,22 @@ class DuckLakeEngine:
                          "Remove them from storage.project_folders in server.yaml first.",
             }, 409
 
+        kept = [w["id"] for w in self.warehouse_sources if w["read_only"] or not store_online(w)] if purge_files else []
+
         try:
             with self.get_pg_connection() as conn:
                 with conn.cursor() as cur:
+                    if kept:
+                        cur.execute(
+                            "SELECT DISTINCT source_id FROM warehouse.raw_files WHERE project_id = %s AND source_id = ANY(%s);",
+                            (pid, kept),
+                        )
+                        if blocked := [r[0] for r in cur.fetchall()]:
+                            return {
+                                "status": "error",
+                                "error": f"Project '{pid}' has files in Warehouse store(s) that are offline or read-only: "
+                                         f"{', '.join(blocked)}. Nothing was deleted.",
+                            }, 409
                     cur.execute("DELETE FROM warehouse.projects WHERE project_id = %s;", (pid,))
                     if purge_files:
                         cur.execute("DELETE FROM warehouse.raw_files WHERE project_id = %s;", (pid,))
@@ -2564,9 +2741,9 @@ class DuckLakeEngine:
                 duck_conn = self._get_conn()
                 for dl in self.ducklake_sources:
                     duck_conn.execute(f"DROP SCHEMA IF EXISTS {_quote_ident(dl['id'])}.{_quote_ident(schema_name)} CASCADE;")
-                proj_wh = self.warehouse_dir / "default" / pid
-                if proj_wh.exists() and proj_wh.is_dir():
-                    shutil.rmtree(proj_wh, ignore_errors=True)
+                for store in self.warehouse_sources:
+                    if store["id"] not in kept:
+                        shutil.rmtree(self._project_dir(store, pid), ignore_errors=True)
                 self.scan_and_sync()
 
             return {"status": "success", "message": f"Project '{pid}' deleted", "purged": purge_files}, 200

@@ -489,16 +489,27 @@
         <div id="warehouse-tab" class="tab-content">
             <div class="panel">
                 <div class="panel-header">
-                    <h2>📦 Warehouse Storage (/srv/Warehouse)</h2>
+                    <h2>📦 Warehouse Storage</h2>
                     <div class="btn-group">
                         <button class="btn" onclick="rescanStorage()">🔄 Rescan Storage & Sync Metadata</button>
                     </div>
                 </div>
 
+                <!-- Warehouse Stores Section -->
+                <h3 style="font-size: 0.95rem; color: var(--accent-purple); margin: 8px 0;">💽 Warehouse Stores</h3>
+                <div class="table-responsive" style="margin-bottom: 24px;">
+                    <table class="data-table">
+                        <thead><tr><th>Store</th><th>Folder</th><th>State</th><th>Files</th><th>Total Size</th><th>Free Space</th></tr></thead>
+                        <tbody id="warehouseStoresBody">
+                            <tr><td colspan="6" style="color:#8b949e;">Loading warehouse stores...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+
                 <!-- Warehouse Categories Section -->
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 8px; margin-bottom: 8px;">
                     <h3 style="font-size: 0.95rem; color: var(--accent-purple); margin: 0;">
-                        📁 Warehouse Categories (/srv/Warehouse)
+                        📁 Warehouse Categories
                     </h3>
                     <span id="categoriesSummaryBadge" class="badge badge-purple" style="font-size: 0.75rem;">Loading categories...</span>
                 </div>
@@ -523,10 +534,13 @@
                 <!-- Raw Warehouse Files Section with Recursive Search & Filters -->
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; flex-wrap: wrap; gap: 10px;">
                     <h3 style="font-size: 0.95rem; color: var(--accent-purple); margin: 0;">
-                        📦 Raw Warehouse Files (/srv/Warehouse)
+                        📦 Raw Warehouse Files
                     </h3>
                     <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
                         <input type="text" id="rawFilesSearchInput" class="form-input" style="padding: 4px 10px; font-size: 0.8rem; width: 220px;" placeholder="🔍 Search recursively (path, name)..." oninput="onRawFilesSearchChange()">
+                        <select id="rawFilesStoreSelect" class="form-input" style="padding: 4px 8px; font-size: 0.8rem; width: 120px;" onchange="onRawFilesFilterChange()">
+                            <option value="all">All Stores</option>
+                        </select>
                         <select id="rawFilesCategorySelect" class="form-input" style="padding: 4px 8px; font-size: 0.8rem; width: 145px;" onchange="onRawFilesFilterChange()">
                             <option value="all">All Categories</option>
                         </select>
@@ -606,10 +620,13 @@
                     <!-- 3. Upload to Warehouse -->
                     <div class="ingest-card">
                         <h4>📦 Upload Raw to Warehouse</h4>
-                        <p>Upload raw data files (CSV, JSON, SQLite, Excel, logs) into /srv/Warehouse.</p>
+                        <p>Upload raw data files (CSV, JSON, SQLite, Excel, logs) into the Warehouse.</p>
                         <input type="file" id="warehouseFileInput" class="form-input">
                         <select id="warehouseProjectSelect" class="form-input">
                             <option value="default">Project Partition: default</option>
+                        </select>
+                        <select id="warehouseStoreSelect" class="form-input">
+                            <option value="">Store: automatic</option>
                         </select>
                         <input type="text" id="warehouseSubfolderInput" class="form-input" placeholder="Destination subfolder (optional)">
                         <label style="font-size:0.75rem; color:#8b949e; display:flex; align-items:center; gap:6px;">
@@ -2264,7 +2281,6 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                         p.raw_files.forEach(f => {
                             const relPath = f.relative_path || f.file_name;
                             const fullPath = f.file_path || ('/srv/Warehouse/' + relPath);
-                            const safeRelEsc = escapeHtml(relPath).replace(/'/g, "\\'");
                             const tr = document.createElement('tr');
                             tr.innerHTML = `
                                 <td><b>${escapeHtml(f.file_name)}</b></td>
@@ -2272,8 +2288,8 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                                 <td><span class="badge badge-purple">${escapeHtml(f.file_format || 'unknown')}</span></td>
                                 <td>${(f.file_size_bytes / 1024).toFixed(1)} KB</td>
                                 <td style="white-space:nowrap;">
-                                    <button class="btn" style="padding:2px 8px; font-size:0.75rem;" onclick="closeModal('projectAssetsModal'); previewWarehouseFile('${safeRelEsc}')">👁 Preview</button>
-                                    <a href="/warehouse/files/${encodeURI(relPath)}" class="btn" style="padding:2px 8px; font-size:0.75rem;">Download</a>
+                                    <button class="btn" style="padding:2px 8px; font-size:0.75rem;" data-path="${escapeHtml(relPath)}" data-store="${escapeHtml(f.store || 'default')}" onclick="closeModal('projectAssetsModal'); previewWarehouseFile(this.dataset.path, this.dataset.store)">👁 Preview</button>
+                                    <a href="${escapeHtml(warehouseFileUrl(relPath, f.store))}" class="btn" style="padding:2px 8px; font-size:0.75rem;">Download</a>
                                 </td>
                             `;
                             fBody.appendChild(tr);
@@ -3111,6 +3127,8 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                 updateParquetProjectFilterOptions(cachedParquetTables);
                 renderParquetTables();
 
+                renderWarehouseStores((data.sources || {}).warehouse_sources || []);
+
                 // 2. Warehouse Categories Table
                 cachedCategories = data.categories || [];
                 const cBody = document.getElementById('warehouseCategoriesBody');
@@ -3130,20 +3148,20 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                         
                         const tr = document.createElement('tr');
                         tr.innerHTML = `
-                            <td><strong style="color:var(--accent-purple);">📁 ${escapeHtml(c.category)}</strong></td>
+                            <td><strong style="color:var(--accent-purple);">📁 ${escapeHtml(c.category)}</strong> <span class="badge badge-blue">${escapeHtml(c.store)}</span></td>
                             <td style="font-family:monospace; font-size:0.8rem; color:#8b949e;">${escapeHtml(c.directory)}</td>
                             <td><span class="badge badge-purple">${c.file_count.toLocaleString()}</span></td>
                             <td>${sizeStr}</td>
                             <td>${formatsBadges}</td>
                             <td>
-                                <button class="btn" style="padding:2px 8px; font-size:0.75rem;" onclick="filterRawFilesByCategory('${escapeHtml(c.category)}')">🔍 View Files</button>
+                                <button class="btn" style="padding:2px 8px; font-size:0.75rem;" data-category="${escapeHtml(c.category)}" data-store="${escapeHtml(c.store)}" onclick="filterRawFilesByCategory(this.dataset.category, this.dataset.store)">🔍 View Files</button>
                             </td>
                         `;
                         cBody.appendChild(tr);
                     });
                 } else {
                     catBadge.textContent = '0 categories';
-                    cBody.innerHTML = '<tr><td colspan="6" style="color:#8b949e;">No categories detected in /srv/Warehouse.</td></tr>';
+                    cBody.innerHTML = '<tr><td colspan="6" style="color:#8b949e;">No categories detected in the Warehouse.</td></tr>';
                 }
 
                 // Update filter dropdown options
@@ -3157,6 +3175,35 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
             }
         }
 
+        function formatGb(bytes) {
+            return (bytes / (1024 ** 3)).toFixed(1) + ' GB';
+        }
+
+        function renderWarehouseStores(stores) {
+            document.getElementById('warehouseStoresBody').innerHTML = stores.map(s => `
+                <tr>
+                    <td><b>${escapeHtml(s.id)}</b> ${s.default ? '<span class="badge badge-purple">default</span>' : ''}</td>
+                    <td style="font-family:monospace; font-size:0.8rem; color:#8b949e;">${escapeHtml(s.path)}</td>
+                    <td><span class="badge ${s.online ? 'badge-blue' : 'badge-amber'}">${s.online ? (s.read_only ? 'read-only' : 'online') : 'offline'}</span></td>
+                    <td>${Number(s.file_count || 0).toLocaleString()}</td>
+                    <td>${formatGb(s.file_size_bytes || 0)}</td>
+                    <td>${s.online ? `${formatGb(s.disk_free_bytes)} of ${formatGb(s.disk_total_bytes)}` : '-'}</td>
+                </tr>`).join('');
+
+            const fill = (id, first, list) => {
+                const select = document.getElementById(id);
+                const current = select.value;
+                select.innerHTML = first + list.map(s => `<option value="${escapeHtml(s.id)}">Store: ${escapeHtml(s.id)}</option>`).join('');
+                if (list.some(s => s.id === current)) select.value = current;
+            };
+            fill('rawFilesStoreSelect', '<option value="all">All Stores</option>', stores);
+            fill('warehouseStoreSelect', '<option value="">Store: automatic</option>', stores.filter(s => s.online && !s.read_only));
+        }
+
+        function warehouseFileUrl(path, store) {
+            return '/warehouse/files/' + path.split('/').map(encodeURIComponent).join('/') + '?store=' + encodeURIComponent(store || 'default');
+        }
+
         function updateRawFilesFilterOptions(categories, rawFiles) {
             const catSelect = document.getElementById('rawFilesCategorySelect');
             const projSelect = document.getElementById('rawFilesProjectSelect');
@@ -3168,7 +3215,7 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
             const curFmt = fmtSelect.value;
 
             // Categories
-            const catNames = (categories || []).map(c => c.category);
+            const catNames = Array.from(new Set((categories || []).map(c => c.category)));
             catSelect.innerHTML = '<option value="all">All Categories</option>' + 
                 catNames.map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
             if (catNames.includes(curCat)) catSelect.value = curCat;
@@ -3191,8 +3238,9 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
             if (formats.includes(curFmt)) fmtSelect.value = curFmt;
         }
 
-        function filterRawFilesByCategory(catName) {
+        function filterRawFilesByCategory(catName, store) {
             switchTab('warehouse-tab');
+            document.getElementById('rawFilesStoreSelect').value = store || 'all';
             const catSelect = document.getElementById('rawFilesCategorySelect');
             if (catSelect) {
                 catSelect.value = catName;
@@ -3218,6 +3266,7 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
             const catSelect = document.getElementById('rawFilesCategorySelect');
             const projSelect = document.getElementById('rawFilesProjectSelect');
             const fmtSelect = document.getElementById('rawFilesFormatSelect');
+            document.getElementById('rawFilesStoreSelect').value = 'all';
             if (sInput) sInput.value = '';
             if (catSelect) catSelect.value = 'all';
             if (projSelect) projSelect.value = 'all';
@@ -3232,10 +3281,14 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
 
             const q = (document.getElementById('rawFilesSearchInput')?.value || '').trim().toLowerCase();
             const selectedCat = document.getElementById('rawFilesCategorySelect')?.value || 'all';
+            const selectedStore = document.getElementById('rawFilesStoreSelect')?.value || 'all';
             const selectedProj = document.getElementById('rawFilesProjectSelect')?.value || 'all';
             const selectedFmt = document.getElementById('rawFilesFormatSelect')?.value || 'all';
 
             const filtered = (cachedRawFiles || []).filter(w => {
+                if (selectedStore !== 'all' && (w.store || 'default') !== selectedStore) {
+                    return false;
+                }
                 if (selectedCat !== 'all' && (w.category || 'general') !== selectedCat) {
                     return false;
                 }
@@ -3261,6 +3314,7 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
 
             if (statsSummary) {
                 statsSummary.textContent = `Showing ${filtered.length} of ${cachedRawFiles.length} raw files` +
+                    (selectedStore !== 'all' ? ` [Store: ${selectedStore}]` : '') +
                     (selectedCat !== 'all' ? ` [Category: ${selectedCat}]` : '') +
                     (selectedProj !== 'all' ? ` [Project: ${selectedProj}]` : '') +
                     (selectedFmt !== 'all' ? ` [Format: ${selectedFmt}]` : '') +
@@ -3273,7 +3327,7 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                 displayRows.forEach(w => {
                     const filePath = w.relative_path || w.file_name;
                     const fullPath = w.file_path || ('/srv/Warehouse/' + filePath);
-                    const safePathEsc = escapeHtml(filePath).replace(/'/g, "\\'");
+                    const fileData = `data-path="${escapeHtml(filePath)}" data-store="${escapeHtml(w.store || 'default')}"`;
                     const sizeStr = w.file_size_bytes >= 1024 * 1024
                         ? (w.file_size_bytes / (1024 * 1024)).toFixed(2) + ' MB'
                         : (w.file_size_bytes / 1024).toFixed(1) + ' KB';
@@ -3281,16 +3335,16 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
 
                     const tr = document.createElement('tr');
                     tr.innerHTML = `
-                        <td><b style="word-break:break-all;">${escapeHtml(filePath)}</b></td>
+                        <td><b style="word-break:break-all;">${escapeHtml(filePath)}</b> <span class="badge badge-blue">${escapeHtml(w.store || 'default')}</span></td>
                         <td style="font-family:monospace; font-size:0.75rem; color:#79c0ff; word-break:break-all;">${escapeHtml(fullPath)}</td>
                         <td><span class="badge badge-blue">${escapeHtml(w.format || 'unknown')}</span></td>
                         <td>${sizeStr}</td>
                         <td><span class="badge badge-amber">${escapeHtml(w.status || 'raw')}</span></td>
                         <td style="white-space:nowrap;">
-                            <button class="btn" style="padding:2px 8px; font-size:0.75rem;" onclick="previewWarehouseFile('${safePathEsc}')">👁 Preview</button>
-                            ${isConvertible ? `<button class="btn" style="padding:2px 8px; font-size:0.75rem;" onclick="convertToParquet('${safePathEsc}')">Convert</button>` : ''}
-                            <a href="/warehouse/files/${encodeURI(filePath)}" class="btn" style="padding:2px 8px; font-size:0.75rem; text-decoration:none;">Download</a>
-                            <button class="btn btn-danger" style="padding:2px 8px; font-size:0.75rem;" onclick="deleteWarehouseFile('${safePathEsc}')">Delete</button>
+                            <button class="btn" style="padding:2px 8px; font-size:0.75rem;" ${fileData} onclick="previewWarehouseFile(this.dataset.path, this.dataset.store)">👁 Preview</button>
+                            ${isConvertible ? `<button class="btn" style="padding:2px 8px; font-size:0.75rem;" ${fileData} onclick="convertToParquet(this.dataset.path, this.dataset.store)">Convert</button>` : ''}
+                            <a href="${escapeHtml(warehouseFileUrl(filePath, w.store))}" class="btn" style="padding:2px 8px; font-size:0.75rem; text-decoration:none;">Download</a>
+                            <button class="btn btn-danger" style="padding:2px 8px; font-size:0.75rem;" ${fileData} onclick="deleteWarehouseFile(this.dataset.path, this.dataset.store)">Delete</button>
                         </td>
                     `;
                     wBody.appendChild(tr);
@@ -3305,15 +3359,15 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
             }
         }
 
-        async function previewWarehouseFile(filePath) {
+        async function previewWarehouseFile(filePath, store) {
             openModal('rawFilePreviewModal');
             document.getElementById('previewModalFileName').textContent = filePath;
             document.getElementById('previewModalBody').textContent = 'Loading file preview...';
             document.getElementById('previewModalMeta').textContent = '';
-            document.getElementById('previewModalDownloadBtn').href = '/warehouse/files/' + encodeURI(filePath);
+            document.getElementById('previewModalDownloadBtn').href = warehouseFileUrl(filePath, store);
 
             try {
-                const res = await fetch('/warehouse/files/' + encodeURI(filePath) + '?preview=true&max_lines=300');
+                const res = await fetch(warehouseFileUrl(filePath, store) + '&preview=true&max_lines=300');
                 const data = await res.json();
                 if (data.status === 'success') {
                     const sizeStr = data.file_size_bytes >= 1024 * 1024 
@@ -3340,10 +3394,10 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
             copyTextToClipboard(content, "File preview content copied to clipboard!");
         }
 
-        async function deleteWarehouseFile(filePath) {
-            if (!confirm(`Are you sure you want to permanently delete warehouse file '${filePath}'?`)) return;
+        async function deleteWarehouseFile(filePath, store) {
+            if (!confirm(`Are you sure you want to permanently delete warehouse file '${filePath}' from store '${store}'?`)) return;
             try {
-                const res = await fetch('/warehouse/files/' + encodeURI(filePath), { method: 'DELETE' });
+                const res = await fetch(warehouseFileUrl(filePath, store), { method: 'DELETE' });
                 const data = await res.json();
                 if (data.status === 'success') {
                     alert(data.message || 'File deleted successfully.');
@@ -3371,13 +3425,13 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
             }
         }
 
-        async function convertToParquet(filename) {
+        async function convertToParquet(filename, store) {
             if (!confirm(`Ingest Bronze raw file '${filename}' into DuckLake Silver (/srv/DuckLakeSilver) via DuckDB SQL?`)) return;
             try {
                 const res = await fetch('/ducklake/convert', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ source_file: filename })
+                    body: JSON.stringify({ source_file: filename, store })
                 });
                 const data = await res.json();
                 if (data.status === 'success') {
@@ -3493,6 +3547,7 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
             const formData = new FormData();
             formData.append('file', fileInput.files[0]);
             formData.append('project_id', projId);
+            formData.append('store', document.getElementById('warehouseStoreSelect').value);
             if (subfolder) formData.append('destination_path', subfolder);
             formData.append('overwrite', overwrite ? 'true' : 'false');
 
@@ -3503,7 +3558,7 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                 });
                 const data = await res.json();
                 if (data.status === 'success') {
-                    alert(`Stored file '${data.file_name}' in warehouse.`);
+                    alert(`Stored file '${data.file_name}' in warehouse store '${data.store}'.`);
                     fileInput.value = '';
                     fetchCatalog();
                     fetchProjects();
