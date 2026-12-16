@@ -21,17 +21,14 @@ Features:
 """
 
 import argparse
-import decimal
 import io
 import ipaddress
 import json
 import logging
 import os
-import re
 import secrets
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 from functools import wraps
@@ -40,9 +37,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 import duckdb
-from flask import Flask, Response, jsonify, render_template, request, send_file, send_from_directory, stream_with_context
-import pandas as pd
-from werkzeug.utils import secure_filename
+from flask import Flask, Response, jsonify, render_template, request, send_file, stream_with_context
 import yaml
 
 # Import dedicated DuckLake, Local AI, and Certificate Manager modules
@@ -1253,88 +1248,23 @@ def chat_completions():
     if not model_id:
         return jsonify({"error": {"message": "Model ID is required", "type": "invalid_request_error"}}), 400
 
-    instance = load_model_instance(model_id)
-    if not instance:
-        return jsonify({"error": {"message": f"Model '{model_id}' not found", "type": "invalid_request_error"}}), 404
-
-    model = instance["model"]
-    tokenizer = instance["tokenizer"]
-
-    # Construct standard ChatML prompt template
-    prompt = ""
-    for msg in messages:
-        role = msg.get("role", "user")
-        content = msg.get("content", "")
-        if role in {"system", "user", "assistant"}:
-            prompt += f"<|im_start|>{role}\n{content}<|im_end|>\n"
-            log_chat_interaction(model_id, role, content, client_ip)
-    prompt += "<|im_start|>assistant\n"
-
-    tokens = tokenizer.encode(prompt)
-    context_limit = CONFIG["ai"].get("default_context_length", 2048)
-    total_max_len = min(len(tokens) + max_tokens, context_limit)
-
-    params = og.GeneratorParams(model)
-    params.set_search_options(
-        max_length=total_max_len,
-        temperature=temperature,
-        repetition_penalty=CONFIG["ai"].get("repetition_penalty", 1.1)
-    )
-    params.input_ids = tokens
+    try:
+        result = ai_engine.chat_completion(
+            model_id=model_id,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            stream=bool(stream),
+            client_ip=client_ip,
+        )
+    except ValueError as e:
+        return jsonify({"error": {"message": str(e), "type": "invalid_request_error"}}), 404
+    except RuntimeError as e:
+        return jsonify({"error": {"message": str(e), "type": "system_error"}}), 503
 
     if stream:
-        def generate():
-            generator = og.Generator(model, params)
-            full_response = ""
-            while not generator.is_done():
-                generator.compute_logits()
-                generator.generate_next_token()
-                new_token = generator.get_next_tokens()[0]
-                token_text = tokenizer.decode(new_token)
-                full_response += token_text
-
-                chunk = {
-                    "choices": [{
-                        "index": 0,
-                        "delta": {"content": token_text},
-                        "finish_reason": None
-                    }]
-                }
-                yield f"data: {json.dumps(chunk)}\n\n"
-
-            log_chat_interaction(model_id, "assistant", full_response, client_ip, len(tokens), len(tokenizer.encode(full_response)))
-            yield "data: [DONE]\n\n"
-
-        return Response(stream_with_context(generate()), content_type="text/event-stream")
-
-    # Non-streaming inference
-    generator = og.Generator(model, params)
-    output_text = ""
-    while not generator.is_done():
-        generator.compute_logits()
-        generator.generate_next_token()
-        new_token = generator.get_next_tokens()[0]
-        output_text += tokenizer.decode(new_token)
-
-    completion_tokens = len(tokenizer.encode(output_text))
-    log_chat_interaction(model_id, "assistant", output_text, client_ip, len(tokens), completion_tokens)
-
-    response_payload = {
-        "id": "chatcmpl-local",
-        "object": "chat.completion",
-        "model": model_id,
-        "choices": [{
-            "index": 0,
-            "message": {"role": "assistant", "content": output_text},
-            "finish_reason": "stop"
-        }],
-        "usage": {
-            "prompt_tokens": len(tokens),
-            "completion_tokens": completion_tokens,
-            "total_tokens": len(tokens) + completion_tokens
-        }
-    }
-    return jsonify(response_payload)
+        return Response(stream_with_context(result), content_type="text/event-stream")
+    return jsonify(result)
 
 # ------------------------------------------------------------------------------
 # 3. DuckLake Analytics Endpoints (Cluster-Wide Access)

@@ -1,6 +1,5 @@
 # test_model.py
 import onnxruntime as ort
-import numpy as np
 import os
 
 # Choose one of your local models from /cluster

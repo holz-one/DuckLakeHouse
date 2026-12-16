@@ -7,8 +7,6 @@ symlink/mount handling, path overlap rejection, TLS/mTLS connection validation,
 and multi-threaded DuckDB concurrency.
 """
 
-import io
-import os
 import re
 import sys
 from concurrent.futures import ThreadPoolExecutor
