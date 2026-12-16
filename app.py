@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-app.py - DuckLake Analytical Server & Local AI Inference Engine for Orange Pi RV2
-=================================================================================
+app.py - DuckLakeHouse Analytical Server & Local AI Inference Engine
+====================================================================
 Features:
   - DuckLake Architecture (via DuckLake.py module):
       * DuckDB in-memory / attached analytical query engine.
@@ -26,6 +26,7 @@ import ipaddress
 import json
 import logging
 import os
+import platform
 import secrets
 import shutil
 import subprocess
@@ -708,8 +709,8 @@ def get_status():
 
     return jsonify({
         "status": "online",
-        "service": "DuckLake & AI Server",
-        "architecture": "riscv64",
+        "service": "DuckLakeHouse",
+        "architecture": platform.machine(),
         "duckdb_version": duckdb.__version__,
         "onnx_available": ai_engine.is_available,
         "postgres_connected": pg_ok,
@@ -2027,7 +2028,7 @@ def generate_service_manifest(client_ip: str) -> Dict[str, Any]:
     ]
 
     system_prompt = (
-        "You are an intelligent data assistant connected to an Orange Pi RV2 DuckLake Server (Medallion Architecture).\n"
+        "You are an intelligent data assistant connected to a DuckLakeHouse server (Medallion Architecture).\n"
         "- Bronze (/srv/Warehouse/<mount>/<project>) contains raw unstructured and semi-structured files (CSV, JSON, SQLite, text).\n"
         "- Silver (/srv/DuckLakeSilver) and Gold (/srv/DuckLakeGold) are native DuckLake catalogs queried via DuckDB.\n"
         "- Dedicated project schemas isolate tables under silver.<project>.<table> and gold.<project>.<table>.\n"
@@ -2240,7 +2241,7 @@ def generate_service_manifest(client_ip: str) -> Dict[str, Any]:
     }
 
     return {
-        "service": "Orange Pi RV2 DuckLake & Local AI Server",
+        "service": "DuckLakeHouse",
         "version": "1.2.0",
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "client": {
@@ -2271,7 +2272,7 @@ def generate_openapi_spec() -> Dict[str, Any]:
     return {
         "openapi": "3.0.3",
         "info": {
-            "title": "Orange Pi RV2 DuckLake & AI Server API",
+            "title": "DuckLakeHouse API",
             "version": "1.2.0",
             "description": "RESTful Analytical DuckLake (Parquet + DuckDB), raw file Warehouse, and local ONNX GenAI inference engine."
         },
@@ -2741,14 +2742,14 @@ def service_manifest():
 
 @app.route("/openapi.json", methods=["GET"])
 def openapi_spec():
-    """OpenAPI 3.0.3 specification for the DuckLake and AI server."""
+    """OpenAPI 3.0.3 specification for the DuckLakeHouse server."""
     return jsonify(generate_openapi_spec())
 
 # ==============================================================================
 # Initialization & CLI Entry Point
 # ==============================================================================
 def main():
-    parser = argparse.ArgumentParser(description="DuckLake & AI Server for Orange Pi RV2")
+    parser = argparse.ArgumentParser(description="DuckLakeHouse server")
     parser.add_argument("--config", type=str, default="server.yaml", help="Path to server.yaml")
     parser.add_argument("--host", type=str, default=None, help="Server host binding")
     parser.add_argument("--port", type=int, default=None, help="Server port binding")
@@ -2769,7 +2770,7 @@ def main():
     debug = CONFIG["server"].get("debug", False)
 
     logger.info("=" * 60)
-    logger.info(f"Orange Pi RV2 DuckLake & AI Server starting on http://{host}:{port}")
+    logger.info(f"DuckLakeHouse starting on http://{host}:{port}")
     logger.info(f"DuckLake Silver Dir : {ducklake_engine.silver_dir}")
     logger.info(f"DuckLake Gold Dir   : {ducklake_engine.gold_dir}")
     logger.info(f"Bronze Warehouse    : {ducklake_engine.warehouse_dir}")

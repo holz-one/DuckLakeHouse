@@ -1,8 +1,8 @@
-# Orange Pi RV2 DuckLake & Local AI Server (`app.py`)
+# DuckLakeHouse
 
-![Orange Pi RV2 DuckLake & Local AI Server](static/ducklake_hero.jpg)
+![DuckLakeHouse](static/ducklake_hero.jpg)
 
-A modular, high-performance **DuckLake Analytical Server**, **Raw Data Warehouse**, and **Local LLM Inference Engine** designed for the Orange Pi RV2 (SpacemiT K1 / Ky X1 8-core `riscv64`, 4 GB RAM).
+A modular, high-performance **DuckLake Analytical Server**, **Raw Data Warehouse**, and **Local LLM Inference Engine** that runs on small Linux servers. It is developed and tested on an Orange Pi RV2 (8-core `riscv64`, 4 GB RAM).
 
 The codebase is structured into three clean, decoupled modules:
 - **`app.py`:** The main WSGI web application server (`app:app`), Flask REST API endpoints, web console UI, and security policy gating.
@@ -17,7 +17,7 @@ Combines an embedded **DuckDB** analytical query engine with **PostgreSQL 16** m
 
 ```
                                   +---------------------------------------+
-                                  |            Orange Pi RV2              |
+                                  |            DuckLakeHouse              |
                                   |                                       |
     Internet / External WiFi <----+--- wlan0 (192.168.18.15)              |
                                   |    * Projects & Archiving: OPEN       |
@@ -60,11 +60,11 @@ Combines an embedded **DuckDB** analytical query engine with **PostgreSQL 16** m
 
 ## 2. Automated Installation & Setup
 
-To deploy the DuckLake & AI Server on a fresh machine (Orange Pi RV2 or any Ubuntu/Debian Linux system):
+To deploy DuckLakeHouse on a fresh Ubuntu or Debian machine:
 
 ```bash
 # 1. Clone the repository
-git clone https://github.com/kholzm/Opi-RV2_AIsrv.git /cluster
+git clone https://github.com/holz-one/DuckLakeHouse.git /cluster
 cd /cluster
 
 # 2. Run the automated installer
@@ -475,7 +475,7 @@ curl http://192.168.18.15:5000/services/adminer
 # Stop Adminer (free ~25-30 MB RAM):
 curl -X POST http://192.168.18.15:5000/services/adminer -H "Content-Type: application/json" -d '{"action": "stop"}'
 
-# Or use the CLI shortcut directly on the RV2:
+# Or use the CLI shortcut directly on the server:
 adminer stop     # or 'adminer off'
 adminer start    # or 'adminer on'
 adminer toggle
@@ -507,7 +507,7 @@ Open `http://<server-ip>:5000/` (or `https://ducklake.lab.<your-domain>` when HT
 - **🦆 Analytics Tab:** Filter DuckLake Parquet tables by project/search, download Parquet files, manage snapshots/compaction/inlined flush, and open the interactive DuckDB SQL Console modal.
 - **📦 Warehouse Tab:** Browse recursive `/srv/Warehouse` categories and raw files, filter by category/project/format, preview text/log files, convert to Parquet, download, or delete.
 - **📥 Import Tab:** Global data ingestion into DuckLake Parquet tables, JSON record streams, and raw `/srv/Warehouse` files.
-- **🍊🥧 AI Tab:** Inspect registered local ONNX models, view network authorization status, and chat interactively with streaming output.
+- **🤖 AI Tab:** Inspect registered local ONNX models, view network authorization status, and chat interactively with streaming output.
 - **⚙️ Settings Tab:** Toggle **AI Chat Runtime**, **Allow Remote AI Access**, and **Adminer Web UI**, and configure DuckDB memory/threads, allowed CIDRs, AI defaults, and upload limits.
 - **📜 Manifest Tab:** Service manifest (`/manifest`) and OpenAPI 3.0 specification (`/openapi.json`) for agent self-discovery.
 - **📊 Status Tab:** Live health status (`/status`), PostgreSQL metadata connection state, client IP authorization, and service status cards.
@@ -516,7 +516,7 @@ Open `http://<server-ip>:5000/` (or `https://ducklake.lab.<your-domain>` when HT
 
 ## 8. Running the Tests
 
-GitHub runs the linter and tests on every pull request and on every push to `main`. The tests use temporary folders, so they need no PostgreSQL server, AI model or Orange Pi. To run them yourself on a development machine (Python 3.11 or newer):
+GitHub runs the linter and tests on every pull request and on every push to `main`. The tests use temporary folders, so they need no PostgreSQL server or AI model. To run them yourself on a development machine (Python 3.11 or newer):
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt

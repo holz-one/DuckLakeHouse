@@ -2,7 +2,7 @@
 
 This document details the network architecture, dual-Ethernet bridging, IP forwarding, NAT masquerading, firewall security rules, and AdGuard Home DNS deployment on the Orange Pi RV2 (`riscv64`, 4 GB RAM).
 
-For PostgreSQL database administration, storage, and `pgvector` usage, refer to [POSTGRES.md](file:///home/kholz/Projects/Opi-RV2_AIsrv/POSTGRES.md).
+For PostgreSQL database administration, storage, and `pgvector` usage, refer to [POSTGRES.md](POSTGRES.md).
 
 ---
 
@@ -132,7 +132,7 @@ To maintain security while allowing open development on the wired subnet, incomi
 | **`22`** | SSH Server | **Allowed** (Key/Password) | **Allowed** | **Allowed** |
 | **`53`** | AdGuard DNS Resolver | **Allowed** (LAN DNS) | **Allowed** (Cluster DNS) | **Allowed** |
 | **`3000`** | AdGuard Home Web UI | **Allowed** | **Allowed** | **Allowed** |
-| **`5000`** | DuckLake & AI Server | **Allowed** (AI gated to CIDRs unless `allow_remote_ai` is ON) | **Allowed** (Full API & Chat) | **Allowed** |
+| **`5000`** | DuckLakeHouse | **Allowed** (AI gated to CIDRs unless `allow_remote_ai` is ON) | **Allowed** (Full API & Chat) | **Allowed** |
 | **`5432`** | PostgreSQL Database | **BLOCKED (DROP)** | **BLOCKED (DROP)** | **Loopback / Unix Socket Only** |
 | **`8080`** | Adminer Database UI | **Allowed** (Auth required) | **Allowed** (Auth required) | **Allowed** |
 

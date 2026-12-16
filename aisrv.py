@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-aisrv.py - Local AI Inference Engine & Model Registry Module for Orange Pi RV2
+aisrv.py - Local AI Inference Engine & Model Registry Module for DuckLakeHouse
 ==============================================================================
 A standalone, modular AI engine powered by ONNX Runtime GenAI for native
 RISC-V LLM execution (SpacemiT K1 / Ky X1, 8 cores).

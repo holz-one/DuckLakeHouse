@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Admin sign-in for the DuckLake server.
+Admin sign-in for the DuckLakeHouse server.
 
 Administrators are email addresses enrolled from the server's command line. They sign in
 with an authenticator app code or a one-time recovery code, both of which work without any
@@ -291,8 +291,8 @@ def send_login_code(email: str, code: str):
     """Emails a sign-in code in the background so response time does not reveal valid emails."""
     def _send():
         try:
-            send_email(email, "DuckLake sign-in code",
-                       f"Your DuckLake sign-in code is {code}\n\n"
+            send_email(email, "DuckLakeHouse sign-in code",
+                       f"Your DuckLakeHouse sign-in code is {code}\n\n"
                        f"It expires in {EMAIL_CODE_TTL // 60} minutes. If you did not request it, ignore this email.\n")
         except Exception as e:
             logger.error(f"Could not send sign-in email: {e}")
@@ -331,7 +331,7 @@ def main():
     import yaml
     from dotenv import load_dotenv
 
-    parser = argparse.ArgumentParser(description="Manage DuckLake administrators")
+    parser = argparse.ArgumentParser(description="Manage DuckLakeHouse administrators")
     sub = parser.add_subparsers(dest="command", required=True)
     for name, text in (("add", "enroll an admin"), ("reset", "replace an admin's authenticator and recovery codes"),
                        ("remove", "remove an admin"), ("unlock", "clear a sign-in lock"),
@@ -349,7 +349,7 @@ def main():
     config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
     db_dir = Path((config.get("storage") or {}).get("db_cache_dir") or "/cluster/database")
     if not db_dir.is_dir():
-        sys.exit(f"{db_dir} does not exist. Run this on the DuckLake server.")
+        sys.exit(f"{db_dir} does not exist. Run this on the DuckLakeHouse server.")
     if db_dir.stat().st_uid != os.geteuid():
         sys.exit(f"Run this as the user that owns {db_dir}, so the server can read the accounts.")
     store = AuthStore(db_dir / "auth.sqlite3")
@@ -365,7 +365,7 @@ def main():
         if not known:
             print("No admins enrolled; admin changes are limited by security.admin_cidrs only.")
     elif args.command == "test-email":
-        send_email(email, "DuckLake test email", "Email sign-in is configured correctly.\n")
+        send_email(email, "DuckLakeHouse test email", "Email sign-in is configured correctly.\n")
         print("Sent.")
     elif args.command == "add":
         if email in known:

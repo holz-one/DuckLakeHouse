@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Orange Pi RV2 | DuckLake & AI Server</title>
+    <title>DuckLakeHouse</title>
     <style>
         :root {
             --bg-color: #0d1117;
@@ -386,8 +386,8 @@
     <div class="container">
         <header style="gap: 20px; flex-wrap: wrap;">
             <div class="title-group" style="flex: 1; min-width: 280px;">
-                <h1>🦆 DuckLake & AI Server</h1>
-                <p style="margin-bottom: 10px;">Orange Pi RV2 (RISC-V 8-core) &bull; DuckDB Engine &bull; PostgreSQL Metadata &bull; Project Partitions &bull; Warehouse &bull; Local ONNX LLMs</p>
+                <h1>🦆 DuckLakeHouse</h1>
+                <p style="margin-bottom: 10px;">DuckDB Engine &bull; PostgreSQL Metadata &bull; Project Partitions &bull; Warehouse &bull; Local ONNX LLMs</p>
                 <span id="headerNetBadge" class="badge badge-blue">Checking Network...</span>
                 <button id="adminAuthBtn" class="btn" style="display:none; padding: 3px 10px; font-size: 0.8rem;" onclick="toggleAdminSession()"></button>
             </div>
@@ -402,7 +402,7 @@
             <button class="tab-btn" onclick="switchTab('lake-tab')">🦆 Analytics</button>
             <button class="tab-btn" onclick="switchTab('warehouse-tab')">📦 Warehouse</button>
             <button class="tab-btn" onclick="switchTab('import-tab')">📥 Import</button>
-            <button class="tab-btn" onclick="switchTab('ai-tab')">🍊🥧 AI</button>
+            <button class="tab-btn" onclick="switchTab('ai-tab')">🤖 AI</button>
             <button class="tab-btn" onclick="switchTab('local-ca-tab')">🔏 Local CA</button>
             <button class="tab-btn" onclick="switchTab('config-tab')">⚙️ Settings</button>
             <button class="tab-btn" onclick="switchTab('manifest-tab')">📜 Manifest</button>
@@ -653,7 +653,7 @@
                     </div>
                 </div>
                 <p style="font-size: 0.85rem; color: #8b949e; margin-bottom: 12px;">
-                    Local models hosted on the Orange Pi RV2 NVMe storage (<code>/cluster/RV2-AI</code>). AI inference is restricted to allowed CIDRs unless <b>Allow Remote AI</b> is enabled in Settings.
+                    Local models stored on this server (<code>/cluster/RV2-AI</code>). AI inference is restricted to allowed CIDRs unless <b>Allow Remote AI</b> is enabled in Settings.
                 </p>
                 <div id="aiModelsContainer" class="model-grid">
                     <div style="color:#8b949e;">Loading registered models...</div>
@@ -679,7 +679,7 @@
                 <div class="chat-container">
                     <div id="chatBox" class="chat-box">
                         <div class="msg msg-assistant">
-                            Welcome to the RV2 AI Console. Select an ONNX model variant and start chatting.
+                            Welcome to the DuckLakeHouse AI Console. Select an ONNX model variant and start chatting.
                             (Network access is governed by CIDR rules and the <b>Allow Remote AI</b> toggle in Settings).
                         </div>
                     </div>
@@ -1565,10 +1565,10 @@
             </div>
             <div style="background:#0d1117; border:1px solid var(--border-color); border-radius:6px; padding:10px; font-size:0.78rem;">
                 <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
-                    <span style="color:#8b949e;">RV2 Keyless SSH Public Key (authorize on target host in <code>~/.ssh/authorized_keys</code>):</span>
-                    <button class="btn" style="padding:2px 8px; font-size:0.72rem;" onclick="copyCodeBlock('rv2SshPubKey')">📋 Copy Key</button>
+                    <span style="color:#8b949e;">Server Keyless SSH Public Key (authorize on target host in <code>~/.ssh/authorized_keys</code>):</span>
+                    <button class="btn" style="padding:2px 8px; font-size:0.72rem;" onclick="copyCodeBlock('serverSshPubKey')">📋 Copy Key</button>
                 </div>
-                <code id="rv2SshPubKey" style="word-break:break-all; color:#79c0ff;">Loading...</code>
+                <code id="serverSshPubKey" style="word-break:break-all; color:#79c0ff;">Loading...</code>
             </div>
             <div class="btn-group" style="justify-content: flex-end; margin-top: 4px;">
                 <button class="btn" onclick="closeModal('enrollAppModal')">Cancel</button>
@@ -2406,7 +2406,7 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                 cachedSshPubKey = data.ssh_public_key || '';
                 cachedEnrolledApps = data.enrolled_apps || [];
 
-                const pubKeyEl = document.getElementById('rv2SshPubKey');
+                const pubKeyEl = document.getElementById('serverSshPubKey');
                 if (pubKeyEl) pubKeyEl.textContent = cachedSshPubKey || 'No SSH public key found in ~/.ssh/';
 
                 document.getElementById('certBaseDomain').value = cachedCertBaseDomain;
@@ -2564,7 +2564,7 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
         }
 
         function openEnrollAppModal(appId = null) {
-            document.getElementById('rv2SshPubKey').textContent = cachedSshPubKey || 'No SSH public key found in ~/.ssh/';
+            document.getElementById('serverSshPubKey').textContent = cachedSshPubKey || 'No SSH public key found in ~/.ssh/';
             const sslInput = document.getElementById('enrollSslDir');
             sslInput.dataset.manual = '';
             if (appId) {
@@ -2703,7 +2703,7 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
             } else if (app.app_type === 'caddy') {
                 code = `# Caddyfile site block (${app.fqdn})\n${app.fqdn} {\n    tls ${certPath} ${keyPath}\n    reverse_proxy 127.0.0.1:${app.app_port}\n}`;
             } else {
-                code = `# Custom SSL paths pushed by RV2 CA (${app.fqdn})\nSSL_CERT_FILE=${certPath}\nSSL_KEY_FILE=${keyPath}\nAPP_DOMAIN=${app.fqdn}\nAPP_PORT=${app.app_port}`;
+                code = `# Custom SSL paths pushed by DuckLakeHouse CA (${app.fqdn})\nSSL_CERT_FILE=${certPath}\nSSL_KEY_FILE=${keyPath}\nAPP_DOMAIN=${app.fqdn}\nAPP_PORT=${app.app_port}`;
             }
 
             document.getElementById('appSnippetTitle').textContent = `${app.app_name} (${app.app_type})`;

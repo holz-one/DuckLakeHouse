@@ -35,7 +35,7 @@ For LAN routing, bridge networking, firewall hardening, and AdGuard Home DNS set
                                                      ▼
   LAN Client ──(HTTPS :443)──► Caddy Reverse Proxy (<server-ip>)
    (Local DNS rewrite:         ├── lab.<your-domain>       ──► /var/www/lab (Static Portal)
-    *.lab.<your-domain>        ├── ducklake.lab.<your-domain> ──► 127.0.0.1:5000 (DuckLake & AI)
+    *.lab.<your-domain>        ├── ducklake.lab.<your-domain> ──► 127.0.0.1:5000 (DuckLakeHouse)
     -> <server-ip>)            ├── adminer.lab.<your-domain>  ──► 127.0.0.1:8080 (Adminer UI)
                                └── adguard.lab.<your-domain>  ──► 127.0.0.1:3000 (AdGuard Home)
 ```

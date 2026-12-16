@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-DuckLake & Warehouse Python Client SDK
-======================================
-A lightweight, zero-dependency Python client for interacting with the Orange Pi RV2
-DuckLake Analytical Lakehouse and Warehouse Server.
+DuckLakeHouse Python Client SDK
+===============================
+A lightweight, zero-dependency Python client for interacting with a
+DuckLakeHouse server (DuckLake tables and raw file warehouse).
 
 Matches the official DuckLake Guide specifications:
 - RESTful Table Operations (GET, PUT, PATCH, DELETE)
@@ -412,7 +412,7 @@ class DuckLakeClient:
 if __name__ == "__main__":
     import sys
 
-    print("DuckLake & Warehouse Python Client SDK (v1.3.0)")
+    print("DuckLakeHouse Python Client SDK (v1.3.0)")
     host = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:5000"
     client = DuckLakeClient(base_url=host)
     print(f"Connecting to {host}...")

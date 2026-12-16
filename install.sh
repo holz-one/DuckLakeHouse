@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Orange Pi RV2 DuckLake & Local AI Server - Automated Installer
+# DuckLakeHouse - Automated Installer
 # ==============================================================================
 # Sets up a complete, production-ready DuckLake Analytical Server and Local AI
 # Engine with PostgreSQL metadata store, Parquet lake storage, Gunicorn WSGI,
@@ -59,7 +59,7 @@ CA_DOMAIN=""
 # --- Parse Arguments ---
 print_help() {
     cat << EOF
-Orange Pi RV2 DuckLake & Local AI Server Installer
+DuckLakeHouse Installer
 
 Usage: $0 [OPTIONS]
 
@@ -138,7 +138,7 @@ done
 
 echo -e "${C_CYAN}${C_BOLD}"
 echo "=================================================================="
-echo "    🦆 Orange Pi RV2 DuckLake & Local AI Server Installer        "
+echo "    🦆 DuckLakeHouse Installer"
 echo "=================================================================="
 echo -e "${C_RESET}"
 log_info "Target User     : ${C_BOLD}${APP_USER}:${APP_GROUP}${C_RESET}"
@@ -524,7 +524,7 @@ if [ "$INSTALL_SERVICE" = true ]; then
 
     cat << EOF > "$SERVICE_FILE"
 [Unit]
-Description=Orange Pi RV2 DuckLake & Local AI Server (Gunicorn WSGI)
+Description=DuckLakeHouse (Gunicorn WSGI)
 After=network.target postgresql.service
 Wants=postgresql.service
 
@@ -612,7 +612,7 @@ PRIMARY_IP="${PRIMARY_IP:-127.0.0.1}"
 echo ""
 echo -e "${C_GREEN}${C_BOLD}"
 echo "=================================================================="
-echo "    ✓ DuckLake & Local AI Server Installation Complete!           "
+echo "    ✓ DuckLakeHouse Installation Complete!"
 echo "=================================================================="
 echo -e "${C_RESET}"
 echo -e "Web Analytics Console   : ${C_BOLD}http://${PRIMARY_IP}:${SERVER_PORT}/${C_RESET}"
