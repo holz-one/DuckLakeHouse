@@ -45,6 +45,9 @@ storage:
       path: "/srv/Warehouse"
       tier: "bronze"
       read_only: false
+  # Top-level warehouse folders that belong to one project, so /srv/Warehouse/MailBoxData/... is maildata's.
+  # Without this, the first folder is read as a mount and the second as the project.
+  project_folders: {}       # e.g. {maildata: [MailBoxData]}
   ducklake_sources:
     - id: "silver"
       data_path: "/srv/DuckLakeSilver"
@@ -70,6 +73,7 @@ ducklake:
   memory_limit: "1GB"       # Recommended <= 1.5GB on 4GB RAM RISC-V SBC
   threads: 4                # Query worker threads (SpacemiT K1 8-core CPU)
   max_query_rows: 5000      # Safety limit on unpaged query results
+  max_query_rows_limit: 100000  # The most a query may ask for with max_rows
   auto_scan_on_startup: true   # Scan /srv/Warehouse Bronze mounts & sync DuckLake catalog views on boot
   auto_create_views: true   # Expose raw warehouse files as SQL views alongside silver/gold catalogs
   sandbox: true             # Limit SQL file access to the lakes, warehouse mounts and upload staging dir

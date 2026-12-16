@@ -3,7 +3,9 @@
 import hashlib
 import io
 import tarfile
+from pathlib import Path
 
+import DuckLake
 import pytest
 from test_security import load_app  # noqa: F401  (fixture)
 
@@ -80,3 +82,46 @@ def test_project_name_cannot_leave_the_warehouse(server, project):
     r = server.http.get(f"/projects/{project}/files/secret.txt")
     assert r.status_code in (404, 400) and b"secret\n" not in r.data
     assert server.ducklake_engine.find_project_file("..", "secret.txt") is None
+
+
+def test_project_owns_a_top_level_folder(load_app):  # noqa: F811
+    app = load_app()
+    app.ducklake_engine.config["storage"]["project_folders"] = {"maildata": ["MailBoxData"]}
+    http, root, name = app.app.test_client(), app.ducklake_engine.warehouse_dir, f"MailBoxData/{NAME}"
+
+    r = http.post("/projects/maildata/files", data=_tar((name, BODY, tarfile.REGTYPE), ("other/a.txt", b"x", tarfile.REGTYPE)))
+    assert r.get_json()["status"] == "success"
+    assert (root / name).read_bytes() == BODY
+    assert (root / "default/maildata/other/a.txt").is_file()
+    assert http.get(f"/projects/maildata/files/{name}").data == BODY
+    assert DuckLake.parse_warehouse_rel_path(Path(name)) == ("default", "maildata", "MailBoxData/me@example.com")
+
+    # Its data files are stored but never read: no SQL view, and no full scan on upload
+    r = http.post("/projects/maildata/files", data=_tar(
+        ("MailBoxData/a/x/sheet.csv", b"a,b\n1,2\n", tarfile.REGTYPE)))
+    assert r.get_json()["status"] == "success"
+    http.put("/projects/maildata/files/own.csv", data=b"a,b\n1,2\n")
+    app.ducklake_engine.scan_and_sync()
+    assert "raw_own" in app.ducklake_engine._raw_views and "raw_sheet" not in app.ducklake_engine._raw_views
+
+    # Not through another project, and not out of the folder
+    assert http.put(f"/projects/other/files/{name}", data=b"x").status_code == 400
+    assert http.get(f"/projects/other/files/{name}").status_code == 404
+    r = http.post("/projects/maildata/files", data=_tar(("MailBoxData/../../up.txt", b"x", tarfile.REGTYPE)))
+    assert list(r.get_json()["errors"]) == ["MailBoxData/../../up.txt"]
+
+    # Deleting the project cannot take the folder with it
+    body, status = app.ducklake_engine.delete_project("maildata", purge_files=True)
+    assert status == 409 and "MailBoxData" in body["error"] and (root / name).is_file()
+
+
+@pytest.mark.parametrize("folder", ["a/b", ".hidden", ""])
+def test_project_folder_must_be_top_level(monkeypatch, folder):
+    monkeypatch.setitem(DuckLake._MODULE_CONFIG, "storage", {"project_folders": {"maildata": [folder]}})
+    with pytest.raises(ValueError):
+        DuckLake.project_folders()
+
+
+def test_missing_exact_path_does_not_search_the_warehouse(server, monkeypatch):
+    monkeypatch.setattr(server.ducklake_engine, "_walk_warehouse_root", lambda _: pytest.fail("searched"))
+    assert server.http.get("/warehouse/files/MailBoxData/none.mbox").status_code == 404

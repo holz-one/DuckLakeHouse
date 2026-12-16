@@ -434,6 +434,22 @@ curl -X POST http://10.0.2.1:5000/ducklake/query \
   -H "Content-Type: application/json" \
   -d '{"query": "SELECT * FROM cluster_nodes WHERE role = '\''compute'\'';"}'
 ```
+Apps should send values separately, and can work inside one project's tables:
+```json
+{"query": "SELECT * FROM emails WHERE sender = ?", "params": ["a@example.com"], "project_id": "maildata_db", "max_rows": 20000}
+```
+`params` are never written to the query history. Results stop at `max_rows` (by default `ducklake.max_query_rows`, at
+most `ducklake.max_query_rows_limit`), and `"truncated": true` in the answer says that rows were left out.
+
+#### Giving a project its own Warehouse folder
+Files normally live in `/srv/Warehouse/<mount>/<project>/`. To keep a project's files in a top-level folder instead, list it in `server.yaml`:
+```yaml
+storage:
+  project_folders:
+    maildata: [MailBoxData]
+```
+Everything in `/srv/Warehouse/MailBoxData/` then belongs to `maildata`, and the project's file API reads and writes it as `MailBoxData/...`.
+CSV, JSON and Parquet files in such a folder get no automatic `raw_*` views, because it may hold files from outside, such as mail attachments.
 
 #### 2. Convert Raw Dataset to Parquet (`POST /ducklake/convert`)
 Transforms a raw Warehouse dataset (CSV, JSON) into a high-speed columnar Parquet table in `/srv/DuckLake`:
