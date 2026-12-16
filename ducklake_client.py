@@ -93,7 +93,10 @@ class DuckLakeQueryResult:
 class DuckLakeClient:
     """Client interface for DuckLake analytical storage and Warehouse file management."""
 
-    def __init__(self, base_url: str = "http://127.0.0.1:5000", project: Optional[str] = None, timeout: int = 60):
+    def __init__(self, base_url: str = "http://127.0.0.1:5000", project: Optional[str] = None, timeout: int = 60,
+                 api_key: Optional[str] = None):
+        """api_key: from Settings > Application API Keys. Defaults to the DUCKLAKE_API_KEY environment variable."""
+        self.api_key = api_key or os.getenv("DUCKLAKE_API_KEY") or None
         self.base_url = base_url.rstrip("/")
         self.project = project.strip() if project else None
         self.timeout = timeout
@@ -129,6 +132,9 @@ class DuckLakeClient:
                 body_bytes = data
 
         req = urllib.request.Request(url, data=body_bytes, headers=req_headers, method=method)
+        if self.api_key:
+            # Unredirected, so a redirect can never carry the key to another server
+            req.add_unredirected_header("Authorization", f"Bearer {self.api_key}")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 resp_bytes = resp.read()

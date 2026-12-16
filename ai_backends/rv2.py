@@ -1,0 +1,132 @@
+"""ONNX Runtime GenAI models, built for the Orange Pi RV2 (SpacemiT K1 / Ky X1, riscv64)."""
+
+import gc
+import json
+import logging
+import os
+import threading
+from pathlib import Path
+
+from .base import ModelBackend
+
+# Optional: only installed where ONNX models are used
+try:
+    import onnxruntime_genai as og
+except ImportError:
+    og = None
+
+logger = logging.getLogger("aisrv")
+
+
+def build_chatml_prompt(messages):
+    """Builds a ChatML prompt from an OpenAI message array."""
+    prompt = ""
+    for msg in messages:
+        role = msg.get("role", "user")
+        if role in {"system", "user", "assistant"}:
+            prompt += f"<|im_start|>{role}\n{msg.get('content', '')}<|im_end|>\n"
+    return prompt + "<|im_start|>assistant\n"
+
+
+class Rv2Backend(ModelBackend):
+    name = "rv2"
+    label = "ONNX Runtime GenAI"
+    folder = "rv2"
+
+    def __init__(self, config):
+        super().__init__(config)
+        self._loaded = {}
+        self._lock = threading.Lock()
+
+    @property
+    def location(self):
+        # Before models/rv2 existed, storage.models_dir pointed straight at the ONNX models
+        path = Path(super().location)
+        return str(path if path.is_dir() else path.parent)
+
+    def unavailable_reason(self):
+        return None if og else "onnxruntime-genai is not installed"
+
+    def _write_genai_config(self, model_dir: Path, files, dirs):
+        """Creates a minimal genai_config.json for an ONNX model that only has config.json."""
+        if not any(f.endswith(".onnx") for f in files) and "onnx" not in dirs:
+            return
+        config = {
+            "model_type": "llama",
+            "vocab_size": 32000,
+            "hidden_size": 2048,
+            "num_attention_heads": 32,
+            "num_hidden_layers": 22,
+            "context_length": self.config.get("ai", {}).get("default_context_length", 2048),
+            "provider": "cpu",
+        }
+        try:
+            config["model_type"] = json.loads((model_dir / "config.json").read_text()).get("model_type", "llama")
+            (model_dir / "genai_config.json").write_text(json.dumps(config, indent=2))
+        except (OSError, ValueError) as e:
+            logger.debug(f"Skipping config generation for {model_dir}: {e}")
+
+    def list_models(self):
+        base = Path(self.location)
+        models = []
+        for root, dirs, files in os.walk(base):
+            dirs[:] = sorted(d for d in dirs if d not in {".cache", ".git"})
+            model_dir = Path(root)
+            if "genai_config.json" not in files and "config.json" in files:
+                self._write_genai_config(model_dir, files, dirs)
+            if not (model_dir / "genai_config.json").is_file():
+                continue
+            size = sum(f.stat().st_size for f in model_dir.rglob("*") if f.is_file())
+            models.append({
+                "id": model_dir.relative_to(base).as_posix(),
+                "variant_name": model_dir.name,
+                "directory_path": str(model_dir),
+                "model_type": "genai_onnx",
+                "disk_size_mb": round(size / (1024 * 1024), 1),
+            })
+        return models
+
+    def _load(self, model):
+        with self._lock:
+            if model["id"] not in self._loaded:
+                logger.info(f"Loading ONNX model into memory: {model['id']} from {model['directory_path']}...")
+                try:
+                    loaded = og.Model(model["directory_path"])
+                    self._loaded[model["id"]] = (loaded, og.Tokenizer(loaded))
+                except Exception as e:
+                    logger.error(f"Failed to load ONNX model {model['id']}: {e}")
+                    raise RuntimeError(f"Model '{model['id']}' could not be loaded: {e}")
+            return self._loaded[model["id"]]
+
+    def chat(self, model, messages, options, usage):
+        loaded, tokenizer = self._load(model)
+        tokens = tokenizer.encode(build_chatml_prompt(messages))
+        params = og.GeneratorParams(loaded)
+        params.set_search_options(
+            max_length=min(len(tokens) + options["max_tokens"], options["context_length"]),
+            temperature=options["temperature"],
+            repetition_penalty=options["repetition_penalty"],
+        )
+        params.input_ids = tokens
+        usage["prompt_tokens"] = len(tokens)
+
+        def generate():
+            generator = og.Generator(loaded, params)
+            while not generator.is_done():
+                generator.compute_logits()
+                generator.generate_next_token()
+                usage["completion_tokens"] = usage.get("completion_tokens", 0) + 1
+                yield tokenizer.decode(generator.get_next_tokens()[0])
+
+        return generate()
+
+    def loaded_models(self):
+        with self._lock:
+            return list(self._loaded)
+
+    def unload_all(self):
+        with self._lock:
+            count = len(self._loaded)
+            self._loaded.clear()
+        gc.collect()
+        return count

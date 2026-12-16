@@ -182,8 +182,8 @@ sudo PG_PASSWORD="my_secure_password" /cluster/setup_postgres_server.sh
 ```
 
 ### Environment Variables:
-* `PG_USER`: Database username (default: `orangepi`)
-* `PG_DB`: Database name (default: `orangepi`)
+* `PG_USER`: Database username (default: the account that ran `sudo`)
+* `PG_DB`: Database name (default: same as the user)
 * `PG_PASSWORD`: Password for the user (optional)
 
 ---

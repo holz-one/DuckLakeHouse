@@ -102,16 +102,16 @@ uv pip install "numpy<2"
 
 ## 4. Verification & Testing
 
-### A. Testing Model Graph Loading (*test_model.py*)
+### A. Testing Model Graph Loading (*scripts/rv2/check_model.py*)
 
 Create a script to verify that *onnxruntime* can parse a model's ONNX graph and input tensors.
 
 ```python
-# test_model.py
+# check_model.py
 import os
 import onnxruntime as ort
 
-model_path = "/cluster/RV2-AI/qwen2-int4-1.5b/model.onnx"
+model_path = "/cluster/models/rv2/qwen2-int4-1.5b/model.onnx"
 
 print(f"Checking model path: {model_path}")
 if os.path.exists(model_path):
@@ -135,20 +135,20 @@ else:
 Run the verification test:
 
 ```bash
-uv run python test_model.py
+uv run python scripts/rv2/check_model.py models/rv2/qwen2-int4-1.5b/model.onnx
 
 ```
 
-### B. Running Text Generation Inference (*run_chat.py*)
+### B. Running Text Generation Inference (*scripts/rv2/chat.py*)
 
 Create an interactive test script using *onnxruntime-genai* to run inference on quantized local models (such as *qwen2-int4-1.5b*):
 
 ```python
-# run_chat.py
+# chat.py
 import os
 import onnxruntime_genai as og
 
-model_path = "/cluster/RV2-AI/qwen2-int4-1.5b"
+model_path = "/cluster/models/rv2/qwen2-int4-1.5b"
 
 if not os.path.exists(model_path):
     print(f"Model directory not found at {model_path}")
@@ -182,7 +182,7 @@ print("\n---------------------------")
 Run the chat generator:
 
 ```bash
-uv run python run_chat.py
+uv run python scripts/rv2/chat.py qwen2-int4-1.5b
 
 ```
 

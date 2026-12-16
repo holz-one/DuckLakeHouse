@@ -46,7 +46,6 @@ SERVER_HOST="0.0.0.0"
 DUCKLAKE_SILVER_DIR="/srv/DuckLakeSilver"
 DUCKLAKE_GOLD_DIR="/srv/DuckLakeGold"
 WAREHOUSE_DIR="/srv/Warehouse"
-MODELS_DIR="${APP_HOME}/RV2-AI"
 DB_USER="$APP_USER"
 DB_NAME="$APP_USER"
 PG_NETWORK_MODE="trusted_network"
@@ -424,8 +423,8 @@ server:
 postgres:
   host: ""
   port: 5432
-  dbname: "orangepi"
-  user: "orangepi"
+  dbname: ""
+  user: ""
   password: ""
   network_mode: "trusted_network"
   sslmode: "prefer"
@@ -438,7 +437,7 @@ storage:
   ducklake_silver_dir: "/srv/DuckLakeSilver"
   ducklake_gold_dir: "/srv/DuckLakeGold"
   warehouse_dir: "/srv/Warehouse"
-  models_dir: "/cluster/RV2-AI"
+  models_dir: "models"
   db_cache_dir: "/cluster/database"
   max_upload_size_mb: 250
 
@@ -466,8 +465,8 @@ security:
 EOF
     fi
     # Substitute customized user, database & Medallion paths
-    sed -i "s/user: \"orangepi\"/user: \"${DB_USER}\"/g" "${SCRIPT_DIR}/server.yaml"
-    sed -i "s/dbname: \"orangepi\"/dbname: \"${DB_NAME}\"/g" "${SCRIPT_DIR}/server.yaml"
+    sed -i "s/^  user: \"\"/  user: \"${DB_USER}\"/" "${SCRIPT_DIR}/server.yaml"
+    sed -i "s/^  dbname: \"\"/  dbname: \"${DB_NAME}\"/" "${SCRIPT_DIR}/server.yaml"
     sed -i "s|network_mode: \"trusted_network\"|network_mode: \"${PG_NETWORK_MODE}\"|g" "${SCRIPT_DIR}/server.yaml"
     sed -i "s|ducklake_silver_dir: \"/srv/DuckLakeSilver\"|ducklake_silver_dir: \"${DUCKLAKE_SILVER_DIR}\"|g" "${SCRIPT_DIR}/server.yaml"
     sed -i "s|ducklake_gold_dir: \"/srv/DuckLakeGold\"|ducklake_gold_dir: \"${DUCKLAKE_GOLD_DIR}\"|g" "${SCRIPT_DIR}/server.yaml"

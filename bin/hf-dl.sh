@@ -4,13 +4,18 @@ set -e
 # Verify an argument was provided
 if [ -z "$1" ]; then
     echo "Error: No model repository specified."
-    echo "Usage: hf-dl.sh <org/model-name>"
+    echo "Usage: hf-dl.sh <org/model-name> [rv2|rkllm|huggingface]"
     echo "Example: hf-dl.sh onnx-community/Qwen2.5-0.5B-Instruct-ONNX"
     exit 1
 fi
 
 REPO_ID="$1"
-LOCAL_DIR="/cluster/RV2-AI/$REPO_ID"
+BACKEND="${2:-rv2}"
+case "$BACKEND" in
+    rv2|rkllm|huggingface) ;;
+    *) echo "Error: unknown model type '$BACKEND' (use rv2, rkllm or huggingface)."; exit 1 ;;
+esac
+LOCAL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/models/$BACKEND/$REPO_ID"
 
 echo "Downloading repository: $REPO_ID"
 echo "Destination: $LOCAL_DIR"

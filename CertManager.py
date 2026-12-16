@@ -100,9 +100,9 @@ def init_cert_tables(get_pg_conn_fn):
                         subdomain VARCHAR(128) NOT NULL,
                         ssh_host VARCHAR(255) NOT NULL,
                         ssh_port INTEGER DEFAULT 22,
-                        ssh_user VARCHAR(64) DEFAULT 'orangepi',
+                        ssh_user VARCHAR(64) NOT NULL,
                         app_type VARCHAR(32) DEFAULT 'flask',
-                        remote_ssl_dir TEXT DEFAULT '/home/orangepi/ssl/lab',
+                        remote_ssl_dir TEXT DEFAULT '~/.ssl/app',
                         app_port INTEGER DEFAULT 5000,
                         reload_cmd TEXT DEFAULT '',
                         auto_sync BOOLEAN DEFAULT TRUE,
@@ -857,23 +857,25 @@ class CertManager:
         except Exception as e:
             return None, {"status": "error", "error": str(e)}, 500
 
-    def pull_with_bearer(self, auth_header: str, client_ip: str, fmt: str = "targz") -> Tuple[Any, int]:
-        """Allows automated cron pulls via CERT_DISTRIBUTION_TOKEN from allowed CIDRs."""
+    def pull_with_bearer(self, auth_header: str, client_ip: str, fmt: str = "targz",
+                         app_name: Optional[str] = None) -> Tuple[Any, int]:
+        """Automated pulls from allowed CIDRs, with CERT_DISTRIBUTION_TOKEN or as an app whose API key was already checked."""
         if not self.is_ip_allowed_for_keys(client_ip):
             self._log_audit("bearer_denied", client_ip, "bearer_pull", "", False, "Client IP outside certificates.allowed_cidrs")
             return {"status": "error", "error": f"Access denied: {client_ip} is not in certificates.allowed_cidrs"}, 403
 
-        expected = os.getenv("CERT_DISTRIBUTION_TOKEN", "").strip()
-        if not expected:
-            return {"status": "error", "error": "CERT_DISTRIBUTION_TOKEN is not configured in .env"}, 503
+        if not app_name:
+            expected = os.getenv("CERT_DISTRIBUTION_TOKEN", "").strip()
+            if not expected:
+                return {"status": "error", "error": "CERT_DISTRIBUTION_TOKEN is not configured in .env"}, 503
 
-        provided = ""
-        if auth_header and auth_header.lower().startswith("bearer "):
-            provided = auth_header[7:].strip()
+            provided = ""
+            if auth_header and auth_header.lower().startswith("bearer "):
+                provided = auth_header[7:].strip()
 
-        if not provided or not hmac.compare_digest(provided, expected):
-            self._log_audit("bearer_denied", client_ip, "bearer_pull", "", False, "Invalid Bearer token")
-            return {"status": "error", "error": "Unauthorized: Invalid Bearer token"}, 401
+            if not provided or not hmac.compare_digest(provided, expected):
+                self._log_audit("bearer_denied", client_ip, "bearer_pull", "", False, "Invalid Bearer token")
+                return {"status": "error", "error": "Unauthorized: Invalid Bearer token"}, 401
 
         cfg = self._cert_cfg()
         domains_str = ",".join(self.get_desired_domains(cfg))
@@ -884,7 +886,7 @@ class CertManager:
             privkey = ssl_dir / "privkey.pem"
             if not fullchain.is_file() or not privkey.is_file():
                 return {"status": "error", "error": "Certificate files not found"}, 404
-            self._log_audit("bearer_pull", client_ip, "cron-node", domains_str, True, "format=json")
+            self._log_audit("bearer_pull", client_ip, app_name or "cron-node", domains_str, True, "format=json")
             return {
                 "status": "success",
                 "base_domain": cfg.get("base_domain"),
@@ -896,7 +898,7 @@ class CertManager:
         if err or payload is None:
             return {"status": "error", "error": err or "Bundle build failed"}, 404
 
-        self._log_audit("bearer_pull", client_ip, "cron-node", domains_str, True, "format=targz")
+        self._log_audit("bearer_pull", client_ip, app_name or "cron-node", domains_str, True, "format=targz")
         return payload, 200
 
     # ==========================================================================
@@ -965,7 +967,7 @@ class CertManager:
         subdomain = str(data.get("subdomain", "")).strip().lower()
         ssh_host = str(data.get("ssh_host", "")).strip()
         ssh_port = int(data.get("ssh_port", 22) or 22)
-        ssh_user = str(data.get("ssh_user", "orangepi")).strip()
+        ssh_user = str(data.get("ssh_user", "")).strip()
         app_type = str(data.get("app_type", "flask")).strip().lower()
         default_ssl_dir = f"~/.ssl/{app_name or 'app'}"
         remote_ssl_dir = str(data.get("remote_ssl_dir") or default_ssl_dir).strip()

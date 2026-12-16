@@ -38,7 +38,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 import duckdb
-from flask import Flask, Response, jsonify, render_template, request, send_file, stream_with_context
+from flask import Flask, Response, jsonify, render_template, request, g, send_file, stream_with_context
 import yaml
 
 # Import dedicated DuckLake, Local AI, and Certificate Manager modules
@@ -48,11 +48,12 @@ from DuckLake import (
     get_pg_connection,
     init_postgres_metadata,
     normalize_storage_config,
+    pg_database_name,
+    pg_user_name,
     resolve_safe_path,
     validate_storage_sources,
 )
-import aisrv
-from aisrv import AIEngine, OG_AVAILABLE
+from aisrv import AIEngine
 from CertManager import CertManager, default_cert_config, init_cert_tables
 import auth
 
@@ -114,8 +115,8 @@ def load_server_config(filepath: Optional[Path] = None) -> Dict[str, Any]:
         "postgres": {
             "host": "",
             "port": 5432,
-            "dbname": "orangepi",
-            "user": "orangepi",
+            "dbname": "",  # empty = same as user
+            "user": "",    # empty = the account running this server
             "password": "",
             "network_mode": "trusted_network",
             "allowed_cidrs": ["127.0.0.1/32", "::1/128", "10.0.2.0/24"],
@@ -132,7 +133,7 @@ def load_server_config(filepath: Optional[Path] = None) -> Dict[str, Any]:
             "ducklake_silver_dir": "/srv/DuckLakeSilver",
             "ducklake_gold_dir": "/srv/DuckLakeGold",
             "warehouse_dir": "/srv/Warehouse",
-            "models_dir": "/cluster/RV2-AI",
+            "models_dir": "models",
             "db_cache_dir": "/cluster/database",
             "max_upload_size_mb": 250,
         },
@@ -147,6 +148,9 @@ def load_server_config(filepath: Optional[Path] = None) -> Dict[str, Any]:
         },
         "ai": {
             "enabled": True,
+            # "auto" picks by machine type; or a list from: rv2, rkllm, huggingface, ollama
+            "backends": "auto",
+            "ollama_url": "",
             "default_context_length": 2048,
             "default_max_tokens": 256,
             "default_temperature": 0.7,
@@ -167,6 +171,8 @@ def load_server_config(filepath: Optional[Path] = None) -> Dict[str, Any]:
             "enabled": True,
             "session_idle_minutes": 30,
             "session_max_hours": 12,
+            # Refuse data requests that have neither an application API key nor an admin session.
+            "require_api_key": False,
         },
         "certificates": default_cert_config(),
     }
@@ -215,6 +221,8 @@ def load_server_config(filepath: Optional[Path] = None) -> Dict[str, Any]:
     if os.getenv("DUCKLAKE_THREADS"):
         cfg["ducklake"]["threads"] = int(os.getenv("DUCKLAKE_THREADS"))
 
+    cfg["storage"]["models_dir"] = str(BASE_DIR / cfg["storage"]["models_dir"])  # absolute paths are kept as they are
+
     # Backwards compatibility if legacy storage.ducklake_dir is specified in older server.yaml
     if "ducklake_dir" in cfg["storage"] and not cfg["storage"].get("ducklake_silver_dir"):
         cfg["storage"]["ducklake_silver_dir"] = cfg["storage"]["ducklake_dir"]
@@ -232,7 +240,7 @@ def save_server_config(updates: Dict[str, Any], filepath: Optional[Path] = None)
     """Updates server.yaml file and reloads in-memory CONFIG."""
     global CONFIG
     if filepath is None:
-        filepath = Path(__file__).resolve().parent / "server.yaml"
+        filepath = Path(os.getenv("SERVER_CONFIG") or BASE_DIR / "server.yaml")
 
     current = {}
     if filepath.exists():
@@ -356,7 +364,6 @@ def require_ai_network(f):
 try:
     init_postgres_metadata(CONFIG)
     init_cert_tables(get_pg_connection)
-    aisrv.migrate_legacy_duckdb_models(CONFIG, get_pg_connection)
 except Exception as _e:
     logger.warning(f"Deferred PostgreSQL initialization: {_e}")
 
@@ -391,7 +398,8 @@ def get_service_status(service_name: str) -> Dict[str, Any]:
             "memory_mb": 0.0,
             "loaded_models": loaded_names,
             "loaded_models_count": len(loaded_names),
-            "onnx_available": ai_engine.is_available
+            "backends": ai_engine.backend_status(),
+            "available": ai_engine.is_available
         }
 
     try:
@@ -528,7 +536,7 @@ def apply_cors_and_headers(response):
             response.vary.add("Origin")
             return response
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
-        response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Requested-With"
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-API-Key, X-Requested-With"
     return response
 
 # Endpoints that change server configuration, certificates, SSH-enrolled apps or system
@@ -543,6 +551,15 @@ ADMIN_ENDPOINTS = {
     "certs_app_deploy", "certs_apps_deploy_all",
     "local_ca_init_endpoint", "local_ca_certs_collection", "local_ca_cert_revoke",
     "local_ca_cert_delete", "local_ca_cert_install_token",
+    "api_keys_collection", "api_key_item",
+}
+
+# Open even when API keys are required: the sign-in page, and certificate endpoints that
+# serve public files or check their own one-time token.
+PUBLIC_ENDPOINTS = {
+    "static", "index", "auth_status", "auth_login", "auth_email_code", "auth_logout",
+    "certs_public_download", "certs_download_bundle_endpoint", "certs_bearer_pull_endpoint",
+    "local_ca_cert_download", "local_ca_install_script",
 }
 
 SESSION_COOKIE = "ducklake_admin"
@@ -600,6 +617,69 @@ def enforce_admin_access():
         return None
     logger.warning(f"Forbidden admin request {request.method} {request.path} from {client_ip}")
     return _deny("admin_network_denied", f"Access denied: administrative changes are only allowed from {admin_cidrs}.", 403)
+
+def presented_api_key() -> Optional[str]:
+    """The DuckLakeHouse API key sent with this request, if any. Other bearer tokens are ignored."""
+    scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+    key = token.strip() if scheme.lower() == "bearer" else request.headers.get("X-API-Key", "").strip()
+    return key if key.startswith(auth.API_KEY_PREFIX) else None
+
+@app.before_request
+def enforce_api_key():
+    """Checks application API keys, and requires one (or an admin session) when configured to."""
+    g.api_client = None
+    if request.method == "OPTIONS" or request.endpoint is None:
+        return None
+    key = presented_api_key()
+    if key:
+        client_ip = get_client_ip()
+        if not is_https_request() and not _ip_in_cidrs(client_ip, CONFIG["security"].get("admin_cidrs", [])):
+            return _deny("https_required", "Use the server's https:// address to send an API key from this network.", 403)
+        g.api_client = auth_store().check_api_key(key, client_ip)
+        if not g.api_client:
+            logger.warning(f"Rejected unknown API key from {client_ip}")
+            return _deny("invalid_api_key", "This API key is not valid. It may have been revoked.", 401)
+        if request.endpoint not in PUBLIC_ENDPOINTS and (
+            request.endpoint in ADMIN_ENDPOINTS or request.endpoint.startswith(("certs_", "local_ca_"))
+        ):
+            return _deny("admin_only", "API keys cannot be used for server administration.", 403)
+        return None
+
+    if not CONFIG.get("auth", {}).get("require_api_key", False) or request.endpoint in PUBLIC_ENDPOINTS:
+        return None
+    if auth_store().session_email(request.cookies.get(SESSION_COOKIE)):
+        return None if request.method in ("GET", "HEAD") else check_login_transport()
+    return _deny("api_key_required", "Send an API key (Authorization: Bearer dlh_...) or sign in as an administrator.", 401)
+
+# ------------------------------------------------------------------------------
+# Application API Keys
+# ------------------------------------------------------------------------------
+@app.route("/api-keys", methods=["GET", "POST"])
+def api_keys_collection():
+    """Lists application API keys (never the keys themselves), or creates one."""
+    if request.method == "GET":
+        return jsonify({
+            "status": "success",
+            "keys": auth_store().list_api_keys(),
+            "required": bool(CONFIG.get("auth", {}).get("require_api_key", False)),
+        })
+    body = request.get_json(silent=True) or {}
+    try:
+        key = auth_store().create_api_key(body.get("app_name"), body.get("can_pull_certs") is True)
+    except ValueError as e:
+        return jsonify({"status": "error", "error": str(e)}), 400
+    logger.info(f"API key created for '{body['app_name']}' from {get_client_ip()}")
+    response = jsonify({"status": "success", "app_name": body["app_name"].strip(), "api_key": key})
+    response.headers["Cache-Control"] = "no-store"
+    return response, 201
+
+@app.route("/api-keys/<int:key_id>", methods=["DELETE"])
+def api_key_item(key_id):
+    """Revokes an application API key. It stops working immediately."""
+    if not auth_store().revoke_api_key(key_id):
+        return jsonify({"status": "error", "error": "API key not found"}), 404
+    logger.info(f"API key {key_id} revoked from {get_client_ip()}")
+    return jsonify({"status": "success"})
 
 # ------------------------------------------------------------------------------
 # Admin Sign-In
@@ -672,6 +752,9 @@ def index():
         client_ip=client_ip,
         ai_allowed=ai_allowed,
         allowed_cidrs=CONFIG["security"]["ai_allowed_cidrs"],
+        pg_dbname=pg_database_name(CONFIG),
+        pg_user=pg_user_name(CONFIG),
+        models_dir=CONFIG["storage"]["models_dir"],
     )
 
 @app.route("/status", methods=["GET"])
@@ -712,7 +795,7 @@ def get_status():
         "service": "DuckLakeHouse",
         "architecture": platform.machine(),
         "duckdb_version": duckdb.__version__,
-        "onnx_available": ai_engine.is_available,
+        "ai_available": ai_engine.is_available,
         "postgres_connected": pg_ok,
         "postgres_network_mode": CONFIG["postgres"].get("network_mode", "trusted_network"),
         "postgres_sslmode": CONFIG["postgres"].get("sslmode", "prefer"),
@@ -795,6 +878,10 @@ def server_config_endpoint():
         if "postgres" in body and isinstance(body["postgres"], dict) and "password" in body["postgres"]:
             del body["postgres"]["password"]
 
+        if isinstance(body.get("auth"), dict) and body["auth"].get("require_api_key") and not login_required_for_admin():
+            return jsonify({"status": "error", "error": "Enroll an admin first (python auth.py add you@example.com). "
+                            "Otherwise requiring API keys would lock you out of this console."}), 409
+
         try:
             candidate_cfg = json.loads(json.dumps(CONFIG))
             for section, values in body.items():
@@ -811,6 +898,7 @@ def server_config_endpoint():
             ducklake_engine.config = CONFIG
             ducklake_engine._apply_pragmas()
             cert_manager.config = CONFIG
+            ai_engine.config = CONFIG
 
             sanitized = json.loads(json.dumps(CONFIG))
             if "postgres" in sanitized and "password" in sanitized["postgres"]:
@@ -933,7 +1021,10 @@ def certs_bearer_pull_endpoint():
     """CIDR-gated + Bearer-authenticated automated pull endpoint for cluster nodes."""
     auth_header = request.headers.get("Authorization", "")
     fmt = request.args.get("format", "targz").lower()
-    res, code = cert_manager.pull_with_bearer(auth_header, client_ip=get_client_ip(), fmt=fmt)
+    if g.api_client and not g.api_client["can_pull_certs"]:
+        return _deny("certs_not_allowed", "This API key may not download certificates.", 403)
+    res, code = cert_manager.pull_with_bearer(
+        auth_header, client_ip=get_client_ip(), fmt=fmt, app_name=g.api_client["app_name"] if g.api_client else None)
     if code != 200:
         return jsonify(res), code
     if fmt == "json":
@@ -1202,8 +1293,7 @@ def detailed_models_endpoint():
 @app.route("/ai/models/sync", methods=["POST"])
 def sync_models_endpoint():
     """Forces rescanning of storage.models_dir and updates PostgreSQL catalog."""
-    ai_engine.sync_models()
-    models = ai_engine.list_models()
+    models = ai_engine.sync_models()
     return jsonify({"status": "success", "count": len(models), "models": models})
 
 # ------------------------------------------------------------------------------
@@ -1235,8 +1325,9 @@ def chat_completions():
     if not CONFIG["ai"].get("enabled", True):
         return jsonify({"error": {"message": "AI inference service is currently disabled to free memory. Enable it via /services/ai or the web console.", "type": "service_unavailable"}}), 503
 
-    if not OG_AVAILABLE:
-        return jsonify({"error": {"message": "ONNX Runtime GenAI is not available", "type": "system_error"}}), 503
+    if not ai_engine.is_available:
+        reasons = "; ".join(f"{b['label']}: {b['reason']}" for b in ai_engine.backend_status())
+        return jsonify({"error": {"message": f"No AI backend is available. {reasons}".strip(), "type": "system_error"}}), 503
 
     body = request.get_json(silent=True) or {}
     model_id = body.get("model")
@@ -2758,7 +2849,6 @@ def main():
 
     # Initialize PostgreSQL metadata schemas
     init_postgres_metadata(CONFIG)
-    aisrv.migrate_legacy_duckdb_models(CONFIG, get_pg_connection)
     ai_engine.sync_models()
 
     # Auto-scan storage on startup

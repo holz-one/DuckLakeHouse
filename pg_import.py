@@ -21,6 +21,7 @@ Key features:
 
 import argparse
 import csv
+import getpass
 import math
 import os
 import re
@@ -726,14 +727,14 @@ Examples:
   # List sheets in a LibreOffice Calc file:
   ./pg_import.py budget.ods --list
 
-  # Import CSV into database 'orangepi' with custom table name:
-  ./pg_import.py sales.csv -d orangepi -t sales_2026
+  # Import CSV into database 'lakehouse' with custom table name:
+  ./pg_import.py sales.csv -d lakehouse -t sales_2026
 
-  # Import Parquet file into database 'orangepi':
-  ./pg_import.py dataset.parquet -d orangepi -t corpus
+  # Import Parquet file into database 'lakehouse':
+  ./pg_import.py dataset.parquet -d lakehouse -t corpus
 
   # Import all tables from DuckDB into schema 'analytics':
-  ./pg_import.py analytics.duckdb -d orangepi -s analytics
+  ./pg_import.py analytics.duckdb -d lakehouse -s analytics
 
   # Import a specific sheet from Excel, appending to existing table:
   ./pg_import.py reports.xlsx --sheet "Q1 Summary" -t q1_data --mode append
@@ -745,11 +746,11 @@ Examples:
 
     # PostgreSQL Connection Options
     conn_grp = parser.add_argument_group("PostgreSQL Connection")
-    conn_grp.add_argument("-d", "--dbname", "--database", default=os.getenv("PGDATABASE", "orangepi"), help="Target database name (default: orangepi)")
+    conn_grp.add_argument("-d", "--dbname", "--database", default=os.getenv("PGDATABASE"), help="Target database name (default: same as the user)")
     conn_grp.add_argument("-s", "--schema", default="warehouse", help="Target schema name (default: warehouse; ducklake* schemas are reserved)")
     conn_grp.add_argument("-H", "--host", default=os.getenv("PGHOST"), help="PostgreSQL host (default: local UNIX socket)")
     conn_grp.add_argument("-p", "--port", type=int, default=int(os.getenv("PGPORT", "5432")), help="PostgreSQL port (default: 5432)")
-    conn_grp.add_argument("-U", "--user", default=os.getenv("PGUSER", "orangepi"), help="Database user (default: orangepi)")
+    conn_grp.add_argument("-U", "--user", default=os.getenv("PGUSER") or getpass.getuser(), help="Database user (default: your login name)")
     conn_grp.add_argument("-W", "--password", default=os.getenv("PGPASSWORD"), help="Database password")
     conn_grp.add_argument("--sslmode", default=os.getenv("PGSSLMODE"), help="PostgreSQL SSL mode (prefer, verify-ca, verify-full)")
     conn_grp.add_argument("--sslrootcert", default=os.getenv("PGSSLROOTCERT"), help="Path to PostgreSQL root CA cert")

@@ -35,8 +35,12 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 # --- Default Configuration ---
-DB_USER="${PG_USER:-orangepi}"
-DB_NAME="${PG_DB:-orangepi}"
+DB_USER="${PG_USER:-${SUDO_USER:-}}"  # the account that ran sudo
+if [ -z "$DB_USER" ]; then
+    log_error "Run this with sudo from your own account, or set PG_USER=<name>."
+    exit 1
+fi
+DB_NAME="${PG_DB:-$DB_USER}"
 DB_PASSWORD="${PG_PASSWORD:-}"
 PG_NETWORK_MODE="${PG_NETWORK_MODE:-trusted_network}" # local | trusted_network | mtls
 PG_ALLOWED_CIDR="${PG_ALLOWED_CIDR:-10.0.2.0/24}"
@@ -324,7 +328,7 @@ cat << 'EOF' > /opt/adminer/index.php
 
 // Auto pre-populate PostgreSQL, loopback IP, and default database
 if (empty($_GET) && empty($_POST)) {
-    header('Location: ./?pgsql=&server=127.0.0.1&username=orangepi&db=orangepi');
+    header('Location: ./?pgsql=&server=127.0.0.1&username=__DB_USER__&db=__DB_NAME__');
     exit;
 }
 
@@ -357,6 +361,7 @@ function adminer_object() {
 
 include ADMINER_DIR . '/adminer.php';
 EOF
+sed -i "s/__DB_USER__/${DB_USER}/; s/__DB_NAME__/${DB_NAME}/" /opt/adminer/index.php
 
 # Link Dracula dark theme if available
 if [ -f /usr/share/adminer/designs/dracula/adminer.css ]; then

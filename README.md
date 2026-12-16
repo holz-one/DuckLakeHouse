@@ -123,8 +123,8 @@ server:
 postgres:
   host: ""                  # Local Unix socket only (no network access; used exclusively by DuckLake)
   port: 5432
-  dbname: "orangepi"
-  user: "orangepi"
+  dbname: ""                # Empty = same name as the user
+  user: ""                  # Empty = the account that runs the server
   password: ""              # Overridden by PG_PASSWORD in .env
   connect_timeout: 10
   min_connections: 1
@@ -133,7 +133,7 @@ postgres:
 storage:
   ducklake_dir: "/srv/DuckLake"       # Columnar Parquet data lake
   warehouse_dir: "/srv/Warehouse"     # Sole raw data warehouse (no symlinks)
-  models_dir: "/cluster/RV2-AI"       # Local ONNX AI models
+  models_dir: "models"                # AI models, one folder per backend
   db_cache_dir: "/cluster/database"
   max_upload_size_mb: 250             # Max upload size in Megabytes
 
@@ -177,7 +177,7 @@ Enroll the first administrator on the server, as the user that runs the service:
 cd /cluster && .venv/bin/python auth.py add you@example.com
 ```
 
-Scan the QR code with any authenticator app and store the recovery codes. From then on, changes to configuration, certificates, the Local CA, SSH apps and services need sign-in. Data endpoints (queries, tables, uploads, projects) do **not**; they stay open to the network as before.
+Scan the QR code with any authenticator app and store the recovery codes. From then on, changes to configuration, certificates, the Local CA, SSH apps, API keys and services need sign-in. Data endpoints (queries, tables, uploads, projects) stay open to the network until you require API keys (see below).
 
 - **Offline / air-gapped:** authenticator and recovery codes need no network. Authenticator codes depend on the clock, so keep the server within about 30 seconds of your phone; recovery codes do not.
 - **Emailed codes (optional):** set `SMTP_*` in `.env`, restart, then check with `python auth.py test-email you@example.com`. Use `add --email-only` for admins without an authenticator app.
@@ -188,7 +188,25 @@ Scan the QR code with any authenticator app and store the recovery codes. From t
   curl -b jar -X POST -H 'Content-Type: application/json' -d '{"action": "stop"}' http://10.0.2.1:5000/services/ai
   ```
 
-### C. Configuration REST API
+### C. Application API Keys
+Give each app its own key instead of relying on the network it connects from:
+
+1. In **Settings → Application API Keys**, type the app's name and click **Generate key**. Copy it then; the server keeps only a hash, so it can't be shown again.
+2. Put the key in the app's environment. The Python client reads it automatically:
+   ```bash
+   DUCKLAKE_API_KEY=dlh_...
+   ```
+   Other clients send `Authorization: Bearer dlh_...` or `X-API-Key: dlh_...`.
+3. When every app has a key (check **Last used**), turn on **Require a key or admin sign-in for all data access** (`auth.require_api_key`). This needs an enrolled admin, so you can't lock yourself out of the console.
+
+- Keys can read and write all data and use AI chat from allowed networks. They can't change settings, certificates or other keys.
+- Outside `security.admin_cidrs` a key is only accepted over `https://`.
+- A key made with **Can download the SSL certificate and private key** can fetch them, which replaces the SSH push for that app. `certificates.allowed_cidrs` still applies:
+  ```bash
+  curl -H "Authorization: Bearer $DUCKLAKE_API_KEY" https://ducklake.lab.<your-domain>/certs/pull -o ssl-bundle.tar.gz
+  ```
+
+### D. Configuration REST API
 - **Read Active Configuration (`GET /config`):** Returns sanitized runtime configuration.
 - **Update Configuration Live (`PATCH /config`):** Persists updates back to `server.yaml` and reloads runtime engine pragmas immediately (e.g. dynamic memory limits, query threads, and security CIDRs):
   ```bash
@@ -307,8 +325,8 @@ LOAD ducklake;
 LOAD postgres;
 
 -- Trusted network mode (or add sslmode=verify-full sslrootcert=... when mTLS is enabled):
-ATTACH 'ducklake:postgres:dbname=orangepi host=10.0.2.1' AS silver (META_SCHEMA 'ducklake_silver');
-ATTACH 'ducklake:postgres:dbname=orangepi host=10.0.2.1' AS gold   (META_SCHEMA 'ducklake_gold');
+ATTACH 'ducklake:postgres:dbname=<your_database> host=10.0.2.1' AS silver (META_SCHEMA 'ducklake_silver');
+ATTACH 'ducklake:postgres:dbname=<your_database> host=10.0.2.1' AS gold   (META_SCHEMA 'ducklake_gold');
 
 SELECT * FROM silver.iot_sensors.readings WHERE temp > 23.0 LIMIT 10;
 ```
@@ -432,7 +450,7 @@ curl -X POST http://10.0.2.1:5000/ducklake/sync
 ```
 
 #### 4. Local AI Chat Completions (`POST /v1/chat/completions`)
-OpenAI-compatible inference powered by `onnxruntime-genai` (gated strictly to `10.0.2.0/24`):
+OpenAI-compatible chat, limited to `security.ai_allowed_cidrs` unless remote AI is allowed:
 ```bash
 curl -X POST http://10.0.2.1:5000/v1/chat/completions \
   -H "Content-Type: application/json" \
@@ -444,7 +462,7 @@ curl -X POST http://10.0.2.1:5000/v1/chat/completions \
 ```
 
 #### 5. AI Chat Runtime Toggle (`POST /services/ai`)
-Toggle the AI inference service on or off. When disabled, all loaded ONNX models are immediately unloaded from RAM (`gc.collect()`), freeing 800 MB to 2.4 GB of RAM on the 4 GB RISC-V SBC for analytical DuckDB workloads:
+Toggle the AI inference service on or off. When disabled, all loaded local models are immediately unloaded from RAM (`gc.collect()`), freeing 800 MB to 2.4 GB of RAM on the 4 GB RISC-V SBC for analytical DuckDB workloads:
 ```bash
 # Check status and loaded models:
 curl http://192.168.18.15:5000/services/ai
@@ -486,14 +504,27 @@ adminer status
 
 ## 6. AI Models Registry & Inventory
 
+Each AI runtime is a separate module in `ai_backends/` with its own model folder:
+
+| Backend | Runs on | Models | Status |
+|---|---|---|---|
+| `rv2` | Orange Pi RV2 (`riscv64`) | `models/rv2` (ONNX) | Works |
+| `rkllm` | Orange Pi 5 Plus (`aarch64`) | `models/rkllm` | Placeholder |
+| `huggingface` | `x86_64` | `models/huggingface` | Placeholder |
+| `ollama` | `x86_64`, or anywhere through `ai.ollama_url` | Ollama web service | Works |
+
+`ai.backends: auto` picks by machine type. Set a list, such as `[rv2, ollama]`, to choose yourself. Ollama models are listed as `ollama/<name>`.
+
+Download models with `bin/hf-dl.sh <org/model> [rv2|rkllm|huggingface]`. Scripts for trying ONNX models directly are in `scripts/rv2/`.
+
 ### A. List Models Catalog (`GET /ai/models`)
-Returns full rich details of all local ONNX models registered in PostgreSQL (model ID, variant, architecture, context limit, and disk footprint). Accessible from any client network:
+Returns every model the active backends can see (ID, backend, location, context limit and size). Accessible from any client network:
 ```bash
 curl http://192.168.18.15:5000/ai/models
 ```
 
 ### B. Rescan Models on Disk (`POST /ai/models/sync`)
-Scans `/cluster/RV2-AI` and registers newly downloaded models into PostgreSQL:
+Rescans the model folders and records the models in PostgreSQL:
 ```bash
 curl -X POST http://192.168.18.15:5000/ai/models/sync
 ```
@@ -507,8 +538,8 @@ Open `http://<server-ip>:5000/` (or `https://ducklake.lab.<your-domain>` when HT
 - **🦆 Analytics Tab:** Filter DuckLake Parquet tables by project/search, download Parquet files, manage snapshots/compaction/inlined flush, and open the interactive DuckDB SQL Console modal.
 - **📦 Warehouse Tab:** Browse recursive `/srv/Warehouse` categories and raw files, filter by category/project/format, preview text/log files, convert to Parquet, download, or delete.
 - **📥 Import Tab:** Global data ingestion into DuckLake Parquet tables, JSON record streams, and raw `/srv/Warehouse` files.
-- **🤖 AI Tab:** Inspect registered local ONNX models, view network authorization status, and chat interactively with streaming output.
-- **⚙️ Settings Tab:** Toggle **AI Chat Runtime**, **Allow Remote AI Access**, and **Adminer Web UI**, and configure DuckDB memory/threads, allowed CIDRs, AI defaults, and upload limits.
+- **🤖 AI Tab:** Inspect AI backends and their models, view network authorization status, and chat interactively with streaming output.
+- **⚙️ Settings Tab:** Toggle **AI Chat Runtime**, **Allow Remote AI Access**, and **Adminer Web UI**, create application API keys, and configure DuckDB memory/threads, allowed CIDRs, AI defaults, and upload limits.
 - **📜 Manifest Tab:** Service manifest (`/manifest`) and OpenAPI 3.0 specification (`/openapi.json`) for agent self-discovery.
 - **📊 Status Tab:** Live health status (`/status`), PostgreSQL metadata connection state, client IP authorization, and service status cards.
 

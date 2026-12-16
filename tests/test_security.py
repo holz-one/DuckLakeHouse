@@ -187,3 +187,10 @@ def test_sandbox_can_be_disabled(tmp_path):
     (tmp_path / "x.csv").write_text("id\n1\n")
     engine = DuckLake.DuckLakeEngine(cfg)
     assert engine.execute_query(f"SELECT count(*) FROM read_csv('{tmp_path}/x.csv')")["rows"] == [[1]]
+
+
+def test_database_user_defaults_to_the_service_account(monkeypatch):
+    monkeypatch.setattr("getpass.getuser", lambda: "lakeuser")
+    conninfo = DuckLake.build_pg_conninfo({"postgres": {"dbname": "", "user": ""}})
+    assert "dbname=lakeuser user=lakeuser " in conninfo
+    assert "dbname=lake user=me " in DuckLake.build_pg_conninfo({"postgres": {"dbname": "lake", "user": "me"}})
