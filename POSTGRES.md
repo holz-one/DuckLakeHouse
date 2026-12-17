@@ -47,7 +47,7 @@ All application tables are isolated from DuckLake's native schemas:
 * `ducklake_silver` / `ducklake_gold`: Managed exclusively by DuckDB's `ducklake` extension (`ducklake_metadata`, `ducklake_snapshot`, `ducklake_schema`, `ducklake_table`, `ducklake_column`, `ducklake_data_file`, `ducklake_delete_file`, `ducklake_inlined_data_*`).
 * `warehouse`: Bronze raw inventory, storage mounts, projects, and query telemetry.
 * `ai`: AI model registry and chat logs.
-* `ca`: Certificate distribution tokens, enrolled apps, and Local Internal CA records.
+* `ca`: Certificate distribution tokens, and Local Internal CA records.
 
 Client authentication in `/etc/postgresql/16/main/pg_hba.conf`:
 

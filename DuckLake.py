@@ -31,7 +31,7 @@ import threading
 import time
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import duckdb
 import pandas as pd
@@ -497,6 +497,35 @@ def create_store_dir(store: Dict[str, Any]):
     os.makedirs(store["path"], exist_ok=True)
 
 
+def scan_tree(base: str) -> Iterator[Tuple[os.DirEntry, bool]]:
+    """
+    Everything below a folder, as (entry, is a folder). Follows symlinks, but enters each real folder only
+    once, and leaves hidden folders out. The entries come with their type, which saves a lookup per file.
+    """
+    entered, pending = set(), [base]
+    while pending:
+        folder = pending.pop()
+        try:
+            st = os.stat(folder)
+            if (st.st_dev, st.st_ino) in entered:
+                continue
+            entered.add((st.st_dev, st.st_ino))
+            with os.scandir(folder) as found:
+                entries = list(found)
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                is_dir = entry.is_dir()
+            except OSError:
+                continue
+            if is_dir:
+                if entry.name.startswith("."):
+                    continue
+                pending.append(entry.path)
+            yield entry, is_dir
+
+
 def project_folders() -> Dict[str, str]:
     """Top-level Warehouse folders that belong to one project, as {folder: project_id} (storage.project_folders)."""
     owners: Dict[str, str] = {}
@@ -781,15 +810,17 @@ class DuckLakeEngine:
         self._thread_local = threading.local()
         self._init_lock = threading.RLock()
         self._write_lock = threading.Lock()
-        self._raw_views: Dict[str, str] = {}
+        # Data files with an automatic view: {path: (view name, name without its folder, (SQL source, mtime))}
+        self._raw_files: Dict[str, Tuple[str, str, Tuple[str, int]]] = {}
+        self._raw_views: Dict[str, Tuple[str, int]] = {}
+        self._scan_lock = threading.RLock()  # held while the catalog of data files is being changed
+        self._scan_state_lock = threading.Lock()
+        self.scan_status: Dict[str, Any] = {"running": False}
         self._sandbox_paths: Optional[Tuple[List[str], List[str]]] = None
         self.staging_dir = self._init_staging_dir()
 
         if self.config.get("ducklake", {}).get("auto_scan_on_startup", True):
-            try:
-                self.scan_and_sync()
-            except Exception as e:
-                logger.warning(f"Initial Medallion storage sync deferred: {e}")
+            self.start_scan(reason="startup")  # meanwhile PostgreSQL has what earlier scans found
 
     def get_pg_connection(self):
         """Returns a context-managed PostgreSQL connection."""
@@ -896,14 +927,6 @@ class DuckLakeEngine:
         default_src = self._get_ducklake_source(None)
         conn.execute(f"USE {_quote_ident(default_src['id'])};")
 
-        # Refresh temp raw Bronze views on this thread's connection
-        if self.config.get("ducklake", {}).get("auto_create_views", True):
-            for vname, expr in list(self._raw_views.items()):
-                try:
-                    conn.execute(f"CREATE OR REPLACE TEMP VIEW {_quote_ident(vname)} AS SELECT * FROM {expr};")
-                except Exception:
-                    pass
-
     def _init_staging_dir(self) -> Path:
         """
         Private staging area for uploads and exports. It sits outside the lakes and
@@ -936,22 +959,13 @@ class DuckLakeEngine:
         for wh in self.warehouse_sources:
             if _is_uri(wh["path"]):
                 continue
-            visited = set()
-            for root, subdirs, names in os.walk(str(wh["path"]), followlinks=True):
-                real_root = os.path.realpath(root)
-                if real_root in visited:
-                    subdirs[:] = []
+            for entry, is_dir in scan_tree(str(wh["path"])):
+                if not entry.is_symlink():
                     continue
-                visited.add(real_root)
-                subdirs[:] = [d for d in subdirs if not d.startswith(".")]
-                for d in subdirs:
-                    full = os.path.join(root, d)
-                    if os.path.islink(full):
-                        dirs.add(os.path.realpath(full))
-                for n in names:
-                    full = os.path.join(root, n)
-                    if not n.startswith(".") and os.path.islink(full) and os.path.isfile(full):
-                        files.add(os.path.realpath(full))
+                if is_dir:
+                    dirs.add(os.path.realpath(entry.path))
+                elif not entry.name.startswith(".") and os.path.isfile(entry.path):
+                    files.add(os.path.realpath(entry.path))
         return sorted(f"{d.rstrip('/')}/" for d in dirs), sorted(files)
 
     def _apply_sandbox(self, conn: duckdb.DuckDBPyConnection):
@@ -999,15 +1013,26 @@ class DuckLakeEngine:
             cursor = root.cursor()
             default_src = self._get_ducklake_source(None)
             cursor.execute(f"USE {_quote_ident(default_src['id'])};")
-            if self.config.get("ducklake", {}).get("auto_create_views", True):
-                for vname, expr in list(self._raw_views.items()):
-                    try:
-                        cursor.execute(f"CREATE OR REPLACE TEMP VIEW {_quote_ident(vname)} AS SELECT * FROM {expr};")
-                    except Exception:
-                        pass
             self._thread_local.conn = cursor
             self._thread_local.epoch = epoch
+            self._thread_local.views = {}
+        self._use_raw_views(cursor)
         return cursor
+
+    def _use_raw_views(self, cursor: duckdb.DuckDBPyConnection):
+        """Brings this thread's raw_* views up to date with the last scan, whichever thread ran it."""
+        have, want = self._thread_local.views, self._raw_views
+        if have is want or not self.config.get("ducklake", {}).get("auto_create_views", True):
+            return
+        for name in have.keys() - want.keys():
+            cursor.execute(f"DROP VIEW IF EXISTS temp.main.{_quote_ident(name)};")
+        for name, view in want.items():
+            if have.get(name) != view:
+                try:
+                    cursor.execute(f"CREATE OR REPLACE TEMP VIEW {_quote_ident(name)} AS SELECT * FROM {view[0]};")
+                except Exception:
+                    pass
+        self._thread_local.views = want
 
     def _reset_thread_connections(self):
         with self._init_lock:
@@ -1167,34 +1192,19 @@ class DuckLakeEngine:
         """Where to write a file given its path within a store."""
         return self._write_path(lambda w: resolve_safe_path(store_root(w), filename), store, project_id)
 
-    def _walk_warehouse_root(self, wh_source: Dict[str, Any]) -> Tuple[List[Tuple[Path, Path]], int]:
-        """Cycle-safe recursive walk across a Bronze root including mounted/symlinked subdirs."""
-        base_path = store_root(wh_source)
-        results: List[Tuple[Path, Path]] = []
+    def _walk_warehouse_root(self, wh_source: Dict[str, Any]) -> Iterator[Tuple[str, int]]:
+        """(path, size) of every file in a Bronze store, including mounted and symlinked folders."""
         if not store_online(wh_source):
-            return results, 0
-
-        visited_dirs = set()
-        for root, dirs, files in os.walk(str(base_path), followlinks=True):
-            try:
-                st = os.stat(root)
-                dir_key = (st.st_dev, st.st_ino)
-                if dir_key in visited_dirs:
-                    dirs[:] = []
-                    continue
-                visited_dirs.add(dir_key)
-            except OSError:
-                dirs[:] = []
+            return
+        for entry, is_dir in scan_tree(str(store_root(wh_source))):
+            name = entry.name
+            if is_dir or (name.startswith(".") and name != ".env") or name.endswith((".tmp", ".part")):
                 continue
-
-            dirs[:] = [d for d in dirs if not d.startswith(".")]
-            for fname in files:
-                if (fname.startswith(".") and fname != ".env") or fname.endswith((".tmp", ".part")):
-                    continue
-                fpath = Path(root) / fname
-                if fpath.is_file():
-                    results.append((base_path, fpath))
-        return results, len(results)
+            try:
+                if entry.is_file():
+                    yield entry.path, entry.stat().st_size
+            except OSError:  # deleted meanwhile
+                continue
 
     @staticmethod
     def _raw_file_entry(source_id: str, base_path: Path, fpath: Path, schema_info: List[Dict[str, str]]) -> Tuple:
@@ -1208,13 +1218,14 @@ class DuckLakeEngine:
             fpath.suffix.lower().lstrip(".")[:32] or "unknown", fpath.stat().st_size, schema_info,
         )
 
-    def _save_raw_file_entries(self, entries: List[Tuple]):
+    def _save_raw_file_entries(self, entries: List[Tuple]) -> int:
         """
         Records Bronze files in PostgreSQL in one transaction, writing only new or changed rows.
+        Returns how many it wrote.
         `last_scanned` is therefore when a file was first seen or last changed.
         """
         if not entries:
-            return
+            return 0
         try:
             with self.get_pg_connection() as pg_conn:
                 with pg_conn.cursor() as cur:
@@ -1229,7 +1240,7 @@ class DuckLakeEngine:
                     known = {row[0]: row for row in cur.fetchall()}
                     entries = [e for e in entries if known.get(e[0]) != e]
                     if not entries:
-                        return
+                        return 0
                     cur.executemany(
                         "INSERT INTO warehouse.projects (project_id, display_name, description)"
                         " VALUES (%s, %s, %s) ON CONFLICT (project_id) DO NOTHING;",
@@ -1257,18 +1268,82 @@ class DuckLakeEngine:
                         [(*e[:-1], json.dumps(e[-1])) for e in entries],
                     )
                     pg_conn.commit()
+            return len(entries)
         except Exception as e:
             logger.warning(f"Could not record {len(entries)} warehouse file(s) in PostgreSQL: {e}")
+            return 0
+
+    def _known_files(self) -> Dict[str, Tuple]:
+        """What PostgreSQL has for each Bronze file: {path: (store, size, mount, project, category)}."""
+        known: Dict[str, Tuple] = {}
+        last = ""
+        with self.get_pg_connection() as conn:
+            with conn.cursor() as cur:
+                while True:
+                    # As JSON, because unpacking rows one by one takes far longer than the query
+                    cur.execute(
+                        """
+                        SELECT json_agg(json_build_array(file_path, source_id, file_size_bytes,
+                                                         warehouse_mount, project_id, category) ORDER BY file_path)::text
+                        FROM (SELECT * FROM warehouse.raw_files WHERE file_path > %s ORDER BY file_path LIMIT 50000) page;
+                        """,
+                        (last,),
+                    )
+                    page = json.loads(cur.fetchone()[0] or "[]")
+                    if not page:
+                        return known
+                    known.update((row[0], tuple(row[1:])) for row in page)
+                    last = page[-1][0]
+
+    def _data_file(self, wh: Dict[str, Any], mount: str, path: str, reader: str) -> Tuple[List[Dict[str, str]], Optional[Tuple]]:
+        """A data file's columns, and its entry for _raw_files (None if DuckDB can't read it)."""
+        source = f"{reader}({_quote_lit(os.path.realpath(path))})"
+        try:
+            rows = self._get_conn().execute(f"DESCRIBE SELECT * FROM {source} LIMIT 0").fetchall()
+            mtime = os.stat(path).st_mtime_ns
+        except Exception:
+            return [], None
+        prefix = "raw" if wh is self.warehouse_sources[0] else f"raw_{wh['id']}"
+        stem = _sanitize_ident(Path(path).stem, "raw")
+        return [{"name": r[0], "type": r[1]} for r in rows], (f"{prefix}_{mount}_{stem}", f"raw_{stem}", (source, mtime))
+
+    def _set_raw_files(self, files: Dict[str, Tuple]):
+        """Replaces the data files that have a view. The short name goes to the first file that has it."""
+        views: Dict[str, Tuple[str, int]] = {}
+        for name, short, view in files.values():
+            views[name] = view
+            views.setdefault(short, view)
+        self._raw_files, self._raw_views = files, views
 
     def _catalog_changes(self, paths: List[Path]):
-        """Catalogs files that were just written. Data files need the full scan, which also creates their SQL views."""
-        placed = [(self._store_of(p), p) for p in paths]
-        if any(raw_view_reader(p.relative_to(store_root(w))) for w, p in placed):
-            self.scan_and_sync()
-            return
-        self._save_raw_file_entries([self._raw_file_entry(w["id"], store_root(w), p, []) for w, p in placed])
+        """Catalogs files that were just written, and creates the SQL views of data files among them."""
+        entries, data_files = [], []
+        for path in paths:
+            wh = self._store_of(path)
+            reader = raw_view_reader(path.relative_to(store_root(wh)))
+            if reader:
+                data_files.append((wh, path, reader))
+            else:
+                entries.append(self._raw_file_entry(wh["id"], store_root(wh), path, []))
+        if data_files:
+            with self._scan_lock:
+                files = dict(self._raw_files)
+                for wh, path, reader in data_files:
+                    mount = parse_warehouse_rel_path(path.relative_to(store_root(wh)))[0]
+                    schema_info, data_file = self._data_file(wh, mount, str(path), reader)
+                    entries.append(self._raw_file_entry(wh["id"], store_root(wh), path, schema_info))
+                    files.pop(str(path), None)
+                    if data_file:
+                        files[str(path)] = data_file
+                self._set_raw_files(files)
+        self._save_raw_file_entries(entries)
 
-    # -- Project files -----------------------------------------------------
+    def _forget_data_file(self, path: str):
+        """Removes the SQL views of a data file that was just deleted."""
+        with self._scan_lock:
+            if path in self._raw_files:
+                self._set_raw_files({p: f for p, f in self._raw_files.items() if p != path})
+
     def _project_dir(self, store: Dict[str, Any], project_id: str, mount: str = "default") -> Path:
         return store_root(store) / self.sanitize_table_name(mount) / self.sanitize_table_name(project_id)
 
@@ -1390,113 +1465,155 @@ class DuckLakeEngine:
                 self._catalog_changes(paths)
         return {"status": "success" if not errors else "partial", "files": saved, "errors": errors}
 
-    def scan_and_sync(self) -> Dict[str, Any]:
+    def start_scan(self, full: bool = False, reason: str = "manual") -> bool:
+        """Runs scan_and_sync() in the background; scan_status tells how it goes. False if one is already running."""
+        with self._scan_state_lock:
+            if self.scan_status["running"]:
+                return False
+            self.scan_status = {"running": True, "full": full, "reason": reason, "started_at": time.time()}
+
+        def run():
+            try:
+                self.scan_and_sync(full, reason)
+            except Exception as e:
+                logger.error(f"Warehouse scan ({reason}) failed: {e}")
+
+        threading.Thread(target=run, name="warehouse-scan", daemon=True).start()
+        return True
+
+    def scan_and_sync(self, full: bool = False, reason: str = "manual") -> Dict[str, Any]:
         """
-        Syncs Bronze /srv/Warehouse mounts & files into PostgreSQL `warehouse.raw_files`,
-        ensures native DuckLake catalogs (Silver & Gold) are attached and their project
-        schemas registered in `warehouse.projects`, and exposes Bronze `raw_*` temp views.
+        Syncs Bronze warehouse files into PostgreSQL `warehouse.raw_files`, registers the projects of the
+        DuckLake schemas and files found, and exposes Bronze `raw_*` temp views.
         Never writes or modifies files inside DuckLake DATA_PATHs.
+
+        Files whose place and size match what PostgreSQL has are left alone. With full, every row is
+        worked out again and compared, which is slow but also repairs the rest of a row.
         """
+        with self._scan_lock:
+            status = {"full": full, "reason": reason, "started_at": time.time()}
+            self.scan_status = {"running": True, **status}
+            try:
+                stats = self._scan(full)
+                status["result"] = stats
+                return stats
+            except Exception as e:
+                status["error"] = str(e)
+                raise
+            finally:
+                status["finished_at"] = time.time()
+                self.scan_status = {"running": False, **status}
+
+    def _scan(self, full: bool) -> Dict[str, Any]:
         stats: Dict[str, Any] = {
             "parquet_tables": 0,
             "warehouse_files": 0,
+            "new_files": 0,
+            "updated_files": 0,
+            "removed_files": 0,
             "warehouse_mounts": [],
             "projects": 0,
             "errors": [],
         }
 
+        # 1. Projects of the native DuckLake tables across Silver & Gold catalogs
         self._refresh_sandbox()
-        conn = self._get_conn()
-        # 1. Inspect native DuckLake tables across Silver & Gold catalogs
-        dl_tables = self.list_ducklake_tables()
-        stats["parquet_tables"] = len(dl_tables)
-        discovered_projects = {"default"}
-        for t in dl_tables:
-            if t.get("project_id"):
-                discovered_projects.add(t["project_id"])
+        names = ", ".join(_quote_lit(dl["id"]) for dl in self.ducklake_sources)
+        schemas = self._get_conn().execute(
+            f"SELECT schema_name, count(*) FROM duckdb_tables() WHERE database_name IN ({names}) GROUP BY 1;"
+        ).fetchall()
+        stats["parquet_tables"] = sum(count for _, count in schemas)
+        discovered_projects = {"default"} | {name for name, _ in schemas if name != "main"}
 
-        # 2. Scan all Bronze warehouse_sources (followlinks=True for cluster/, usb3/, etc.)
-        existing_wh_paths = set()
+        # 2. Find the files of all Bronze warehouse_sources (following links, for cluster/, usb3/, etc.)
+        found: Dict[str, Tuple] = {}
+        data_files: Dict[str, Tuple[Dict[str, Any], str]] = {}
+        places: Dict[Tuple[str, ...], Tuple[str, str, str]] = {}
         discovered_mounts = set()
-        new_raw_views: Dict[str, str] = {}
-        raw_stem_counts: Dict[str, int] = {}
-
-        entries: List[Tuple] = []
+        stores = {wh["id"]: wh for wh in self.warehouse_sources}
         offline = [wh["id"] for wh in self.warehouse_sources if not store_online(wh)]
         for wh in self.warehouse_sources:
             if wh["id"] in offline:
                 stats["errors"].append(f"Warehouse store '{wh['id']}' is offline ({wh['path']}); its catalog entries are kept")
                 continue
-            view_prefix = "raw" if wh is self.warehouse_sources[0] else f"raw_{wh['id']}"
-            wh_files, _ = self._walk_warehouse_root(wh)
-            for base_path, fpath in wh_files:
-                try:
-                    f_str = str(fpath)
-                    existing_wh_paths.add(f_str)
-                    schema_info: List[Dict[str, str]] = []  # filled in below, for data files
-                    entry = self._raw_file_entry(wh["id"], base_path, fpath, schema_info)
-                    mount_name = entry[2]
-                    discovered_projects.add(entry[3])
-                    discovered_mounts.add(f"{wh['id']}:{mount_name}")
-
-                    reader = raw_view_reader(Path(entry[5]))
+            root = str(store_root(wh))
+            for path, size in self._walk_warehouse_root(wh):
+                rel = path[len(root):].lstrip("/")
+                # Where a file belongs depends only on its first two folders
+                key = tuple(rel.split("/", 2)[:-1])
+                if key not in places:
+                    places[key] = parse_warehouse_rel_path(Path(*key, "file"))
+                    discovered_mounts.add(f"{wh['id']}:{places[key][0]}")
+                    discovered_projects.add(places[key][1])
+                found[path] = (wh["id"], size, *places[key])
+                if os.path.splitext(path)[1].lower() in _RAW_VIEW_READERS:
+                    reader = raw_view_reader(Path(rel))
                     if reader:
-                        source = f"{reader}({_quote_lit(str(fpath.resolve()))})"
-                        try:
-                            d_schema = conn.execute(f"DESCRIBE SELECT * FROM {source} LIMIT 0").fetchall()
-                            schema_info.extend({"name": r[0], "type": r[1]} for r in d_schema)
-                            stem_id = _sanitize_ident(fpath.stem, "raw")
-                            raw_stem_counts[stem_id] = raw_stem_counts.get(stem_id, 0) + 1
-                            new_raw_views[f"{view_prefix}_{mount_name}_{stem_id}"] = source
-                            if raw_stem_counts[stem_id] == 1:
-                                new_raw_views[f"raw_{stem_id}"] = source
-                        except Exception:
-                            pass
+                        data_files[path] = (wh, reader)
+        stats["warehouse_files"] = len(found)
 
-                    entries.append(entry)
-                    stats["warehouse_files"] += 1
-                except Exception as e:
-                    err_msg = f"Failed to catalog raw file {fpath}: {e}"
-                    logger.error(err_msg)
-                    stats["errors"].append(err_msg)
+        # 3. Data files: read their columns, and expose them as views
+        schemas_of: Dict[str, List[Dict[str, str]]] = {}
+        raw_files: Dict[str, Tuple] = {}
+        for path, (wh, reader) in data_files.items():
+            schemas_of[path], data_file = self._data_file(wh, found[path][2], path, reader)
+            if data_file:
+                raw_files[path] = data_file
+        self._set_raw_files(raw_files)
 
-        self._save_raw_file_entries(entries)
-
-        # Register discovered projects from DuckLake schemas & prune deleted Bronze files
+        # 4. Update PostgreSQL where it differs
         try:
-            with self.get_pg_connection() as pg_conn:
-                with pg_conn.cursor() as cur:
-                    for pid in discovered_projects:
-                        if pid != "default":
-                            cur.execute(
-                                """
-                                INSERT INTO warehouse.projects (project_id, display_name, description)
-                                VALUES (%s, %s, %s)
-                                ON CONFLICT (project_id) DO NOTHING;
-                                """,
-                                (pid, pid, f"Project partition for {pid}"),
-                            )
-                    cur.execute("SELECT file_path, source_id FROM warehouse.raw_files;")
-                    deleted_paths = self._gone_files(cur.fetchall(), existing_wh_paths, offline)
-                    if deleted_paths:
-                        cur.execute("DELETE FROM warehouse.raw_files WHERE file_path = ANY(%s);", (deleted_paths,))
-                    pg_conn.commit()
-        except Exception as prune_err:
-            logger.debug(f"Warehouse prune/project sync skipped: {prune_err}")
-
-        self._raw_views = new_raw_views
-        if self.config.get("ducklake", {}).get("auto_create_views", True):
-            for vname, expr in new_raw_views.items():
-                try:
-                    conn.execute(f"CREATE OR REPLACE TEMP VIEW {_quote_ident(vname)} AS SELECT * FROM {expr};")
-                except Exception:
-                    pass
+            known = self._known_files()
+        except Exception as e:
+            logger.warning(f"Warehouse files not recorded, PostgreSQL is not available: {e}")
+            stats["errors"].append(f"Files were not recorded, PostgreSQL is not available: {e}")
+        else:
+            entries: List[Tuple] = []
+            for path, details in found.items():
+                if full or path in schemas_of or known.get(path) != details:
+                    try:
+                        wh = stores[details[0]]
+                        entries.append(self._raw_file_entry(wh["id"], store_root(wh), Path(path), schemas_of.get(path, [])))
+                    except FileNotFoundError:  # deleted meanwhile
+                        continue
+                    except Exception as e:
+                        err_msg = f"Failed to catalog raw file {path!r}: {e}"
+                        logger.error(err_msg)
+                        stats["errors"].append(err_msg)
+            written = self._save_raw_file_entries(entries)
+            stats["new_files"] = min(written, sum(1 for e in entries if e[0] not in known))
+            stats["updated_files"] = written - stats["new_files"]
+            gone = self._gone_files([(p, row[0]) for p, row in known.items() if p not in found], found, offline)
+            stats["removed_files"] = self._update_projects_and_gone_files(discovered_projects, gone)
 
         stats["warehouse_mounts"] = sorted(discovered_mounts)
         stats["projects"] = len(discovered_projects)
         return stats
 
-    def _gone_files(self, rows: List[Tuple[str, str]], seen: set, offline: List[str]) -> List[str]:
+    def _update_projects_and_gone_files(self, projects: set, gone: List[str]) -> int:
+        """Registers projects that are new, and removes the entries of deleted files. Returns how many it removed."""
+        try:
+            with self.get_pg_connection() as pg_conn:
+                with pg_conn.cursor() as cur:
+                    cur.execute("SELECT project_id FROM warehouse.projects;")
+                    for pid in sorted(projects - {"default"} - {r[0] for r in cur.fetchall()}):
+                        cur.execute(
+                            """
+                            INSERT INTO warehouse.projects (project_id, display_name, description)
+                            VALUES (%s, %s, %s)
+                            ON CONFLICT (project_id) DO NOTHING;
+                            """,
+                            (pid, pid, f"Project partition for {pid}"),
+                        )
+                    if gone:
+                        cur.execute("DELETE FROM warehouse.raw_files WHERE file_path = ANY(%s);", (gone,))
+                    pg_conn.commit()
+            return len(gone)
+        except Exception as e:
+            logger.warning(f"Could not update projects and deleted files in PostgreSQL: {e}")
+            return 0
+
+    def _gone_files(self, rows: List[Tuple[str, str]], seen: Any, offline: List[str]) -> List[str]:
         """
         Catalog entries to remove after a scan, from (path, store) rows: deleted files, and files of stores
         that are no longer configured. Those of an offline store are kept, as its drive may come back.
@@ -1759,7 +1876,7 @@ class DuckLakeEngine:
                 return candidate
         if "/" not in filename:
             for wh in stores:
-                for _, fpath in self._walk_warehouse_root(wh)[0]:
+                for fpath in (Path(path) for path, _ in self._walk_warehouse_root(wh)):
                     if fpath.name == filename:
                         return fpath
         return None
@@ -2074,8 +2191,12 @@ class DuckLakeEngine:
             logger.error(f"Failed to compact files: {e}")
             return {"status": "error", "error": str(e)}
 
-    def expire_snapshots(self, older_than_days: Optional[int] = None, tier: Optional[str] = None) -> Dict[str, Any]:
-        """Expires old snapshots using native CALL ducklake_expire_snapshots()."""
+    def expire_snapshots(self, older_than_days: Optional[int] = None, tier: Optional[str] = None,
+                         dry_run: bool = False) -> Dict[str, Any]:
+        """
+        Expires old snapshots using native CALL ducklake_expire_snapshots(). The current one always stays.
+        With dry_run, only counts those it would expire.
+        """
         days = int(older_than_days if older_than_days is not None else self.config.get("ducklake", {}).get("expire_older_than_days", 30))
         sources = [self._get_ducklake_source(tier)] if tier else self.ducklake_sources
         conn = self._get_conn()
@@ -2083,28 +2204,55 @@ class DuckLakeEngine:
         try:
             for dl in sources:
                 rows = conn.execute(
-                    f"CALL ducklake_expire_snapshots({_quote_lit(dl['id'])}, older_than => CURRENT_TIMESTAMP - INTERVAL '{days} days');"
+                    f"CALL ducklake_expire_snapshots({_quote_lit(dl['id'])}, older_than => CURRENT_TIMESTAMP - INTERVAL '{days} days', dry_run => {str(dry_run).lower()});"
                 ).fetchall()
                 expired += len(rows)
-            return {"status": "success", "expired_snapshots": expired}
+            return {"status": "success", "expired_snapshots": expired, "dry_run": dry_run}
         except Exception as e:
             return {"status": "error", "error": str(e)}
 
     def cleanup_old_files(self, tier: Optional[str] = None, cleanup_all: bool = False) -> Dict[str, Any]:
-        """Removes unreferenced/expired Parquet files using native CALL ducklake_cleanup_old_files()."""
+        """
+        Removes unreferenced/expired Parquet files using native CALL ducklake_cleanup_old_files().
+        With cleanup_all, the empty folders of dropped tables and projects go too.
+        """
         sources = [self._get_ducklake_source(tier)] if tier else self.ducklake_sources
         conn = self._get_conn()
-        cleaned = 0
+        cleaned = freed = folders = 0
         try:
             for dl in sources:
-                flag = "true" if cleanup_all else "false"
-                rows = conn.execute(
-                    f"CALL ducklake_cleanup_old_files({_quote_lit(dl['id'])}, cleanup_all => {flag});"
-                ).fetchall()
-                cleaned += len(rows)
-            return {"status": "success", "cleaned_files": cleaned}
+                call = f"CALL ducklake_cleanup_old_files({_quote_lit(dl['id'])}, cleanup_all => {str(cleanup_all).lower()}"
+                for row in conn.execute(f"{call}, dry_run => true);").fetchall():
+                    try:
+                        freed += os.path.getsize(os.path.join(dl["data_path"], row[0]))
+                    except OSError:
+                        pass
+                cleaned += len(conn.execute(f"{call});").fetchall())
+                if cleanup_all and not _is_uri(dl["data_path"]):
+                    folders += self._remove_unused_table_folders(conn, dl)
+            return {"status": "success", "cleaned_files": cleaned, "freed_bytes": freed, "removed_folders": folders}
         except Exception as e:
             return {"status": "error", "error": str(e)}
+
+    @staticmethod
+    def _remove_unused_table_folders(conn: duckdb.DuckDBPyConnection, dl: Dict[str, Any]) -> int:
+        """Removes empty <project>/<table> folders that no table uses. rmdir never takes a folder with files in it."""
+        root = Path(dl["data_path"])
+        # Listed before asking for the tables, so a table created meanwhile can't lose its folder
+        folders = [p for pattern in ("*/*", "*") for p in root.glob(pattern) if p.is_dir() and not p.is_symlink()]
+        db = _quote_lit(dl["id"])
+        used = {root / r[0] for r in conn.execute(f"SELECT schema_name FROM duckdb_schemas() WHERE database_name = {db};").fetchall()}
+        used |= {root / r[0] / r[1] for r in conn.execute(
+            f"SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = {db};").fetchall()}
+        removed = 0
+        for folder in folders:
+            if folder not in used:
+                try:
+                    folder.rmdir()
+                    removed += 1
+                except OSError:
+                    pass
+        return removed
 
     # ==========================================================================
     # Bronze Warehouse File Writes & Previews
@@ -2529,8 +2677,7 @@ class DuckLakeEngine:
                         conn.commit()
             except Exception:
                 pass
-            if safe_path.suffix.lower() in _RAW_VIEW_READERS:
-                self.scan_and_sync()
+            self._forget_data_file(full_str)
             return {"status": "success", "message": f"File '{filename}' deleted"}, 200
         except Exception as e:
             logger.error(f"Failed to delete warehouse file {filename}: {e}")

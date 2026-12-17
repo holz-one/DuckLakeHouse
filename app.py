@@ -164,7 +164,7 @@ def load_server_config(filepath: Optional[Path] = None) -> Dict[str, Any]:
             # X-Forwarded-For / X-Real-IP are only honoured when the direct peer is one of these
             # (e.g. Caddy on the same host). Requests from anywhere else use the socket address.
             "trusted_proxies": ["127.0.0.1/32", "::1/128"],
-            # Networks allowed to change config, certificates, SSH app enrollment and services.
+            # Networks allowed to change config, certificates and services.
             "admin_cidrs": ["10.0.2.0/24", "127.0.0.1/32", "::1/128"],
         },
         # Admin sign-in. Takes effect once an admin is enrolled with `python auth.py add <email>`.
@@ -364,7 +364,7 @@ def require_ai_network(f):
 # ==============================================================================
 try:
     init_postgres_metadata(CONFIG)
-    init_cert_tables(get_pg_connection)
+    init_cert_tables(lambda: get_pg_connection(CONFIG))
 except Exception as _e:
     logger.warning(f"Deferred PostgreSQL initialization: {_e}")
 
@@ -551,16 +551,14 @@ def apply_cors_and_headers(response):
         response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-API-Key, X-Requested-With"
     return response
 
-# Endpoints that change server configuration, certificates, SSH-enrolled apps or system
-# services. Once an admin is enrolled these require sign-in; until then they are limited to
+# Endpoints that change server configuration, certificates or system services. Once an admin
+# is enrolled these require sign-in; until then they are limited to
 # security.admin_cidrs.
 ADMIN_ENDPOINTS = {
     "adminer_service_control", "ai_service_control", "remote_ai_control",
     "server_config_endpoint", "ducklake_options",
     "certs_config_endpoint", "certs_generate_endpoint", "certs_apply_caddy_endpoint",
     "certs_create_token_endpoint", "certs_revoke_token_endpoint",
-    "certs_apps_collection", "certs_app_item", "certs_app_test",
-    "certs_app_deploy", "certs_apps_deploy_all",
     "local_ca_init_endpoint", "local_ca_certs_collection", "local_ca_cert_revoke",
     "local_ca_cert_delete", "local_ca_cert_install_token",
     "api_keys_collection", "api_key_item",
@@ -1043,43 +1041,6 @@ def certs_bearer_pull_endpoint():
         return jsonify(res), 200
     return send_file(io.BytesIO(res), as_attachment=True, download_name="ssl-bundle.tar.gz", mimetype="application/gzip")
 
-@app.route("/certs/apps", methods=["GET", "POST"])
-def certs_apps_collection():
-    """List or enroll/update applications for automated keyless SSH SSL key deployment."""
-    if request.method == "GET":
-        return jsonify({
-            "status": "success",
-            "apps": cert_manager.list_enrolled_apps(),
-            "ssh_public_key": cert_manager.get_ssh_public_key(),
-        })
-    body = request.get_json(silent=True) or {}
-    res, code = cert_manager.enroll_app(body)
-    return jsonify(res), code
-
-@app.route("/certs/apps/<int:app_id>", methods=["DELETE"])
-def certs_app_item(app_id):
-    """Unenroll an application."""
-    res, code = cert_manager.delete_enrolled_app(app_id)
-    return jsonify(res), code
-
-@app.route("/certs/apps/<int:app_id>/test", methods=["POST"])
-def certs_app_test(app_id):
-    """Test keyless SSH connectivity and SSL directory writeability for an enrolled app."""
-    res, code = cert_manager.test_app_ssh(app_id)
-    return jsonify(res), code
-
-@app.route("/certs/apps/<int:app_id>/deploy", methods=["POST"])
-def certs_app_deploy(app_id):
-    """Deploy fullchain.pem & privkey.pem to an enrolled app via keyless SSH."""
-    res, code = cert_manager.deploy_to_app(app_id, client_ip=get_client_ip())
-    return jsonify(res), code
-
-@app.route("/certs/apps/deploy-all", methods=["POST"])
-def certs_apps_deploy_all():
-    """Deploy SSL certificates to all enrolled apps with auto_sync enabled."""
-    res = cert_manager.deploy_to_all_apps(client_ip=get_client_ip())
-    return jsonify({"status": "success", **res})
-
 
 # ------------------------------------------------------------------------------
 # Local Internal CA (PostgreSQL mTLS, App Auth, Browser .p12, curl | bash)
@@ -1518,6 +1479,15 @@ def ducklake_sync():
     stats = ducklake_engine.scan_and_sync()
     return jsonify({"status": "success", "synced": stats})
 
+@app.route("/ducklake/scan", methods=["GET", "POST"])
+def ducklake_scan():
+    """Starts a Warehouse scan in the background (POST, `full` to check every row again), or tells how the last one went."""
+    if request.method == "POST":
+        body = request.get_json(silent=True) or {}
+        started = ducklake_engine.start_scan(full=body.get("full") is True)
+        return jsonify({"status": "success", "started": started, "scan": ducklake_engine.scan_status}), 202
+    return jsonify({"status": "success", "scan": ducklake_engine.scan_status})
+
 @app.route("/ducklake/convert", methods=["POST"])
 def ducklake_convert():
     """Promotes a raw Bronze warehouse dataset (CSV/JSON/Parquet) into Silver or Gold via DuckDB SQL."""
@@ -1644,11 +1614,13 @@ def project_compact(project_id):
 
 @app.route("/ducklake/expire", methods=["POST"])
 def ducklake_expire():
-    """Expires old snapshots via native CALL ducklake_expire_snapshots."""
+    """Expires old snapshots via native CALL ducklake_expire_snapshots, or counts them with `dry_run`."""
     body = request.get_json(silent=True) or {}
     days = body.get("older_than_days")
     tier = body.get("tier")
-    res = ducklake_engine.expire_snapshots(older_than_days=days, tier=tier)
+    if days is not None and (not isinstance(days, int) or isinstance(days, bool) or days < 0):
+        return jsonify({"status": "error", "error": "'older_than_days' must be a whole number, 0 or more"}), 400
+    res = ducklake_engine.expire_snapshots(older_than_days=days, tier=tier, dry_run=body.get("dry_run") is True)
     return jsonify(res)
 
 @app.route("/ducklake/cleanup", methods=["POST"])
@@ -2592,6 +2564,16 @@ def generate_openapi_spec() -> Dict[str, Any]:
                     "responses": {"200": {"description": "Synchronization summary"}}
                 }
             },
+            "/ducklake/scan": {
+                "get": {
+                    "summary": "State and result of the last Warehouse scan",
+                    "responses": {"200": {"description": "Scan status"}}
+                },
+                "post": {
+                    "summary": "Command: Start a Warehouse scan in the background ({\"full\": true} checks every row again)",
+                    "responses": {"202": {"description": "Scan status; `started` is false if one was already running"}}
+                }
+            },
             "/v1/models": {
                 "get": {
                     "summary": "List AI models (OpenAI format, Restricted to 10.0.2.0/24)",
@@ -2817,16 +2799,6 @@ def generate_openapi_spec() -> Dict[str, Any]:
                     "responses": {"200": {"description": "SSL bundle or JSON PEM payload"}}
                 }
             },
-            "/certs/apps": {
-                "get": {"summary": "List SSH-enrolled apps for automated SSL distribution", "responses": {"200": {"description": "Enrolled apps"}}},
-                "post": {"summary": "Enroll or update an application (Flask/Gunicorn/Nginx/Caddy) for SSH SSL push", "responses": {"200": {"description": "Enrolled app"}}}
-            },
-            "/certs/apps/{app_id}/deploy": {
-                "post": {"summary": "Push SSL cert & private key to enrolled app over keyless SSH", "responses": {"200": {"description": "Deployment status"}}}
-            },
-            "/certs/apps/deploy-all": {
-                "post": {"summary": "Push SSL cert & key to all auto-sync enrolled apps", "responses": {"200": {"description": "Sync summary"}}}
-            },
             "/local-ca/status": {
                 "get": {"summary": "Inspect internal Local Root CA and issued certificates", "responses": {"200": {"description": "Local CA status"}}}
             },
@@ -2905,16 +2877,11 @@ def main():
     parser.add_argument("--config", type=str, default="server.yaml", help="Path to server.yaml")
     parser.add_argument("--host", type=str, default=None, help="Server host binding")
     parser.add_argument("--port", type=int, default=None, help="Server port binding")
-    parser.add_argument("--no-scan", action="store_true", help="Skip initial storage scan")
     args = parser.parse_args()
 
     # Initialize PostgreSQL metadata schemas
     init_postgres_metadata(CONFIG)
     ai_engine.sync_models()
-
-    # Auto-scan storage on startup
-    if not args.no_scan and CONFIG["ducklake"].get("auto_scan_on_startup", True):
-        ducklake_engine.scan_and_sync()
 
     host = args.host or CONFIG["server"].get("host", "0.0.0.0")
     port = args.port or CONFIG["server"].get("port", 5000)
