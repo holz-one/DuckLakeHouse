@@ -90,3 +90,17 @@ def test_tables_take_files_and_records(query, path, tmp_path):
     assert query("SELECT n FROM t ORDER BY n", project_id="app_db")["rows"] == [[1], [1], [2], [3]]
     assert http.patch(path, data=b"", content_type="text/csv").status_code == 400
     assert http.patch(path, json=[]).status_code == 400
+
+
+def test_status_counts_tables_without_opening_them(query, monkeypatch):
+    def count():
+        return query.http.get("/status").get_json()["storage"]["parquet_tables_count"]
+
+    before = count()
+    query("CREATE SCHEMA gold.app_db")
+    query("CREATE TABLE silver.app_db.a (n INTEGER)")
+    query("CREATE TABLE gold.app_db.b (n INTEGER)")
+    assert len(query.engine.list_ducklake_tables()) == before + 2
+
+    monkeypatch.setattr(query.engine, "list_ducklake_tables", lambda *a, **k: pytest.fail("opens every table"))
+    assert count() == before + 2

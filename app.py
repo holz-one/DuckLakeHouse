@@ -798,7 +798,7 @@ def get_status():
         logger.debug(f"Status check PG error: {e}")
 
     try:
-        table_count = len(ducklake_engine.list_ducklake_tables())
+        table_count = ducklake_engine.count_ducklake_tables()
     except Exception:
         pass
 
