@@ -147,6 +147,11 @@ certificates:
       target: "127.0.0.1:5000"
       enabled: true
       tls: true
+    - subdomain: "warehouse"  # the Warehouse file server; set server.warehouse_url to its address too
+      type: "proxy"
+      target: "127.0.0.1:5001"
+      enabled: true
+      tls: true
     - subdomain: "adminer"
       type: "proxy"
       target: "127.0.0.1:8080"
