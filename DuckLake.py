@@ -1506,6 +1506,12 @@ class DuckLakeEngine:
         return [p for p, store in rows if p not in seen and store not in offline
                 and (store not in configured or not os.path.exists(p))]
 
+    def count_ducklake_tables(self) -> int:
+        """Number of Silver and Gold tables. list_ducklake_tables() opens every table, so it is slow for this."""
+        names = ", ".join(_quote_lit(dl["id"]) for dl in self.ducklake_sources)
+        sql = f"SELECT count(*) FROM duckdb_tables() WHERE database_name IN ({names});"
+        return self._get_conn().execute(sql).fetchone()[0]
+
     def list_ducklake_tables(self, tier: Optional[str] = None, project_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """Queries registered tables directly from attached DuckLake catalogs (Silver & Gold)."""
         conn = self._get_conn()
