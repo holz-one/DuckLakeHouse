@@ -85,6 +85,8 @@ def load_server_config(filepath: Optional[Path] = None) -> Dict[str, Any]:
             "max_upload_size_mb": 250,
         },
         "ducklake": {
+            # False: this server only has a Warehouse; another one has the lake
+            "enabled": True,
             "memory_limit": "1GB",
             "threads": 4,
             "max_query_rows": 5000,

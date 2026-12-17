@@ -399,7 +399,7 @@
         <!-- Navigation Tabs -->
         <div class="tabs">
             <button class="tab-btn active" onclick="switchTab('projects-tab')">📁 Projects</button>
-            <button class="tab-btn" onclick="switchTab('lake-tab')">🦆 Analytics</button>
+            <button class="tab-btn" data-needs-lake onclick="switchTab('lake-tab')">🦆 Analytics</button>
             <button class="tab-btn" onclick="switchTab('warehouse-tab')">📦 Warehouse</button>
             <button class="tab-btn" onclick="switchTab('import-tab')">📥 Import</button>
             <button class="tab-btn" onclick="switchTab('ai-tab')">🤖 AI</button>
@@ -491,7 +491,8 @@
                 <div class="panel-header">
                     <h2>📦 Warehouse Storage</h2>
                     <div class="btn-group">
-                        <button class="btn" onclick="rescanStorage()">🔄 Rescan Storage & Sync Metadata</button>
+                        <select id="warehouseServerSelect" class="form-input" aria-label="Server" style="display:none; width:auto; padding:4px 8px;" onchange="loadWarehouse()"></select>
+                        <button class="btn" id="rescanButton" onclick="rescanStorage()">🔄 Rescan Storage & Sync Metadata</button>
                     </div>
                 </div>
 
@@ -586,7 +587,7 @@
                 </div>
                 <div class="ingest-grid">
                     <!-- 1. Upload to DuckLake -->
-                    <div class="ingest-card">
+                    <div class="ingest-card" data-needs-lake>
                         <h4>🦆 Ingest to DuckLake</h4>
                         <p>Upload CSV, JSON, or Parquet file directly into DuckLake Silver (/srv/DuckLakeSilver via DuckDB SQL).</p>
                         <input type="file" id="ducklakeFileInput" class="form-input" accept=".parquet,.pq,.csv,.tsv,.json,.jsonl">
@@ -602,7 +603,7 @@
                     </div>
 
                     <!-- 2. Insert JSON Records -->
-                    <div class="ingest-card">
+                    <div class="ingest-card" data-needs-lake>
                         <h4>📝 Insert JSON Records</h4>
                         <p>Append or replace rows in a DuckLake Parquet table via JSON payload.</p>
                         <input type="text" id="insertTableName" class="form-input" placeholder="Table name (e.g. metrics)">
@@ -878,13 +879,13 @@
                         <button class="btn" data-scan onclick="startScan(true)">Full check</button>
                         <p style="font-size:0.75rem;">The full check compares every detail of every file, so it takes longer. Use it after an upgrade, or if a file is listed wrongly.</p>
                     </div>
-                    <div class="ingest-card">
+                    <div class="ingest-card" data-needs-lake>
                         <h4>📦 Tidy up tables</h4>
                         <p>Small changes are kept in PostgreSQL first. This writes them to Parquet files, and joins small files into bigger ones. No data is removed.</p>
                         <button class="btn" onclick="runMaintenance(this, 'flush')">Write small changes to files</button>
                         <button class="btn" onclick="runMaintenance(this, 'compact')">Join small files</button>
                     </div>
-                    <div class="ingest-card">
+                    <div class="ingest-card" data-needs-lake>
                         <h4>🧹 Delete old versions</h4>
                         <p>Frees the space of dropped tables and replaced data. Current data stays, but you can't go back to the deleted versions.</p>
                         <label style="font-size:0.82rem;">Delete versions older than
@@ -1685,6 +1686,7 @@
         let cachedParquetTables = [];
         let cachedRawFiles = [];
         let cachedCategories = [];
+        let hasLake = true;
         let rawFilesSearchTimeout = null;
 
         function switchTab(tabId) {
@@ -1711,6 +1713,7 @@
                 watchScan();
             }
             if (tabId === 'projects-tab') fetchProjects();
+            if (tabId === 'warehouse-tab') fetchWarehouseServers();
             if (tabId === 'ai-tab') fetchAiModels();
             if (tabId === 'local-ca-tab') {
                 fetchLocalCaStatus();
@@ -1898,8 +1901,8 @@
                             <span class="project-stat-pill">💾 <b>${(p.total_bytes / (1024 * 1024)).toFixed(2)} MB</b> total</span>
                         </div>
                         <div class="project-paths-box">
-                            <div><b>Silver:</b> ${escapeHtml(p.silver_dir || ('/srv/DuckLakeSilver/' + (isDefault ? 'main' : p.project_id)))}</div>
-                            <div><b>Gold:</b> ${escapeHtml(p.gold_dir || ('/srv/DuckLakeGold/' + (isDefault ? 'main' : p.project_id)))}</div>
+                            <div data-needs-lake ${hasLake ? '' : 'style="display:none"'}><b>Silver:</b> ${escapeHtml(p.silver_dir || ('/srv/DuckLakeSilver/' + (isDefault ? 'main' : p.project_id)))}</div>
+                            <div data-needs-lake ${hasLake ? '' : 'style="display:none"'}><b>Gold:</b> ${escapeHtml(p.gold_dir || ('/srv/DuckLakeGold/' + (isDefault ? 'main' : p.project_id)))}</div>
                             <div><b>Bronze:</b> ${escapeHtml(p.warehouse_dir || ('/srv/Warehouse/default/' + p.project_id))}</div>
                         </div>
                         <div class="btn-group" style="margin-top:auto;">
@@ -3168,10 +3171,97 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                 updateParquetProjectFilterOptions(cachedParquetTables);
                 renderParquetTables();
 
-                renderWarehouseStores((data.sources || {}).warehouse_sources || []);
+                localWarehouse = {
+                    stores: (data.sources || {}).warehouse_sources || [], categories: data.categories || [], files: data.raw_files || []
+                };
+                // Uploads always go to this server
+                fillStores('warehouseStoreSelect', '<option value="">Store: automatic</option>', localWarehouse.stores.filter(s => s.online && !s.read_only));
+                if (!warehouseNode()) showLocalWarehouse();
+            } catch (err) {
+                console.error("Catalog fetch error:", err);
+            }
+        }
 
-                // 2. Warehouse Categories Table
-                cachedCategories = data.categories || [];
+        // ==================== Warehouse, here or on a linked server ====================
+        let localWarehouse = { stores: [], categories: [], files: [] };
+        let nodeFilesRequest = 0;
+
+        function warehouseNode() {
+            return document.getElementById('warehouseServerSelect').value;
+        }
+
+        async function fetchWarehouseServers() {
+            let nodes = [];
+            try {
+                nodes = (await nodeRequest('/nodes')).nodes;
+            } catch { /* only administrators see linked servers */ }
+            const select = document.getElementById('warehouseServerSelect');
+            const current = select.value;
+            select.innerHTML = '<option value="">This server</option>' +
+                nodes.map(n => `<option value="${n.id}">${escapeHtml(n.name)}</option>`).join('');
+            select.style.display = nodes.length ? '' : 'none';
+            if (nodes.some(n => String(n.id) === current)) select.value = current;
+            else if (current) loadWarehouse();
+        }
+
+        function showLocalWarehouse() {
+            renderWarehouseStores(localWarehouse.stores);
+            renderWarehouseCategories(localWarehouse.categories);
+            updateRawFilesFilterOptions(localWarehouse.categories, localWarehouse.files);
+            cachedRawFiles = localWarehouse.files;
+            renderWarehouseFilesTable();
+        }
+
+        async function loadWarehouse() {
+            const node = warehouseNode();
+            document.getElementById('rescanButton').style.display = node ? 'none' : '';
+            document.getElementById('rawFilesProjectSelect').style.display = node ? 'none' : '';
+            ['rawFilesStoreSelect', 'rawFilesCategorySelect', 'rawFilesProjectSelect', 'rawFilesFormatSelect'].forEach(id => {
+                document.getElementById(id).value = 'all';
+            });
+            nodeFilesRequest++;
+            if (!node) return showLocalWarehouse();
+            cachedRawFiles = [];
+            renderWarehouseStores([]);
+            renderWarehouseCategories([]);
+            document.getElementById('warehouseFilesBody').innerHTML = '';
+            document.getElementById('rawFilesStatsSummary').textContent = 'Connecting…';
+            try {
+                const data = await nodeRequest(`/nodes/${node}/warehouse`);
+                if (warehouseNode() !== node) return;
+                renderWarehouseStores(data.stores);
+                renderWarehouseCategories(data.categories);
+                const formats = data.categories.flatMap(c => c.formats || []).map(format => ({ format }));
+                updateRawFilesFilterOptions(data.categories, formats);
+            } catch (err) {
+                if (warehouseNode() === node) document.getElementById('rawFilesStatsSummary').textContent = err.message;
+                return;
+            }
+            renderWarehouseFilesTable();
+        }
+
+        async function searchNodeFiles(node) {
+            const request = ++nodeFilesRequest;  // a slow older answer must not replace a newer one
+            const stats = document.getElementById('rawFilesStatsSummary');
+            const params = new URLSearchParams({ limit: 500, q: document.getElementById('rawFilesSearchInput').value.trim() });
+            for (const name of ['Store', 'Category', 'Format']) {
+                const value = document.getElementById(`rawFiles${name}Select`).value;
+                if (value && value !== 'all') params.set(name.toLowerCase(), value);
+            }
+            let data;
+            try {
+                data = await nodeRequest(`/nodes/${node}/warehouse/files?${params}`);
+            } catch (err) {
+                if (request === nodeFilesRequest) stats.textContent = err.message;
+                return;
+            }
+            if (request !== nodeFilesRequest) return;
+            showWarehouseFiles(data.files, data.total_count);
+            stats.textContent = `Showing ${data.files.length.toLocaleString()} of ${data.total_count.toLocaleString()} files on the linked server`;
+        }
+
+        function renderWarehouseCategories(categories) {
+                cachedCategories = categories;
                 const cBody = document.getElementById('warehouseCategoriesBody');
                 const catBadge = document.getElementById('categoriesSummaryBadge');
                 cBody.innerHTML = '';
@@ -3204,16 +3294,6 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                     catBadge.textContent = '0 categories';
                     cBody.innerHTML = '<tr><td colspan="6" style="color:#8b949e;">No categories detected in the Warehouse.</td></tr>';
                 }
-
-                // Update filter dropdown options
-                updateRawFilesFilterOptions(data.categories || [], data.raw_files || []);
-
-                // 3. Raw Warehouse Files
-                cachedRawFiles = data.raw_files || [];
-                renderWarehouseFilesTable();
-            } catch (err) {
-                console.error("Catalog fetch error:", err);
-            }
         }
 
         function formatGb(bytes) {
@@ -3231,14 +3311,14 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                     <td>${s.online ? `${formatGb(s.disk_free_bytes)} of ${formatGb(s.disk_total_bytes)}` : '-'}</td>
                 </tr>`).join('');
 
-            const fill = (id, first, list) => {
-                const select = document.getElementById(id);
-                const current = select.value;
-                select.innerHTML = first + list.map(s => `<option value="${escapeHtml(s.id)}">Store: ${escapeHtml(s.id)}</option>`).join('');
-                if (list.some(s => s.id === current)) select.value = current;
-            };
-            fill('rawFilesStoreSelect', '<option value="all">All Stores</option>', stores);
-            fill('warehouseStoreSelect', '<option value="">Store: automatic</option>', stores.filter(s => s.online && !s.read_only));
+            fillStores('rawFilesStoreSelect', '<option value="all">All Stores</option>', stores);
+        }
+
+        function fillStores(id, first, list) {
+            const select = document.getElementById(id);
+            const current = select.value;
+            select.innerHTML = first + list.map(s => `<option value="${escapeHtml(s.id)}">Store: ${escapeHtml(s.id)}</option>`).join('');
+            if (list.some(s => s.id === current)) select.value = current;
         }
 
         function warehouseFileUrl(path, store) {
@@ -3316,9 +3396,8 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
         }
 
         function renderWarehouseFilesTable() {
-            const wBody = document.getElementById('warehouseFilesBody');
             const statsSummary = document.getElementById('rawFilesStatsSummary');
-            if (!wBody) return;
+            if (warehouseNode()) return searchNodeFiles(warehouseNode());
 
             const q = (document.getElementById('rawFilesSearchInput')?.value || '').trim().toLowerCase();
             const selectedCat = document.getElementById('rawFilesCategorySelect')?.value || 'all';
@@ -3362,6 +3441,12 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                     (q ? ` [Query: "${q}"]` : '');
             }
 
+            showWarehouseFiles(filtered, filtered.length);
+        }
+
+        function showWarehouseFiles(filtered, total) {
+            const node = warehouseNode();
+            const wBody = document.getElementById('warehouseFilesBody');
             wBody.innerHTML = '';
             if (filtered.length > 0) {
                 const displayRows = filtered.slice(0, 500);
@@ -3372,7 +3457,7 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                     const sizeStr = w.file_size_bytes >= 1024 * 1024
                         ? (w.file_size_bytes / (1024 * 1024)).toFixed(2) + ' MB'
                         : (w.file_size_bytes / 1024).toFixed(1) + ' KB';
-                    const isConvertible = ['csv', 'tsv', 'json', 'jsonl'].includes((w.format || '').toLowerCase());
+                    const isConvertible = !node && hasLake && ['csv', 'tsv', 'json', 'jsonl'].includes((w.format || '').toLowerCase());
 
                     const tr = document.createElement('tr');
                     tr.innerHTML = `
@@ -3386,15 +3471,16 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                             ${mediaKind(w.format) ? `<button class="btn" style="padding:2px 8px; font-size:0.75rem;" ${fileData} data-kind="${mediaKind(w.format)}" onclick="playWarehouseFile(this.dataset.path, this.dataset.store, this.dataset.kind)">▶ Play</button>` : ''}
                             <button class="btn" style="padding:2px 8px; font-size:0.75rem;" ${fileData} title="Copy a link that works without a key for 12 hours" onclick="copyWarehouseLink(this)">🔗 Link</button>
                             ${isConvertible ? `<button class="btn" style="padding:2px 8px; font-size:0.75rem;" ${fileData} onclick="convertToParquet(this.dataset.path, this.dataset.store)">Convert</button>` : ''}
+                            ${node ? `<button class="btn" style="padding:2px 8px; font-size:0.75rem;" ${fileData} onclick="downloadNodeFile(this.dataset.path, this.dataset.store)">Download</button>` : `
                             <a href="${escapeHtml(warehouseFileUrl(filePath, w.store))}" class="btn" style="padding:2px 8px; font-size:0.75rem; text-decoration:none;">Download</a>
-                            <button class="btn btn-danger" style="padding:2px 8px; font-size:0.75rem;" ${fileData} onclick="deleteWarehouseFile(this.dataset.path, this.dataset.store)">Delete</button>
+                            <button class="btn btn-danger" style="padding:2px 8px; font-size:0.75rem;" ${fileData} onclick="deleteWarehouseFile(this.dataset.path, this.dataset.store)">Delete</button>`}
                         </td>
                     `;
                     wBody.appendChild(tr);
                 });
-                if (filtered.length > 500) {
+                if (total > displayRows.length) {
                     const tr = document.createElement('tr');
-                    tr.innerHTML = `<td colspan="6" style="color:#8b949e; text-align:center; padding:10px;">... and ${filtered.length - 500} more files. Use the search box above to narrow down results.</td>`;
+                    tr.innerHTML = `<td colspan="6" style="color:#8b949e; text-align:center; padding:10px;">... and ${(total - displayRows.length).toLocaleString()} more files. Use the search box above to narrow down results.</td>`;
                     wBody.appendChild(tr);
                 }
             } else {
@@ -3407,10 +3493,14 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
             document.getElementById('previewModalFileName').textContent = filePath;
             document.getElementById('previewModalBody').textContent = 'Loading file preview...';
             document.getElementById('previewModalMeta').textContent = '';
-            document.getElementById('previewModalDownloadBtn').href = warehouseFileUrl(filePath, store);
+            const node = warehouseNode();
+            const download = document.getElementById('previewModalDownloadBtn');
+            download.href = node ? '#' : warehouseFileUrl(filePath, store);
+            download.onclick = node ? event => { event.preventDefault(); downloadNodeFile(filePath, store); } : null;
 
             try {
-                const res = await fetch(warehouseFileUrl(filePath, store) + '&preview=true&max_lines=300');
+                const res = await fetch(node ? `/nodes/${node}/warehouse/preview?${new URLSearchParams({ path: filePath, store })}`
+                    : warehouseFileUrl(filePath, store) + '&preview=true&max_lines=300');
                 const data = await res.json();
                 if (data.status === 'success') {
                     const sizeStr = data.file_size_bytes >= 1024 * 1024 
@@ -3444,15 +3534,24 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
         }
 
         // A temporary address on the Warehouse file server, as players can't send an API key
-        async function warehouseLink(path, store) {
-            const res = await fetch('/warehouse/links', {
+        async function warehouseLink(path, store, download = false) {
+            const node = warehouseNode();
+            const res = await fetch(node ? `/nodes/${node}/warehouse/links` : '/warehouse/links', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ path, store })
+                body: JSON.stringify({ path, store, download })
             });
             const data = await res.json();
             if (data.status !== 'success') throw new Error(data.error || `HTTP ${res.status}`);
             return data.url;
+        }
+
+        async function downloadNodeFile(path, store) {
+            try {
+                location.href = await warehouseLink(path, store, true);
+            } catch (err) {
+                alert('The file could not be downloaded: ' + err.message);
+            }
         }
 
         async function playWarehouseFile(path, store, kind) {
@@ -3780,6 +3879,11 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                 const res = await fetch('/status');
                 const data = await res.json();
 
+                if (data.storage.lake === false && hasLake) {  // this server only has a Warehouse
+                    hasLake = false;
+                    document.querySelectorAll('[data-needs-lake]').forEach(el => { el.style.display = 'none'; });
+                    if (!warehouseNode()) renderWarehouseFilesTable();
+                }
                 document.getElementById('statClientIp').textContent = data.client.ip;
                 document.getElementById('statAiStatus').textContent = data.client.ai_inference_allowed ? "Permitted" : "Restricted";
                 document.getElementById('statAiStatus').style.color = data.client.ai_inference_allowed ? "#3fb950" : "#e3b341";
@@ -4397,13 +4501,13 @@ ducklake.${base} {
             });
         }
 
-        window.onload = function() {
-            fetchStatus();
+        window.onload = async function() {
+            await fetchStatus();
             fetchProjects();
             fetchCatalog();
             fetchAiModels();
             fetchAiChatStatus();
-            runQuery();
+            if (hasLake) runQuery();
         };
     </script>
 </body>
