@@ -492,6 +492,7 @@
                     <h2>📦 Warehouse Storage</h2>
                     <div class="btn-group">
                         <select id="warehouseServerSelect" class="form-input" aria-label="Server" style="display:none; width:auto; padding:4px 8px;" onchange="loadWarehouse()"></select>
+                        <a class="btn" href="/upload" target="_blank" style="text-decoration:none;">⬆️ Upload files</a>
                         <button class="btn" id="rescanButton" onclick="rescanStorage()">🔄 Rescan Storage & Sync Metadata</button>
                     </div>
                 </div>
@@ -813,6 +814,10 @@
                         <code id="apiKeyValue" style="flex:1; word-break:break-all; color:#79c0ff;"></code>
                         <button class="btn" onclick="copyCodeBlock('apiKeyValue')">📋 Copy</button>
                         <button class="btn" onclick="hideApiKey()">Done</button>
+                    </div>
+                    <div id="apiKeyPhone" style="display:none; margin-top:12px;">
+                        <p style="font-size:0.85rem; margin-bottom:8px;">To upload from a phone, scan this with its camera. The code contains the key.</p>
+                        <canvas id="apiKeyQr" role="img" aria-label="Code that opens the upload app with this key" style="image-rendering:pixelated; width:230px; background:#fff;"></canvas>
                     </div>
                 </div>
                 <p id="apiKeyMsg" role="status" style="font-size:0.85rem; color:#f85149; margin-top:8px;"></p>
@@ -2768,13 +2773,27 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
             if (!data) return;
             document.getElementById('apiKeyResultName').textContent = data.app_name;
             document.getElementById('apiKeyValue').textContent = data.api_key;
+            showUploadQr(readOnly.checked ? null : data.upload_qr);
             document.getElementById('apiKeyResult').style.display = '';
             name.value = network.value = '';
             certs.checked = readOnly.checked = warehouseOnly.checked = false;
             fetchApiKeys();
         }
 
+        function showUploadQr(rows) {
+            const canvas = document.getElementById('apiKeyQr');
+            document.getElementById('apiKeyPhone').style.display = rows ? '' : 'none';
+            canvas.width = canvas.height = rows ? rows.length + 8 : 0;  // with the empty border that scanners need
+            if (!rows) return;
+            const pen = canvas.getContext('2d');
+            pen.fillStyle = '#fff';
+            pen.fillRect(0, 0, canvas.width, canvas.height);
+            pen.fillStyle = '#000';
+            rows.forEach((row, y) => [...row].forEach((bit, x) => bit === '1' && pen.fillRect(x + 4, y + 4, 1, 1)));
+        }
+
         function hideApiKey() {
+            showUploadQr(null);
             document.getElementById('apiKeyValue').textContent = '';
             document.getElementById('apiKeyResult').style.display = 'none';
         }

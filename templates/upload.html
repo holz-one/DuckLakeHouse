@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0d1117">
+<title>Warehouse Upload</title>
+<link rel="manifest" href="/upload/app.webmanifest">
+<link rel="icon" href="/static/upload-192.png">
+<style>
+    * { box-sizing: border-box; margin: 0; }
+    [hidden] { display: none !important; }
+    body { background: #0d1117; color: #c9d1d9; font: 16px/1.45 system-ui, sans-serif; padding: 16px; max-width: 640px; margin: auto; }
+    h1 { font-size: 1.3rem; color: #f0f6fc; margin-bottom: 14px; }
+    label { display: block; font-size: .85rem; color: #9da7b3; margin: 12px 0 4px; }
+    input, select { width: 100%; padding: 11px; font: inherit; color: inherit; background: #161b22; border: 1px solid #30363d; border-radius: 8px; }
+    button { padding: 12px 16px; font: inherit; color: #f0f6fc; background: #21262d; border: 1px solid #30363d; border-radius: 8px; }
+    button.main { width: 100%; margin-top: 16px; padding: 16px; font-weight: 600; background: #238636; border-color: #2ea043; }
+    button.small { padding: 7px 11px; font-size: .85rem; }
+    :focus-visible { outline: 2px solid #58a6ff; outline-offset: 2px; }
+    .note { font-size: .85rem; color: #9da7b3; margin-top: 12px; }
+    #message { margin: 12px 0; padding: 10px 12px; border-radius: 8px; border: 1px solid #9e6a03; color: #e3b341; }
+    #list { list-style: none; padding: 0; margin-top: 18px; }
+    #list li { padding: 10px 0; border-top: 1px solid #21262d; }
+    .name { word-break: break-all; }
+    .state { font-size: .85rem; color: #9da7b3; }
+    li.done .state { color: #3fb950; }
+    li.failed .state { color: #f85149; }
+    progress { width: 100%; height: 6px; margin-top: 6px; accent-color: #2ea043; }
+    footer { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-top: 26px; }
+</style>
+</head>
+<body>
+<h1>📦 Warehouse Upload</h1>
+<p id="message" role="status" hidden></p>
+
+<form id="setup" hidden>
+    <p>Connect this device with an API key. In the console, open <b>Settings</b>, make an API key with
+       <b>Warehouse files only</b>, and scan its code with the phone's camera. Or enter the key here:</p>
+    <label for="key">API key</label>
+    <input id="key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="dlh_…" required>
+    <button class="main">Connect</button>
+</form>
+
+<div id="main" hidden>
+    <label for="folder">Folder in the Warehouse</label>
+    <input id="folder" autocapitalize="off" spellcheck="false" list="folders">
+    <datalist id="folders"></datalist>
+    <div id="storeRow">
+        <label for="store">Store</label>
+        <select id="store"></select>
+    </div>
+    <input id="picker" type="file" multiple hidden>
+    <button class="main" id="choose" type="button">Choose files</button>
+    <p class="note">Keep this app open until everything is uploaded. If the connection drops, the upload goes on by itself.</p>
+    <ul id="list"></ul>
+    <footer>
+        <button class="small" id="install" type="button" hidden>Install app</button>
+        <button class="small" id="forget" type="button">Disconnect this device</button>
+    </footer>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const SHARED = 'upload-shared';
+let key = localStorage.getItem('warehouseKey') || '';
+let running = false, queue = [], wakeLock = null;
+
+class Failed extends Error {
+    constructor(message, status) { super(message); this.status = status; }
+}
+
+function say(text) {
+    $('message').textContent = text || '';
+    $('message').hidden = !text;
+}
+
+async function ask(url, options = {}) {
+    let res, data;
+    try {
+        res = await fetch(url, options);
+    } catch {
+        throw new Failed('No connection to the server', 0);
+    }
+    try {
+        data = await res.json();
+    } catch {
+        throw new Failed(`The server's answer was not understood (HTTP ${res.status})`, res.status);
+    }
+    if (!res.ok || data.status === 'error') throw new Failed(data.error || `HTTP ${res.status}`, res.status);
+    return data;
+}
+
+function call(path, body) {
+    const headers = { 'Content-Type': 'application/json' };
+    if (key) headers.Authorization = `Bearer ${key}`;
+    return ask(path, body ? { method: 'POST', headers, body: JSON.stringify(body) } : { headers });
+}
+
+// 409: the upload stands at another place, so it is asked for again
+const passing = e => [0, 408, 409, 429, 500, 502, 503, 504].includes(e.status);
+
+function waitFor(ms) {
+    return new Promise(resolve => {
+        const done = () => { clearTimeout(timer); removeEventListener('online', done); resolve(); };
+        const timer = setTimeout(done, ms);
+        addEventListener('online', done);
+    });
+}
+
+function human(n) {
+    const units = ['B', 'KB', 'MB', 'GB'];
+    let u = 0;
+    while (n >= 1000 && u < 3) { n /= 1000; u++; }
+    return `${n.toFixed(u > 1 ? 1 : 0)} ${units[u]}`;
+}
+
+function add(file, name, modified, shared) {
+    const row = document.createElement('li');
+    const title = Object.assign(document.createElement('div'), { className: 'name', textContent: name });
+    const state = Object.assign(document.createElement('div'), { className: 'state', textContent: `Waiting, ${human(file.size)}` });
+    row.append(title, state);
+    $('list').append(row);
+    queue.push({ file, name, modified, shared, row, state });
+}
+
+function finished(item, text, ok) {
+    item.row.className = ok ? 'done' : 'failed';
+    item.row.querySelector('progress')?.remove();
+    item.state.textContent = text;
+    if (!ok) {
+        const again = Object.assign(document.createElement('button'), { className: 'small', type: 'button', textContent: 'Try again' });
+        again.onclick = () => { again.remove(); item.row.className = ''; item.state.textContent = 'Waiting'; queue.push(item); run(); };
+        item.row.append(again);
+    }
+}
+
+async function upload(item) {
+    const bar = item.row.querySelector('progress') || item.row.appendChild(document.createElement('progress'));
+    bar.max = item.file.size || 1;
+    let wait = 1000;
+    for (;;) {
+        try {
+            const job = await call('/warehouse/uploads', {
+                path: `${item.folder}/${item.name}`, size: item.file.size, modified: item.modified / 1000,
+                store: item.store || null, if_exists: 'rename'
+            });
+            if (job.state === 'exists') return finished(item, `Already there: ${job.path}`, true);
+            let offset = job.offset;
+            while (offset < job.size) {
+                bar.value = offset;
+                item.state.textContent = `${Math.floor(offset * 100 / job.size)}% of ${human(job.size)}`;
+                // The address is signed, so the key stays out of this request
+                offset = (await ask(job.url, {
+                    method: 'PATCH', headers: { 'Content-Type': 'application/octet-stream', 'Upload-Offset': String(offset) },
+                    body: item.file.slice(offset, offset + job.part_size)
+                })).offset;
+                wait = 1000;
+            }
+            const done = await call(`/warehouse/uploads/${job.id}/finish`, { store: job.store });
+            return finished(item, `Uploaded: ${done.path}`, true);
+        } catch (e) {
+            if (!(e instanceof Failed)) throw e;
+            const expired = [403, 404].includes(e.status) && wait < 8000;  // the address ran out, or an answer got lost
+            if (!passing(e) && !expired) throw e;
+            // A file that the phone has deleted or moved fails like a lost connection
+            try {
+                await item.file.slice(0, 1).arrayBuffer();
+            } catch {
+                throw new Failed('The phone no longer gives access to this file. Choose it again.', 400);
+            }
+            item.state.textContent = `${e.message}. Trying again…`;
+            await waitFor(wait);
+            wait = Math.min(wait * 2, 30000);
+        }
+    }
+}
+
+async function stayAwake() {
+    try {
+        if (running && document.visibilityState === 'visible') wakeLock = await navigator.wakeLock?.request('screen');
+    } catch { /* saving battery; only the screen may turn off */ }
+}
+
+async function run() {
+    if (running || $('main').hidden) return;
+    running = true;
+    stayAwake();
+    while (queue.length) {
+        const item = queue.shift();
+        item.folder ??= $('folder').value.trim().replace(/^\/+|\/+$/g, '') || 'default/uploads';
+        item.store ??= $('store').value;
+        try {
+            await upload(item);
+            if (item.shared) await (await caches.open(SHARED)).delete(item.shared);
+        } catch (e) {
+            item.folder = item.store = undefined;
+            finished(item, e.message, false);
+            if (e.status === 401) { say('The server did not accept the key.'); showSetup(); break; }
+        }
+    }
+    running = false;
+    wakeLock?.release().catch(() => {});
+    wakeLock = null;
+}
+
+async function loadShared() {
+    if (!('caches' in window)) return;
+    const cache = await caches.open(SHARED);
+    for (const request of await cache.keys()) {
+        if (queue.some(i => i.shared === request.url)) continue;
+        const kept = await cache.match(request);
+        add(await kept.blob(), decodeURIComponent(kept.headers.get('X-Name')), Number(kept.headers.get('X-Modified')), request.url);
+    }
+}
+
+function showSetup() {
+    $('main').hidden = true;
+    $('setup').hidden = false;
+}
+
+async function connect() {
+    try {
+        const stores = (await call('/warehouse/sources')).warehouse_sources.filter(s => s.online && !s.read_only);
+        $('store').replaceChildren(new Option('Automatic', ''), ...stores.map(s => new Option(`${s.id} (${human(s.disk_free_bytes)} free)`, s.id)));
+        $('store').value = localStorage.getItem('warehouseStore') || '';
+        if ($('store').selectedIndex < 0) $('store').value = '';
+        $('storeRow').hidden = stores.length < 2;
+        const names = new Set(((await call('/warehouse/categories')).categories || []).map(c => c.category));
+        $('folders').replaceChildren(...[...names].slice(0, 200).map(n => new Option(n)));
+    } catch (e) {
+        if ([401, 403].includes(e.status)) {
+            if (key) say(e.message);
+            return showSetup();
+        }
+        say(`${e.message}. Uploads start when it is back.`);
+    }
+    $('setup').hidden = true;
+    $('main').hidden = false;
+    run();
+}
+
+$('setup').onsubmit = event => {
+    event.preventDefault();
+    key = $('key').value.trim();
+    localStorage.setItem('warehouseKey', key);
+    $('key').value = '';
+    say('');
+    connect();
+};
+$('forget').onclick = () => {
+    if (!confirm('Remove the key from this device? You can also revoke it in the console.')) return;
+    localStorage.removeItem('warehouseKey');
+    key = '';
+    showSetup();
+};
+$('folder').value = localStorage.getItem('warehouseFolder') || 'default/uploads';
+$('folder').onchange = () => localStorage.setItem('warehouseFolder', $('folder').value.trim());
+$('store').onchange = () => localStorage.setItem('warehouseStore', $('store').value);
+$('choose').onclick = () => $('picker').click();
+$('picker').onchange = () => {
+    for (const file of $('picker').files) add(file, file.name, file.lastModified);
+    $('picker').value = '';
+    run();
+};
+document.addEventListener('visibilitychange', stayAwake);
+addEventListener('beforeunload', event => { if (running) event.preventDefault(); });
+let installPrompt;
+addEventListener('beforeinstallprompt', event => { event.preventDefault(); installPrompt = event; $('install').hidden = false; });
+$('install').onclick = async () => { installPrompt.prompt(); $('install').hidden = true; };
+
+(async () => {
+    const given = new URLSearchParams(location.hash.slice(1)).get('key');
+    if (given) {
+        key = given;
+        localStorage.setItem('warehouseKey', key);
+    }
+    if (new URLSearchParams(location.search).get('share') === 'failed') {
+        say('The shared files could not be taken over. Choose them here instead.');
+    }
+    history.replaceState(null, '', '/upload');  // the key must not stay in the address
+    navigator.serviceWorker?.register('/upload/sw.js', { scope: '/upload' }).catch(() => {});
+    await loadShared();
+    await connect();
+})();
+</script>
+</body>
+</html>

@@ -11,7 +11,7 @@ import os
 import secrets
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 from urllib.parse import quote, urlencode
 
 MAX_HOURS = 7 * 24
@@ -33,9 +33,15 @@ def _secret(config: Dict[str, Any]) -> bytes:
     return path.read_text().strip().encode()
 
 
-def _sign(config: Dict[str, Any], store: str, path: str, expires: int) -> str:
-    message = "\n".join(("warehouse-file", str(expires), store, path))
+def _sign(config: Dict[str, Any], store: str, path: str, expires: int, kind: str = "warehouse-file") -> str:
+    message = "\n".join((kind, str(expires), store, path))
     return hmac.new(_secret(config), message.encode("utf-8", "surrogateescape"), hashlib.sha256).hexdigest()
+
+
+def sign(config: Dict[str, Any], store: str, name: str, hours: float, kind: str) -> Tuple[int, str]:
+    """(expires, signature). A signature for one kind of link does not work for another."""
+    expires = int(time.time() + hours * 3600)
+    return expires, _sign(config, store, name, expires, kind)
 
 
 def make_link(config: Dict[str, Any], store: str, path: str, hours: float, download: bool = False) -> str:
@@ -47,8 +53,9 @@ def make_link(config: Dict[str, Any], store: str, path: str, hours: float, downl
     return f"/warehouse/files/{quote(path, errors='surrogateescape')}?{urlencode(query)}"
 
 
-def link_is_valid(config: Dict[str, Any], store: Optional[str], path: str, expires: Optional[str], signature: str) -> bool:
+def link_is_valid(config: Dict[str, Any], store: Optional[str], path: str, expires: Optional[str], signature: str,
+                  kind: str = "warehouse-file") -> bool:
     if not store or not (expires or "").isascii() or not (expires or "").isdigit() or len(expires) > 12:
         return False
-    expected = _sign(config, store, path, int(expires))
+    expected = _sign(config, store, path, int(expires), kind)
     return hmac.compare_digest(expected.encode(), signature.encode("utf-8", "replace")) and int(expires) > time.time()
