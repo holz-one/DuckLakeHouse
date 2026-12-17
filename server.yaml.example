@@ -77,6 +77,7 @@ storage:
 
 # DuckLake Query Engine (DuckDB Attached Lakehouse Engine)
 ducklake:
+  enabled: true             # false = only a Warehouse on this server; another one has the lake (see TWO_MACHINES.md)
   memory_limit: "1GB"       # Recommended <= 1.5GB on 4GB RAM RISC-V SBC
   threads: 4                # Query worker threads (SpacemiT K1 8-core CPU)
   max_query_rows: 5000      # Safety limit on unpaged query results

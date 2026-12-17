@@ -163,7 +163,9 @@ def normalize_storage_config(config: Optional[Dict[str, Any]] = None) -> Tuple[L
         if store not in {w["id"] for w in wh_sources}:
             raise ValueError(f"storage.project_stores: '{project_id}' is set to '{store}', which is not in warehouse_sources")
 
-    # 2. Silver & Gold ducklake_sources
+    # 2. Silver & Gold ducklake_sources. Without a lake, this server only has a Warehouse.
+    if (cfg.get("ducklake") or {}).get("enabled", True) is False:
+        return wh_sources, []
     raw_dl = storage.get("ducklake_sources")
     dl_sources: List[Dict[str, Any]] = []
     if isinstance(raw_dl, list) and raw_dl:
@@ -461,6 +463,9 @@ def resolve_safe_path(
         return candidate_abs
     except Exception:
         return None
+
+
+NO_LAKE = "This server only has a Warehouse, no lake (ducklake.enabled is false). Use the server that has the lake."
 
 
 class StoreError(ValueError):
@@ -808,10 +813,11 @@ class DuckLakeEngine:
                     raise
                 logger.warning(f"Warehouse store '{wh['id']}' is offline: {e}")
 
-        default_silver = next((d for d in self.ducklake_sources if d.get("default")), self.ducklake_sources[0])
+        default_silver = next((d for d in self.ducklake_sources if d.get("default")), next(iter(self.ducklake_sources), None))
         gold_src = next((d for d in self.ducklake_sources if d["tier"] == "gold"), None)
-        self.silver_dir = Path(default_silver["data_path"])
-        self.gold_dir = Path(gold_src["data_path"]) if gold_src else Path("/srv/DuckLakeGold")
+        # None on a server without a lake
+        self.silver_dir = Path(default_silver["data_path"]) if default_silver else None
+        self.gold_dir = Path(gold_src["data_path"]) if gold_src else Path("/srv/DuckLakeGold") if default_silver else None
         self.ducklake_dir = self.silver_dir  # legacy attribute alias
 
         for dl in self.ducklake_sources:
@@ -852,6 +858,8 @@ class DuckLakeEngine:
         return pid, pid
 
     def _get_ducklake_source(self, tier_or_id: Optional[str] = None) -> Dict[str, Any]:
+        if not self.ducklake_sources:
+            raise StoreError(NO_LAKE, 409)
         target = (tier_or_id or "").strip().lower()
         if target:
             for dl in self.ducklake_sources:
@@ -913,6 +921,8 @@ class DuckLakeEngine:
         threads = int(self.config.get("ducklake", {}).get("threads", 4))
         conn.execute(f"PRAGMA memory_limit={_quote_lit(mem_limit)};")
         conn.execute(f"PRAGMA threads={threads};")
+        if not self.ducklake_sources:
+            return
         conn.execute("LOAD ducklake;")
 
         # Load postgres extension only when needed by postgres-backed DuckLake sources
@@ -1024,8 +1034,8 @@ class DuckLakeEngine:
         cursor_epoch = getattr(self._thread_local, "epoch", -1)
         if cursor is None or cursor_epoch != epoch:
             cursor = root.cursor()
-            default_src = self._get_ducklake_source(None)
-            cursor.execute(f"USE {_quote_ident(default_src['id'])};")
+            if self.ducklake_sources:
+                cursor.execute(f"USE {_quote_ident(self._get_ducklake_source(None)['id'])};")
             self._thread_local.conn = cursor
             self._thread_local.epoch = epoch
             self._thread_local.views = {}
@@ -1534,7 +1544,7 @@ class DuckLakeEngine:
         names = ", ".join(_quote_lit(dl["id"]) for dl in self.ducklake_sources)
         schemas = self._get_conn().execute(
             f"SELECT schema_name, count(*) FROM duckdb_tables() WHERE database_name IN ({names}) GROUP BY 1;"
-        ).fetchall()
+        ).fetchall() if names else []
         stats["parquet_tables"] = sum(count for _, count in schemas)
         discovered_projects = {"default"} | {name for name, _ in schemas if name != "main"}
 
@@ -1639,6 +1649,8 @@ class DuckLakeEngine:
     def count_ducklake_tables(self) -> int:
         """Number of Silver and Gold tables. list_ducklake_tables() opens every table, so it is slow for this."""
         names = ", ".join(_quote_lit(dl["id"]) for dl in self.ducklake_sources)
+        if not names:
+            return 0
         sql = f"SELECT count(*) FROM duckdb_tables() WHERE database_name IN ({names});"
         return self._get_conn().execute(sql).fetchone()[0]
 
@@ -2687,6 +2699,10 @@ class DuckLakeEngine:
             logger.error(f"Failed to delete warehouse file {filename}: {e}")
             return {"status": "error", "error": str(e)}, 500
 
+    @staticmethod
+    def _lake_folder(lake: Optional[Path], schema: str) -> Optional[str]:
+        return f"{lake}/{schema}" if lake else None
+
     def list_projects(self) -> List[Dict[str, Any]]:
         """Lists all registered projects combining DuckLake Silver/Gold tables and Bronze files."""
         dl_tables = self.list_ducklake_tables()
@@ -2733,8 +2749,8 @@ class DuckLakeEngine:
                             "raw_files_count": int(r[4] or 0),
                             "warehouse_bytes": wh_b,
                             "total_bytes": parquet_b + wh_b,
-                            "silver_dir": f"{self.silver_dir}/{schema_dir}",
-                            "gold_dir": f"{self.gold_dir}/{schema_dir}",
+                            "silver_dir": self._lake_folder(self.silver_dir, schema_dir),
+                            "gold_dir": self._lake_folder(self.gold_dir, schema_dir),
                             "warehouse_dir": str(self._project_dir(self._stores(None, pid)[0], pid)),
                         })
         except Exception as e:
@@ -2783,8 +2799,8 @@ class DuckLakeEngine:
             "schema_name": schema_name,
             "display_name": display,
             "description": description,
-            "silver_dir": f"{self.silver_dir}/{schema_name}",
-            "gold_dir": f"{self.gold_dir}/{schema_name}",
+            "silver_dir": self._lake_folder(self.silver_dir, schema_name),
+            "gold_dir": self._lake_folder(self.gold_dir, schema_name),
             "warehouse_dir": str(self._project_dir(self._stores(None, pid)[0], pid)),
         }
 

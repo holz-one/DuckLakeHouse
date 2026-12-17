@@ -184,6 +184,8 @@ class Node:
                 answer = None
         if not isinstance(answer, dict):
             raise NodeError(f"{self.name} did not answer like a DuckLakeHouse server")
+        if answer.get("status") == "error":  # some come with HTTP 200
+            raise NodeError(f"{self.name}: {str(answer.get('error') or 'unknown error')[:500]}")
         return answer
 
     def status(self) -> Dict[str, Any]:
@@ -197,11 +199,40 @@ class Node:
         return {
             "architecture": s.get("architecture"),
             "tables": storage.get("parquet_tables_count"),
+            "lake": storage.get("lake", True),
             "files": storage.get("raw_warehouse_files_count"),
             "disk_free_gb": storage.get("disk_free_gb"),
             "read_only": bool(key.get("read_only")),
             "max_upload_mb": storage.get("max_upload_size_mb"),
         }
+
+    def warehouse(self) -> Dict[str, Any]:
+        """Its stores and categories."""
+        stores = self._json("/warehouse/sources").get("warehouse_sources") or []
+        return {"stores": [{k: v for k, v in s.items() if k != "mounts"} for s in stores],
+                "categories": self._json("/warehouse/categories").get("categories") or []}
+
+    def warehouse_files(self, args) -> Dict[str, Any]:
+        params = {k: args.get(k) for k in ("q", "store", "category", "format", "offset")}
+        found = self._json("/warehouse/files", params={**params, "limit": args.get("limit") or 500})
+        return {"files": found.get("files") or [], "total_count": found.get("total_count") or 0}
+
+    def warehouse_preview(self, path: str, store: Optional[str]) -> Dict[str, Any]:
+        # Dots would be resolved on the way, and lead to another address
+        if not path or any(part in ("", ".", "..") for part in path.split("/")):
+            raise NodeError("'path' must be the path of a file", 400)
+        return self._json(f"/warehouse/files/{urllib.parse.quote(path)}", params={"store": store, "preview": "true", "max_lines": 300})
+
+    def warehouse_link(self, body: Dict[str, Any], https: bool) -> Dict[str, Any]:
+        link = self._json("/warehouse/links", body, method="POST")
+        url = str(link.get("url") or "")
+        scheme = urllib.parse.urlsplit(url).scheme
+        if scheme not in ("http", "https"):
+            raise NodeError(f"{self.name} did not give a link")
+        if https and scheme != "https":  # browsers don't load it in a page that came over https
+            raise NodeError(f"{self.name} only gave an http:// link. Set server.warehouse_url to its https:// address there, "
+                            "or open this page over http://.", 409)
+        return {"url": url, "expires_at": link.get("expires_at")}
 
     def tables(self) -> List[Dict[str, Any]]:
         fields = ("project_id", "tier", "table_name", "row_count", "column_count", "file_size_bytes")

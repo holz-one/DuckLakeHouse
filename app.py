@@ -43,6 +43,7 @@ import yaml
 
 # Import dedicated DuckLake, Local AI, and Certificate Manager modules
 from DuckLake import (
+    NO_LAKE,
     DuckLakeEngine,
     StoreError,
     close_pg_pool,
@@ -352,6 +353,10 @@ def warehouse_store_error(error):
     return jsonify({"status": "error", "error": str(error)}), error.status
 
 
+def lake_dir(path: Optional[Path]) -> Optional[str]:
+    return str(path) if path else None
+
+
 def requested_store():
     """The Warehouse store named by the request (?store= or a form field), or None to let the server choose."""
     return (request.args.get("store") or request.form.get("store") or "").strip() or None
@@ -392,18 +397,28 @@ ADMIN_ENDPOINTS = {
     "local_ca_cert_delete", "local_ca_cert_install_token",
     "api_keys_collection", "api_key_item",
     "nodes_collection", "node_item", "node_helper", "node_status", "node_tables", "node_copy",
+    "node_warehouse", "node_warehouse_files", "node_warehouse_preview", "node_warehouse_link",
 }
 
 # These show another server's data with the key stored here, so even reading is for admins
-ADMIN_READ_ENDPOINTS = {"node_status", "node_tables"}
+ADMIN_READ_ENDPOINTS = {"node_status", "node_tables", "node_warehouse", "node_warehouse_files", "node_warehouse_preview"}
 
 # GET requests that do work, which a read-only key may not start
 CHANGING_GET_ENDPOINTS = {"ducklake_sync"}
 # POST requests that change nothing
 READING_POST_ENDPOINTS = {"warehouse_link", "helper_query"}
 
+# What needs a lake on this server
+LAKE_ENDPOINTS = {
+    "ducklake_query", "ducklake_convert", "ducklake_promote", "ducklake_flush", "project_flush", "ducklake_compact",
+    "project_compact", "ducklake_expire", "ducklake_cleanup", "ducklake_snapshots", "ducklake_options",
+    "ducklake_table_resource", "ducklake_table_download", "ducklake_upload", "ducklake_insert", "project_table_endpoint",
+    "node_copy", "node_helper",
+}
+
 # All that a Warehouse-only key may use
 WAREHOUSE_ENDPOINTS = {
+    "medallion_sources",
     "get_status", "warehouse_categories_list", "warehouse_files_list", "warehouse_file_resource", "warehouse_link",
     "warehouse_upload", "warehouse_write", "project_file_endpoint", "project_files_archive",
 }
@@ -488,6 +503,16 @@ def enforce_api_key():
     if auth_store().session_email(request.cookies.get(SESSION_COOKIE)):
         return None if request.method in ("GET", "HEAD") else check_login_transport()
     return _deny("api_key_required", "Send an API key (Authorization: Bearer dlh_...) or sign in as an administrator.", 401)
+
+@app.before_request
+def require_lake():
+    """After the access checks, so that it tells strangers nothing."""
+    if request.method != "OPTIONS" and not ducklake_engine.ducklake_sources and (
+        request.endpoint in LAKE_ENDPOINTS
+        or request.endpoint == "project_upload" and request.form.get("target", "lake").lower() != "warehouse"
+    ):
+        return _deny("no_lake", NO_LAKE, 409)
+    return None
 
 # ------------------------------------------------------------------------------
 # Application API Keys
@@ -608,6 +633,29 @@ def node_tables(node_id):
     """The Silver and Gold tables of a linked server."""
     return jsonify({"status": "success", "tables": node_store.connect(node_id).tables()})
 
+@app.route("/nodes/<int:node_id>/warehouse", methods=["GET"])
+def node_warehouse(node_id):
+    """The Warehouse stores and categories of a linked server."""
+    return jsonify({"status": "success", **node_store.connect(node_id).warehouse()})
+
+@app.route("/nodes/<int:node_id>/warehouse/files", methods=["GET"])
+def node_warehouse_files(node_id):
+    """Searches the Warehouse files of a linked server: `q`, `store`, `category`, `format`, `limit` and `offset`."""
+    return jsonify({"status": "success", **node_store.connect(node_id).warehouse_files(request.args)})
+
+@app.route("/nodes/<int:node_id>/warehouse/preview", methods=["GET"])
+def node_warehouse_preview(node_id):
+    """The first lines of a Warehouse file on a linked server."""
+    return jsonify(node_store.connect(node_id).warehouse_preview(request.args.get("path", ""), request.args.get("store")))
+
+@app.route("/nodes/<int:node_id>/warehouse/links", methods=["POST"])
+def node_warehouse_link(node_id):
+    """A temporary link to a file on a linked server. The file comes straight from that server, not through this one."""
+    body = request.get_json(silent=True) or {}
+    link = node_store.connect(node_id).warehouse_link(
+        {k: body[k] for k in ("path", "store", "hours", "download") if k in body}, https=is_https_request())
+    return jsonify({"status": "success", **link})
+
 @app.route("/nodes/<int:node_id>/copy", methods=["POST"])
 def node_copy(node_id):
     """
@@ -702,7 +750,7 @@ def get_status():
     ai_allowed = is_ip_allowed_for_ai(client_ip)
 
     # Disk usage
-    lake_stat = shutil.disk_usage(str(ducklake_engine.silver_dir))
+    lake_stat = shutil.disk_usage(str(ducklake_engine.silver_dir or ducklake_engine.warehouse_dir))
 
     # PostgreSQL health & counts
     pg_ok = False
@@ -746,9 +794,10 @@ def get_status():
         },
         "storage": {
             "max_upload_size_mb": CONFIG["storage"].get("max_upload_size_mb", 250),
-            "ducklake_dir": str(ducklake_engine.silver_dir),
-            "ducklake_silver_dir": str(ducklake_engine.silver_dir),
-            "ducklake_gold_dir": str(ducklake_engine.gold_dir),
+            "ducklake_dir": lake_dir(ducklake_engine.silver_dir),
+            "ducklake_silver_dir": lake_dir(ducklake_engine.silver_dir),
+            "ducklake_gold_dir": lake_dir(ducklake_engine.gold_dir),
+            "lake": bool(ducklake_engine.ducklake_sources),
             "warehouse_dir": str(ducklake_engine.warehouse_dir),
             "projects_count": project_count,
             "parquet_tables_count": table_count,
@@ -831,6 +880,8 @@ def server_config_endpoint():
                 else:
                     candidate_cfg[section] = values
             wh_srcs, dl_srcs = normalize_storage_config(candidate_cfg)
+            if bool(dl_srcs) != bool(ducklake_engine.ducklake_sources):
+                return jsonify({"status": "error", "error": "Change ducklake.enabled in server.yaml, and restart the server."}), 409
             validate_storage_sources(wh_srcs, dl_srcs)
 
             CONFIG = save_server_config(body)
@@ -1366,9 +1417,9 @@ def ducklake_catalog():
 
     return jsonify({
         "status": "success",
-        "ducklake_directory": str(ducklake_engine.silver_dir),
-        "ducklake_silver_directory": str(ducklake_engine.silver_dir),
-        "ducklake_gold_directory": str(ducklake_engine.gold_dir),
+        "ducklake_directory": lake_dir(ducklake_engine.silver_dir),
+        "ducklake_silver_directory": lake_dir(ducklake_engine.silver_dir),
+        "ducklake_gold_directory": lake_dir(ducklake_engine.gold_dir),
         "warehouse_directory": str(ducklake_engine.warehouse_dir),
         "sources": ducklake_engine.list_sources(),
         "tables": tables,
@@ -2364,9 +2415,9 @@ def generate_service_manifest(client_ip: str) -> Dict[str, Any]:
             "ducklake_services_allowed": True
         },
         "storage": {
-            "ducklake_dir": str(ducklake_engine.silver_dir),
-            "ducklake_silver_dir": str(ducklake_engine.silver_dir),
-            "ducklake_gold_dir": str(ducklake_engine.gold_dir),
+            "ducklake_dir": lake_dir(ducklake_engine.silver_dir),
+            "ducklake_silver_dir": lake_dir(ducklake_engine.silver_dir),
+            "ducklake_gold_dir": lake_dir(ducklake_engine.gold_dir),
             "warehouse_dir": str(ducklake_engine.warehouse_dir),
             "models_dir": CONFIG["storage"]["models_dir"]
         },
