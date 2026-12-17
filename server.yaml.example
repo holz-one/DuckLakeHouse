@@ -6,6 +6,8 @@
 server:
   host: "0.0.0.0"
   port: 5000
+  warehouse_port: 5001      # Warehouse file server, which sends raw files such as audio and video
+  warehouse_url: ""         # Its address if you use https, e.g. https://warehouse.lab.example.com; "" = this server's name and warehouse_port
   debug: false
   cors_enabled: true
   cors_origins: []          # Browser origins allowed cross-site (e.g. "https://lab.example.com"); [] = same-origin only; ["*"] = any
@@ -79,6 +81,7 @@ ducklake:
   threads: 4                # Query worker threads (SpacemiT K1 8-core CPU)
   max_query_rows: 5000      # Safety limit on unpaged query results
   max_query_rows_limit: 100000  # The most a query may ask for with max_rows
+  helper_min_mb: 20         # Queries of lake tables of at least this size go to a helper node, if one is set up
   auto_scan_on_startup: true   # Scan /srv/Warehouse Bronze mounts & sync DuckLake catalog views on boot
   auto_create_views: true   # Expose raw warehouse files as SQL views alongside silver/gold catalogs
   sandbox: true             # Limit SQL file access to the lakes, warehouse mounts and upload staging dir

@@ -22,22 +22,23 @@ Features:
 
 import argparse
 import io
-import ipaddress
 import json
 import logging
 import os
 import platform
 import secrets
 import shutil
+import socket
 import subprocess
+import tempfile
 import time
 from functools import wraps
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlsplit
 
 import duckdb
-from flask import Flask, Response, jsonify, render_template, request, g, send_file, stream_with_context
+from flask import Flask, Response, jsonify, redirect, render_template, request, g, send_file, stream_with_context
 import yaml
 
 # Import dedicated DuckLake, Local AI, and Certificate Manager modules
@@ -57,6 +58,11 @@ from DuckLake import (
 from aisrv import AIEngine
 from CertManager import CertManager, default_cert_config, init_cert_tables
 import auth
+import file_links
+import helpers
+import nodes
+import server_config
+from server_config import BASE_DIR, SESSION_COOKIE, ip_in_cidrs, load_dotenv_file, load_server_config, presented_api_key
 
 # ==============================================================================
 # Logging Configuration
@@ -71,171 +77,8 @@ logger = logging.getLogger("DuckLake-AI")
 # ==============================================================================
 # Configuration & Environment Management
 # ==============================================================================
-BASE_DIR = Path(__file__).resolve().parent
-
-def load_dotenv_file(filepath: Optional[Path] = None):
-    """Loads key-value pairs from .env into os.environ without overriding existing env."""
-    if filepath is None:
-        filepath = BASE_DIR / ".env"
-    if not filepath.exists():
-        return
-    try:
-        with open(filepath, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                k, v = line.split("=", 1)
-                k = k.strip()
-                v = v.strip().strip("'\"")
-                if k and k not in os.environ:
-                    os.environ[k] = v
-        logger.info(f"Loaded environment variables from {filepath}")
-    except Exception as e:
-        logger.warning(f"Failed to read .env file at {filepath}: {e}")
-
 # Load .env first
 load_dotenv_file()
-
-def load_server_config(filepath: Optional[Path] = None) -> Dict[str, Any]:
-    """Loads server.yaml and merges environment variable overrides."""
-    if filepath is None:
-        env_cfg = os.getenv("SERVER_CONFIG")
-        filepath = Path(env_cfg) if env_cfg else (BASE_DIR / "server.yaml")
-    
-    cfg: Dict[str, Any] = {
-        "server": {
-            "host": "0.0.0.0",
-            "port": 5000,
-            "debug": False,
-            "cors_enabled": True,
-            # Browser origins allowed to call the API cross-site. Empty = same-origin only.
-            # Use ["*"] to restore the old allow-everything behaviour.
-            "cors_origins": [],
-        },
-        "postgres": {
-            "host": "",
-            "port": 5432,
-            "dbname": "",  # empty = same as user
-            "user": "",    # empty = the account running this server
-            "password": "",
-            "network_mode": "trusted_network",
-            "allowed_cidrs": ["127.0.0.1/32", "::1/128", "10.0.2.0/24"],
-            "sslmode": "prefer",
-            "sslrootcert": "",
-            "sslcert": "",
-            "sslkey": "",
-            "pgbouncer_pool_mode": "session",
-            "connect_timeout": 10,
-            "min_connections": 1,
-            "max_connections": 5,
-        },
-        "storage": {
-            "ducklake_silver_dir": "/srv/DuckLakeSilver",
-            "ducklake_gold_dir": "/srv/DuckLakeGold",
-            "warehouse_dir": "/srv/Warehouse",
-            "models_dir": "models",
-            "db_cache_dir": "/cluster/database",
-            "max_upload_size_mb": 250,
-        },
-        "ducklake": {
-            "memory_limit": "1GB",
-            "threads": 4,
-            "max_query_rows": 5000,
-            "auto_scan_on_startup": True,
-            "auto_create_views": True,
-            # Limit DuckDB file access to the lakes, warehouse mounts and upload staging dir.
-            "sandbox": True,
-        },
-        "ai": {
-            "enabled": True,
-            # "auto" picks by machine type; or a list from: rv2, rkllm, huggingface, ollama
-            "backends": "auto",
-            "ollama_url": "",
-            "default_context_length": 2048,
-            "default_max_tokens": 256,
-            "default_temperature": 0.7,
-            "repetition_penalty": 1.1,
-        },
-        "security": {
-            "allow_remote_ai": False,
-            "ai_allowed_cidrs": ["10.0.2.0/24", "127.0.0.1/32", "::1/128"],
-            "trust_forwarded_for": True,
-            # X-Forwarded-For / X-Real-IP are only honoured when the direct peer is one of these
-            # (e.g. Caddy on the same host). Requests from anywhere else use the socket address.
-            "trusted_proxies": ["127.0.0.1/32", "::1/128"],
-            # Networks allowed to change config, certificates and services.
-            "admin_cidrs": ["10.0.2.0/24", "127.0.0.1/32", "::1/128"],
-        },
-        # Admin sign-in. Takes effect once an admin is enrolled with `python auth.py add <email>`.
-        "auth": {
-            "enabled": True,
-            "session_idle_minutes": 30,
-            "session_max_hours": 12,
-            # Refuse data requests that have neither an application API key nor an admin session.
-            "require_api_key": False,
-        },
-        "certificates": default_cert_config(),
-    }
-
-    if filepath.exists():
-        try:
-            with open(filepath, "r", encoding="utf-8") as f:
-                loaded = yaml.safe_load(f)
-                if isinstance(loaded, dict):
-                    for section, values in loaded.items():
-                        if isinstance(values, dict) and section in cfg:
-                            cfg[section].update(values)
-                        else:
-                            cfg[section] = values
-            logger.info(f"Loaded configuration from {filepath}")
-        except Exception as e:
-            logger.error(f"Error parsing {filepath}, falling back to defaults: {e}")
-
-    # Environment variable overrides
-    if os.getenv("SERVER_HOST"):
-        cfg["server"]["host"] = os.getenv("SERVER_HOST")
-    if os.getenv("SERVER_PORT"):
-        cfg["server"]["port"] = int(os.getenv("SERVER_PORT"))
-    if os.getenv("PG_HOST"):
-        cfg["postgres"]["host"] = os.getenv("PG_HOST")
-    if os.getenv("PG_PORT"):
-        cfg["postgres"]["port"] = int(os.getenv("PG_PORT"))
-    if os.getenv("PG_DBNAME"):
-        cfg["postgres"]["dbname"] = os.getenv("PG_DBNAME")
-    if os.getenv("PG_USER"):
-        cfg["postgres"]["user"] = os.getenv("PG_USER")
-    if os.getenv("PG_PASSWORD") is not None:
-        cfg["postgres"]["password"] = os.getenv("PG_PASSWORD")
-    if os.getenv("PG_NETWORK_MODE"):
-        cfg["postgres"]["network_mode"] = os.getenv("PG_NETWORK_MODE")
-    if os.getenv("PG_SSLMODE"):
-        cfg["postgres"]["sslmode"] = os.getenv("PG_SSLMODE")
-    if os.getenv("PG_SSLROOTCERT"):
-        cfg["postgres"]["sslrootcert"] = os.getenv("PG_SSLROOTCERT")
-    if os.getenv("PG_SSLCERT"):
-        cfg["postgres"]["sslcert"] = os.getenv("PG_SSLCERT")
-    if os.getenv("PG_SSLKEY"):
-        cfg["postgres"]["sslkey"] = os.getenv("PG_SSLKEY")
-    if os.getenv("DUCKLAKE_MEMORY_LIMIT"):
-        cfg["ducklake"]["memory_limit"] = os.getenv("DUCKLAKE_MEMORY_LIMIT")
-    if os.getenv("DUCKLAKE_THREADS"):
-        cfg["ducklake"]["threads"] = int(os.getenv("DUCKLAKE_THREADS"))
-
-    cfg["storage"]["models_dir"] = str(BASE_DIR / cfg["storage"]["models_dir"])  # absolute paths are kept as they are
-
-    # Backwards compatibility if legacy storage.ducklake_dir is specified in older server.yaml
-    if "ducklake_dir" in cfg["storage"] and not cfg["storage"].get("ducklake_silver_dir"):
-        cfg["storage"]["ducklake_silver_dir"] = cfg["storage"]["ducklake_dir"]
-
-    # Cleanup legacy typo symlink /srv/Wearhouse if detected (valid symlinks inside /srv/Warehouse are preserved)
-    if os.path.islink("/srv/Wearhouse"):
-        try:
-            os.unlink("/srv/Wearhouse")
-        except Exception:
-            pass
-
-    return cfg
 
 def save_server_config(updates: Dict[str, Any], filepath: Optional[Path] = None) -> Dict[str, Any]:
     """Updates server.yaml file and reloads in-memory CONFIG."""
@@ -257,8 +100,18 @@ def save_server_config(updates: Dict[str, Any], filepath: Optional[Path] = None)
         else:
             current[section] = values
 
-    with open(filepath, "w", encoding="utf-8") as f:
-        yaml.dump(current, f, default_flow_style=False, sort_keys=False)
+    # The Warehouse file server reads this file too, and must never see half of it
+    target = Path(os.path.realpath(filepath))
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            yaml.dump(current, f, default_flow_style=False, sort_keys=False)
+        if target.exists():
+            shutil.copymode(target, tmp)
+        os.replace(tmp, target)
+    except BaseException:
+        os.remove(tmp)
+        raise
 
     CONFIG = load_server_config(filepath)
     return CONFIG
@@ -286,45 +139,14 @@ except PermissionError:
 
 # Security & Network Access Control
 # ==============================================================================
-def _ip_in_cidrs(client_ip: str, cidrs: List[str]) -> bool:
-    """True if client_ip falls inside any of the given CIDR networks."""
-    try:
-        ip = ipaddress.ip_address(str(client_ip).strip())
-        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-            ip = ip.ipv4_mapped
-        for cidr in cidrs or []:
-            if ip in ipaddress.ip_network(str(cidr).strip(), strict=False):
-                return True
-    except ValueError:
-        pass
-    return False
-
 def get_client_ip() -> str:
-    """
-    Returns the real client IP.
+    return server_config.client_ip(CONFIG)
 
-    Forwarding headers are only trusted when the TCP peer is a configured trusted proxy;
-    otherwise any client could claim an allowed address by sending X-Forwarded-For.
-    With a trusted peer, the X-Forwarded-For chain is walked from the right and the first
-    address that is not itself a trusted proxy is used.
-    """
-    peer = request.remote_addr or "127.0.0.1"
-    sec = CONFIG["security"]
-    trusted = sec.get("trusted_proxies", ["127.0.0.1/32", "::1/128"])
-    if not sec.get("trust_forwarded_for", True) or not _ip_in_cidrs(peer, trusted):
-        return peer
-    x_forwarded = request.headers.get("X-Forwarded-For")
-    if x_forwarded:
-        hops = [h.strip() for h in x_forwarded.split(",") if h.strip()]
-        for hop in reversed(hops):
-            if not _ip_in_cidrs(hop, trusted):
-                return hop
-        if hops:
-            return hops[0]
-    x_real_ip = request.headers.get("X-Real-IP")
-    if x_real_ip:
-        return x_real_ip.strip()
-    return peer
+def is_https_request() -> bool:
+    return server_config.is_https(CONFIG)
+
+def auth_store() -> auth.AuthStore:
+    return server_config.auth_store(CONFIG)
 
 def is_ip_allowed_for_ai(client_ip: str) -> bool:
     """
@@ -336,7 +158,7 @@ def is_ip_allowed_for_ai(client_ip: str) -> bool:
     if CONFIG["security"].get("allow_remote_ai", False):
         return True
     allowed_cidrs = CONFIG["security"].get("ai_allowed_cidrs", ["10.0.2.0/24", "127.0.0.1/32", "::1/128"])
-    return _ip_in_cidrs(client_ip, allowed_cidrs)
+    return ip_in_cidrs(client_ip, allowed_cidrs)
 
 def require_ai_network(f):
     """Decorator to enforce that AI features are only accessible from allowed networks unless allow_remote_ai is enabled."""
@@ -562,6 +384,21 @@ ADMIN_ENDPOINTS = {
     "local_ca_init_endpoint", "local_ca_certs_collection", "local_ca_cert_revoke",
     "local_ca_cert_delete", "local_ca_cert_install_token",
     "api_keys_collection", "api_key_item",
+    "nodes_collection", "node_item", "node_helper", "node_status", "node_tables", "node_copy",
+}
+
+# These show another server's data with the key stored here, so even reading is for admins
+ADMIN_READ_ENDPOINTS = {"node_status", "node_tables"}
+
+# GET requests that do work, which a read-only key may not start
+CHANGING_GET_ENDPOINTS = {"ducklake_sync"}
+# POST requests that change nothing
+READING_POST_ENDPOINTS = {"warehouse_link", "helper_query"}
+
+# All that a Warehouse-only key may use
+WAREHOUSE_ENDPOINTS = {
+    "get_status", "warehouse_categories_list", "warehouse_files_list", "warehouse_file_resource", "warehouse_link",
+    "warehouse_upload", "warehouse_write", "project_file_endpoint", "project_files_archive",
 }
 
 # Open even when API keys are required: the sign-in page, and certificate endpoints that
@@ -570,30 +407,12 @@ PUBLIC_ENDPOINTS = {
     "static", "index", "auth_status", "auth_login", "auth_email_code", "auth_logout",
     "certs_public_download", "certs_download_bundle_endpoint", "certs_bearer_pull_endpoint",
     "local_ca_cert_download", "local_ca_install_script",
+    "lake_catalog_copy", "lake_file",  # check the key that helpers get with a query
 }
 
-SESSION_COOKIE = "ducklake_admin"
-
-def auth_store() -> auth.AuthStore:
-    cfg = CONFIG.get("auth", {})
-    return auth.AuthStore(
-        Path(CONFIG["storage"]["db_cache_dir"]) / "auth.sqlite3",
-        idle_minutes=cfg.get("session_idle_minutes", 30),
-        max_hours=cfg.get("session_max_hours", 12),
-    )
 
 def login_required_for_admin() -> bool:
     return bool(CONFIG.get("auth", {}).get("enabled", True)) and auth_store().has_admins()
-
-def is_https_request() -> bool:
-    """True if the browser's connection is HTTPS, directly or through a trusted proxy."""
-    if request.is_secure:
-        return True
-    trusted = CONFIG["security"].get("trusted_proxies", ["127.0.0.1/32", "::1/128"])
-    return (
-        _ip_in_cidrs(request.remote_addr or "", trusted)
-        and request.headers.get("X-Forwarded-Proto", "").split(",")[-1].strip().lower() == "https"
-    )
 
 def _deny(error_type: str, message: str, code: int):
     return jsonify({"status": "error", "error": message, "type": error_type}), code
@@ -603,13 +422,15 @@ def check_login_transport():
     origin = request.headers.get("Origin")
     if origin and urlsplit(origin).netloc.lower() != request.host.lower():
         return _deny("cross_site_denied", "Cross-site admin requests are not allowed.", 403)
-    if not is_https_request() and not _ip_in_cidrs(get_client_ip(), CONFIG["security"].get("admin_cidrs", [])):
+    if not is_https_request() and not ip_in_cidrs(get_client_ip(), CONFIG["security"].get("admin_cidrs", [])):
         return _deny("admin_https_required", "Use the server's https:// address to make admin changes from this network.", 403)
     return None
 
 @app.before_request
 def enforce_admin_access():
-    if request.method in ("GET", "HEAD", "OPTIONS") or request.endpoint not in ADMIN_ENDPOINTS:
+    if request.endpoint not in ADMIN_ENDPOINTS or request.method == "OPTIONS":
+        return None
+    if request.method in ("GET", "HEAD") and request.endpoint not in ADMIN_READ_ENDPOINTS:
         return None
     client_ip = get_client_ip()
     if login_required_for_admin():
@@ -623,16 +444,10 @@ def enforce_admin_access():
         return None
 
     admin_cidrs = CONFIG["security"].get("admin_cidrs", ["10.0.2.0/24", "127.0.0.1/32", "::1/128"])
-    if _ip_in_cidrs(client_ip, admin_cidrs):
+    if ip_in_cidrs(client_ip, admin_cidrs):
         return None
     logger.warning(f"Forbidden admin request {request.method} {request.path} from {client_ip}")
     return _deny("admin_network_denied", f"Access denied: administrative changes are only allowed from {admin_cidrs}.", 403)
-
-def presented_api_key() -> Optional[str]:
-    """The DuckLakeHouse API key sent with this request, if any. Other bearer tokens are ignored."""
-    scheme, _, token = request.headers.get("Authorization", "").partition(" ")
-    key = token.strip() if scheme.lower() == "bearer" else request.headers.get("X-API-Key", "").strip()
-    return key if key.startswith(auth.API_KEY_PREFIX) else None
 
 @app.before_request
 def enforce_api_key():
@@ -643,16 +458,22 @@ def enforce_api_key():
     key = presented_api_key()
     if key:
         client_ip = get_client_ip()
-        if not is_https_request() and not _ip_in_cidrs(client_ip, CONFIG["security"].get("admin_cidrs", [])):
+        if not is_https_request() and not ip_in_cidrs(client_ip, CONFIG["security"].get("admin_cidrs", [])):
             return _deny("https_required", "Use the server's https:// address to send an API key from this network.", 403)
         g.api_client = auth_store().check_api_key(key, client_ip)
         if not g.api_client:
             logger.warning(f"Rejected unknown API key from {client_ip}")
-            return _deny("invalid_api_key", "This API key is not valid. It may have been revoked.", 401)
+            return _deny("invalid_api_key", "This API key is not valid here. It may have been revoked, or be limited to another network.", 401)
         if request.endpoint not in PUBLIC_ENDPOINTS and (
             request.endpoint in ADMIN_ENDPOINTS or request.endpoint.startswith(("certs_", "local_ca_"))
         ):
             return _deny("admin_only", "API keys cannot be used for server administration.", 403)
+        if g.api_client["warehouse_only"] and request.endpoint not in WAREHOUSE_ENDPOINTS | PUBLIC_ENDPOINTS:
+            return _deny("warehouse_only_key", "This API key is only for Warehouse files.", 403)
+        if g.api_client["read_only"] and request.endpoint not in READING_POST_ENDPOINTS and (
+            request.method not in ("GET", "HEAD") or request.endpoint in CHANGING_GET_ENDPOINTS
+        ):
+            return _deny("read_only_key", "This API key is read-only: it can view and download data, but not change it or run SQL.", 403)
         return None
 
     if not CONFIG.get("auth", {}).get("require_api_key", False) or request.endpoint in PUBLIC_ENDPOINTS:
@@ -675,7 +496,9 @@ def api_keys_collection():
         })
     body = request.get_json(silent=True) or {}
     try:
-        key = auth_store().create_api_key(body.get("app_name"), body.get("can_pull_certs") is True)
+        key = auth_store().create_api_key(body.get("app_name"), body.get("can_pull_certs") is True,
+                                          body.get("read_only") is True, body.get("network"),
+                                          body.get("warehouse_only") is True)
     except ValueError as e:
         return jsonify({"status": "error", "error": str(e)}), 400
     logger.info(f"API key created for '{body['app_name']}' from {get_client_ip()}")
@@ -690,6 +513,104 @@ def api_key_item(key_id):
         return jsonify({"status": "error", "error": "API key not found"}), 404
     logger.info(f"API key {key_id} revoked from {get_client_ip()}")
     return jsonify({"status": "success"})
+
+# ------------------------------------------------------------------------------
+# Linked Servers (Nodes)
+# ------------------------------------------------------------------------------
+node_store = nodes.NodeStore(Path(CONFIG["storage"]["db_cache_dir"]) / "nodes.sqlite3")
+table_copier = nodes.TableCopier(ducklake_engine, node_store)
+
+lake_share = helpers.LakeShare(ducklake_engine)
+helper_pool = helpers.HelperPool(ducklake_engine, node_store, lake_share, lambda: CONFIG["server"].get("port", 5000))
+helper_runner = helpers.HelperRunner(ducklake_engine)
+
+@app.errorhandler(nodes.NodeError)
+def node_error(error):
+    return jsonify({"status": "error", "error": str(error), "exists": getattr(error, "exists", False)}), error.status
+
+@app.route("/nodes", methods=["GET", "POST"])
+def nodes_collection():
+    """Lists the linked servers (never their keys) and the current or last copy, or links one."""
+    if request.method == "GET":
+        return jsonify({"status": "success", "nodes": node_store.list(), "copy": table_copier.status})
+    body = request.get_json(silent=True) or {}
+    node = nodes.Node(body.get("url"), body.get("api_key"))
+    info = node.status()  # only servers that answer, and accept the key, are added
+    node_id = node_store.add(body.get("name"), node.url, node.api_key)
+    logger.info(f"Node {node_id} linked from {get_client_ip()}")
+    return jsonify({"status": "success", "id": node_id, "node": info}), 201
+
+@app.route("/nodes/<int:node_id>", methods=["DELETE"])
+def node_item(node_id):
+    """Removes the link to a server. Nothing changes on that server."""
+    if not node_store.remove(node_id):
+        raise nodes.NodeError("Node not found", 404)
+    logger.info(f"Node {node_id} removed from {get_client_ip()}")
+    return jsonify({"status": "success"})
+
+@app.route("/nodes/<int:node_id>/helper", methods=["POST"])
+def node_helper(node_id):
+    """Starts or stops sending heavy queries to a node. Starting first runs a small query on it."""
+    wanted = (request.get_json(silent=True) or {}).get("enabled") is True
+    node_store.connect(node_id)
+    if wanted:
+        helper_pool.check(node_id)
+    node_store.set_helper(node_id, wanted)
+    logger.info(f"Node {node_id} {'helps' if wanted else 'no longer helps'} with queries, set from {get_client_ip()}")
+    return jsonify({"status": "success", "helper": wanted})
+
+@app.route("/helper/query", methods=["POST"])
+def helper_query():
+    """Runs a query on the lake of the server that asks. Nothing of this server's own data can be reached."""
+    if not g.api_client:
+        return _deny("api_key_required", "Helpers only work for servers that have an API key.", 401)
+    body = request.get_json(silent=True) or {}
+    return jsonify(helper_runner.run(helper_runner.check_owner(body.get("owner"), get_client_ip()), body))
+
+def _lake_reader_denied():
+    scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+    if scheme.lower() == "bearer" and lake_share.may_read(token.strip(), request.remote_addr or ""):
+        return None
+    return _deny("lake_key_required", "Only helper nodes can read lake files.", 403)
+
+@app.route("/lake/catalog/<source>", methods=["GET"])
+def lake_catalog_copy(source):
+    """The copy of a lake's catalog, for helper nodes."""
+    path = None
+    denied = _lake_reader_denied()
+    if not denied:
+        path = lake_share.copy_path(source, request.args.get("version", ""))
+    return denied or (send_file(path, mimetype="application/octet-stream") if path else _deny("not_found", "The lake has changed", 404))
+
+@app.route("/lake/files/<source>/<path:name>", methods=["GET"])
+def lake_file(source, name):
+    """A Parquet file of the lake, whole or in part, for helper nodes."""
+    path = None
+    denied = _lake_reader_denied()
+    if not denied:
+        path = lake_share.file_path(source, name)
+    return denied or (send_file(path, mimetype="application/octet-stream", conditional=True) if path else _deny("not_found", "File not found", 404))
+
+@app.route("/nodes/<int:node_id>/status", methods=["GET"])
+def node_status(node_id):
+    """Whether a linked server answers, with its free space and number of tables."""
+    return jsonify({"status": "success", "node": node_store.connect(node_id).status()})
+
+@app.route("/nodes/<int:node_id>/tables", methods=["GET"])
+def node_tables(node_id):
+    """The Silver and Gold tables of a linked server."""
+    return jsonify({"status": "success", "tables": node_store.connect(node_id).tables()})
+
+@app.route("/nodes/<int:node_id>/copy", methods=["POST"])
+def node_copy(node_id):
+    """
+    Starts copying a table in the background. `direction` is from_node or to_node. An existing table is
+    only replaced with `replace`; otherwise the answer is 409 with `exists`.
+    """
+    body = request.get_json(silent=True) or {}
+    table_copier.start(node_id, body.get("direction"), body.get("project"), body.get("table"),
+                       body.get("tier") or "silver", body.get("replace") is True)
+    return jsonify({"status": "success", "copy": table_copier.status}), 202
 
 # ------------------------------------------------------------------------------
 # Admin Sign-In
@@ -814,8 +735,10 @@ def get_status():
             "ai_inference_allowed": ai_allowed,
             "allow_remote_ai": bool(CONFIG["security"].get("allow_remote_ai", False)),
             "required_ai_network": CONFIG["security"]["ai_allowed_cidrs"],
+            "api_key": {"read_only": g.api_client["read_only"]} if g.api_client else None,
         },
         "storage": {
+            "max_upload_size_mb": CONFIG["storage"].get("max_upload_size_mb", 250),
             "ducklake_dir": str(ducklake_engine.silver_dir),
             "ducklake_silver_dir": str(ducklake_engine.silver_dir),
             "ducklake_gold_dir": str(ducklake_engine.gold_dir),
@@ -827,6 +750,7 @@ def get_status():
             "disk_free_gb": round(lake_stat.free / (1024 ** 3), 2),
             "disk_total_gb": round(lake_stat.total / (1024 ** 3), 2),
         },
+        "warehouse_server": {"online": file_server_online(), "port": CONFIG["server"].get("warehouse_port")},
         "services": {
             "adminer": get_service_status("adminer"),
             "ai": get_service_status("ai"),
@@ -1286,7 +1210,7 @@ def project_file_endpoint(project_id, filename):
         if request.args.get("preview", "false").lower() in {"true", "1", "yes"}:
             res = ducklake_engine.preview_file(path, int(request.args.get("max_lines", 100)))
             return jsonify(res), 200 if res.get("status") == "success" else 404
-        return send_file(str(path.resolve()), as_attachment=True, download_name=path.name)
+        return send_warehouse_file(path)
 
     if request.method == "DELETE":
         res, code = ducklake_engine.delete_project_file(project_id, filename, mount, store)
@@ -1395,10 +1319,12 @@ def chat_completions():
 @app.route("/ducklake/catalog", methods=["GET"])
 @app.route("/ducklake/tables", methods=["GET"])
 def ducklake_catalog():
-    """Lists registered native DuckLake Silver/Gold tables, Bronze files, and categories."""
+    """Lists registered native DuckLake Silver/Gold tables, Bronze files, and categories. ?files=false leaves out the last two."""
     tier = (request.args.get("tier") or "").strip().lower() or None
     project_id = (request.args.get("project_id") or "").strip() or None
     tables = ducklake_engine.list_ducklake_tables(tier=tier, project_id=project_id)
+    if (request.args.get("files") or "").strip().lower() in {"false", "0", "no"}:
+        return jsonify({"status": "success", "tables": tables})
     raw_files = []
     categories = ducklake_engine.get_warehouse_categories()
     try:
@@ -1456,6 +1382,8 @@ def ducklake_query():
 
     Optional: `params` (a list for the query's ? placeholders), `project_id` and `tier` (where unqualified
     table names are looked up) and `max_rows`. `truncated` in the answer says whether rows were left out.
+    Heavy queries of lake tables go to a helper node, if there is one, unless `run_on` is "local"; with
+    "helper" lighter ones do too. `ran_on` in the answer names the helper.
     """
     body = request.get_json(silent=True) or {}
     sql = str(body.get("query") or "").strip()
@@ -1466,6 +1394,15 @@ def ducklake_query():
         return jsonify({"status": "error", "error": "'params' must be a list"}), 400
     if max_rows is not None and (not isinstance(max_rows, int) or max_rows < 1):
         return jsonify({"status": "error", "error": "'max_rows' must be a positive number"}), 400
+    run_on = body.get("run_on") or "auto"
+    if run_on not in ("auto", "local", "helper"):
+        return jsonify({"status": "error", "error": "'run_on' must be auto, local or helper"}), 400
+
+    if run_on != "local":
+        answer = helper_pool.run(sql, params, body.get("project_id"), body.get("tier"), max_rows, only_heavy=run_on == "auto")
+        if answer:
+            ducklake_engine.log_query(sql, get_client_ip(), answer["execution_time_ms"], answer["row_count"])
+            return jsonify(answer)
 
     result = ducklake_engine.execute_query(
         sql, get_client_ip(), params=params, project_id=body.get("project_id"), tier=body.get("tier"), max_rows=max_rows,
@@ -1718,6 +1655,64 @@ def ducklake_table_download(table_name):
 # ------------------------------------------------------------------------------
 # 5. RESTful Warehouse File & Category Endpoints (GET, PUT, DELETE)
 # ------------------------------------------------------------------------------
+LARGE_FILE_BYTES = 8 * 1024 * 1024
+_file_server_seen = {"at": 0.0, "online": False}
+
+def file_server_online() -> bool:
+    """Whether the Warehouse file server accepts connections. Asked at most every 10 seconds."""
+    if time.monotonic() - _file_server_seen["at"] > 10 or not _file_server_seen["at"]:
+        try:
+            socket.create_connection(("127.0.0.1", int(CONFIG["server"].get("warehouse_port") or 0)), timeout=1).close()
+            online = True
+        except (OSError, ValueError, OverflowError):
+            online = False
+        _file_server_seen.update(at=time.monotonic(), online=online)
+    return _file_server_seen["online"]
+
+def file_server_url() -> Optional[str]:
+    """The Warehouse file server's address for this client, or None if it can't be used."""
+    if not file_server_online():
+        return None
+    configured = str(CONFIG["server"].get("warehouse_url") or "").rstrip("/")
+    if configured or is_https_request():  # a browser on https can't go on to an http address
+        return configured or None
+    host = urlsplit(f"//{request.host}").hostname or "127.0.0.1"
+    return f"http://{f'[{host}]' if ':' in host else host}:{CONFIG['server']['warehouse_port']}"
+
+def _store_path(path: Path) -> Tuple[str, str]:
+    store = ducklake_engine._store_of(path)
+    return store["id"], str(path.relative_to(store_root(store)))
+
+def send_warehouse_file(path: Path):
+    """Sends a small file; a client that wants a large one is sent on to the Warehouse file server."""
+    base = file_server_url() if path.stat().st_size >= LARGE_FILE_BYTES else None
+    if base:
+        return redirect(base + file_links.make_link(CONFIG, *_store_path(path), hours=12, download=True), 307)
+    return send_file(str(path.resolve()), as_attachment=True, download_name=path.name)
+
+@app.route("/warehouse/links", methods=["POST"])
+def warehouse_link():
+    """
+    A temporary link to a file, for players and pages that can't send an API key. Body: `path`, and
+    optionally `store`, `hours` (12 unless given, at most 168) and `download` (save instead of play).
+    """
+    body = request.get_json(silent=True) or {}
+    filename, store, hours = body.get("path"), body.get("store") or None, body.get("hours", 12)
+    if not isinstance(filename, str) or not filename or not (store is None or isinstance(store, str)):
+        return jsonify({"status": "error", "error": "'path' is required"}), 400
+    if isinstance(hours, bool) or not isinstance(hours, (int, float)) or not 0 < hours <= file_links.MAX_HOURS:
+        return jsonify({"status": "error", "error": f"'hours' must be more than 0 and at most {file_links.MAX_HOURS}"}), 400
+    path = ducklake_engine._find_warehouse_file(filename, store)
+    if not path:
+        return jsonify({"status": "error", "error": ducklake_engine.not_found(filename, store)}), 404
+    base = file_server_url()
+    if not base:
+        reason = ("Set server.warehouse_url to the Warehouse file server's https:// address to make links here."
+                  if file_server_online() else "The Warehouse file server is not running.")
+        return jsonify({"status": "error", "error": reason}), 503
+    url = base + file_links.make_link(CONFIG, *_store_path(path), hours=hours, download=body.get("download") is True)
+    return jsonify({"status": "success", "url": url, "expires_at": int(time.time() + hours * 3600)})
+
 @app.route("/warehouse/categories", methods=["GET"])
 def warehouse_categories_list():
     """Lists aggregated warehouse file categories with file counts and sizes."""
@@ -1802,7 +1797,7 @@ def warehouse_file_resource(filename):
             safe_path = ducklake_engine._find_warehouse_file(filename, store)
             if not safe_path:
                 return jsonify({"status": "error", "error": ducklake_engine.not_found(filename, store)}), 404
-            return send_file(str(safe_path.resolve()), as_attachment=True, download_name=safe_path.name)
+            return send_warehouse_file(safe_path)
 
     elif request.method == "PUT":
         safe_path = ducklake_engine.warehouse_write_path(filename, store)
