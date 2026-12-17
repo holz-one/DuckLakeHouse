@@ -149,7 +149,8 @@ def test_keys_from_an_older_version_keep_working(servers):
     with store._db() as db:
         db.execute("ALTER TABLE api_keys DROP COLUMN network")
         db.execute("ALTER TABLE api_keys DROP COLUMN read_only")
-    assert store.check_api_key(key, "10.0.2.9") == {"app_name": "old", "can_pull_certs": False, "read_only": False}
+        db.execute("ALTER TABLE api_keys DROP COLUMN warehouse_only")
+    assert store.check_api_key(key, "10.0.2.9") == {"app_name": "old", "can_pull_certs": False, "read_only": False, "warehouse_only": False}
 
 
 def test_only_working_servers_are_linked(servers):

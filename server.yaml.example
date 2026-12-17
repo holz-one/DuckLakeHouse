@@ -6,6 +6,8 @@
 server:
   host: "0.0.0.0"
   port: 5000
+  warehouse_port: 5001      # Warehouse file server, which sends raw files such as audio and video
+  warehouse_url: ""         # Its address if you use https, e.g. https://warehouse.lab.example.com; "" = this server's name and warehouse_port
   debug: false
   cors_enabled: true
   cors_origins: []          # Browser origins allowed cross-site (e.g. "https://lab.example.com"); [] = same-origin only; ["*"] = any

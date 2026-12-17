@@ -542,6 +542,8 @@ LimitNOFILE=65536
 WantedBy=multi-user.target
 EOF
 
+    bash "${SCRIPT_DIR}/setup_warehouse_server.sh" --user "$APP_USER" --no-start
+
     systemctl daemon-reload
     systemctl disable aisrv.service >/dev/null 2>&1 || true
     systemctl restart aisrv.service

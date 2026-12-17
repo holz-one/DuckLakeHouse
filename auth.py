@@ -83,11 +83,18 @@ CREATE TABLE IF NOT EXISTS api_keys (
     last_used_at REAL,
     last_used_ip TEXT,
     read_only INTEGER NOT NULL DEFAULT 0,
-    network TEXT
+    network TEXT,
+    warehouse_only INTEGER NOT NULL DEFAULT 0
 );
 """
 
 API_KEY_PREFIX = "dlh_"
+
+_NEW_KEY_COLUMNS = {
+    "read_only": "INTEGER NOT NULL DEFAULT 0",
+    "network": "TEXT",
+    "warehouse_only": "INTEGER NOT NULL DEFAULT 0",
+}
 
 
 
@@ -166,9 +173,10 @@ class AuthStore:
             conn.execute("PRAGMA foreign_keys = ON")
             conn.executescript(_SCHEMA)
             conn.execute("BEGIN IMMEDIATE")
-            if "network" not in {r["name"] for r in conn.execute("PRAGMA table_info(api_keys)")}:  # made by an older version
-                conn.execute("ALTER TABLE api_keys ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0")
-                conn.execute("ALTER TABLE api_keys ADD COLUMN network TEXT")
+            columns = {r["name"] for r in conn.execute("PRAGMA table_info(api_keys)")}
+            for name, kind in _NEW_KEY_COLUMNS.items():  # for a database made by an older version
+                if name not in columns:
+                    conn.execute(f"ALTER TABLE api_keys ADD COLUMN {name} {kind}")
             yield conn
             conn.execute("COMMIT")
         finally:
@@ -215,10 +223,10 @@ class AuthStore:
 
     # -- Application API keys ----------------------------------------------
     def create_api_key(self, app_name: str, can_pull_certs: bool = False, read_only: bool = False,
-                       network: Optional[str] = None) -> str:
+                       network: Optional[str] = None, warehouse_only: bool = False) -> str:
         """
         Creates an application's key and returns it. Only a hash is stored, so it cannot be shown again.
-        With network, the key is only accepted from there.
+        With network, the key is only accepted from there. With warehouse_only, it can't reach the lake's tables.
         """
         network = str(network or "").strip() or None
         if network:
@@ -234,17 +242,17 @@ class AuthStore:
             if db.execute("SELECT 1 FROM api_keys WHERE app_name = ?", (app_name,)).fetchone():
                 raise ValueError(f"'{app_name}' already has a key. Revoke it first to make a new one.")
             db.execute(
-                "INSERT INTO api_keys (app_name, key_hash, key_hint, can_pull_certs, created_at, read_only, network)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO api_keys (app_name, key_hash, key_hint, can_pull_certs, created_at, read_only, network, warehouse_only)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (app_name, _hash(key), f"{key[:8]}...{key[-4:]}", int(can_pull_certs), time.time(),
-                 int(read_only), network),
+                 int(read_only), network, int(warehouse_only)),
             )
         return key
 
     def list_api_keys(self) -> List[Dict[str, Any]]:
         with self._db() as db:
-            return [{**dict(r), "can_pull_certs": bool(r["can_pull_certs"]), "read_only": bool(r["read_only"])} for r in db.execute(
-                "SELECT id, app_name, key_hint, can_pull_certs, created_at, last_used_at, last_used_ip, read_only, network"
+            return [{**dict(r), **{flag: bool(r[flag]) for flag in ("can_pull_certs", "read_only", "warehouse_only")}} for r in db.execute(
+                "SELECT id, app_name, key_hint, can_pull_certs, created_at, last_used_at, last_used_ip, read_only, network, warehouse_only"
                 " FROM api_keys ORDER BY app_name")]
 
     def revoke_api_key(self, key_id: int) -> bool:
@@ -263,8 +271,7 @@ class AuthStore:
             now = time.time()
             if row["last_used_ip"] != client_ip or now - (row["last_used_at"] or 0) > 60:  # avoid a write per request
                 db.execute("UPDATE api_keys SET last_used_at = ?, last_used_ip = ? WHERE id = ?", (now, client_ip, row["id"]))
-            return {"app_name": row["app_name"], "can_pull_certs": bool(row["can_pull_certs"]),
-                    "read_only": bool(row["read_only"])}
+            return {"app_name": row["app_name"], **{flag: bool(row[flag]) for flag in ("can_pull_certs", "read_only", "warehouse_only")}}
 
     # -- Sign-in -----------------------------------------------------------
     def _start_session(self, db, email: str) -> str:

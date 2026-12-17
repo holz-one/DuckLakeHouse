@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""
+Warehouse file server.
+
+Sends raw files, such as audio and video, over HTTP GET on a port of its own, so that long downloads
+and streams never take the threads of the lake server. It only reads: files are added, changed and
+deleted through the lake server. Addresses are the same as there: /warehouse/files/<path>?store=<id>
+
+    gunicorn --worker-class gthread --threads 32 --bind 0.0.0.0:5001 warehouse_server:app
+"""
+
+import logging
+import mimetypes
+import os
+import threading
+from pathlib import Path
+
+import yaml
+from flask import Flask, jsonify, request, send_file
+
+import file_links
+import server_config
+from DuckLake import normalize_storage_config, resolve_safe_path, store_online, store_root
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] [%(name)s] %(message)s")
+logger = logging.getLogger("warehouse")
+
+for _ext, _type in {
+    ".mkv": "video/x-matroska", ".webm": "video/webm", ".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime",
+    ".avi": "video/x-msvideo", ".ts": "video/mp2t", ".m4a": "audio/mp4", ".aac": "audio/aac", ".flac": "audio/flac",
+    ".ogg": "audio/ogg", ".opus": "audio/ogg", ".mka": "audio/x-matroska", ".wav": "audio/wav",
+}.items():
+    mimetypes.add_type(_ext, _type)
+
+server_config.load_dotenv_file()
+
+app = Flask(__name__, static_folder=None)
+_lock = threading.Lock()
+_loaded = {"version": None, "config": None, "stores": []}
+
+
+def settings():
+    """(settings, stores). Read again when server.yaml changes, so that access rules apply here at once too."""
+    path = Path(os.getenv("SERVER_CONFIG") or server_config.BASE_DIR / "server.yaml")
+    try:
+        stat = path.stat()
+        version = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+    except FileNotFoundError:
+        version = _loaded["version"] or "none"  # if it disappears, the rules it set stay in force
+    with _lock:
+        if version != _loaded["version"]:
+            try:
+                if version != "none" and not isinstance(yaml.safe_load(path.read_text(encoding="utf-8")), dict):
+                    raise ValueError("it holds no settings")
+                config = server_config.load_server_config(path)
+                _loaded.update(version=version, config=config, stores=normalize_storage_config(config)[0])
+            except Exception as e:
+                if _loaded["config"] is None:
+                    raise
+                logger.error(f"Keeping the earlier settings, because {path} can't be read: {e}")
+        return _loaded["config"], _loaded["stores"]
+
+
+def _deny(message: str, code: int):
+    return jsonify({"status": "error", "error": message}), code
+
+
+def check_access(config, filename: str):
+    """A signed link for this very file, an API key, or an admin session. Returns an error response or None."""
+    signature = request.args.get("signature")
+    if signature is not None:
+        if file_links.link_is_valid(config, request.args.get("store"), filename, request.args.get("expires"), signature):
+            return None
+        return _deny("This link is not valid, or no longer.", 403)
+    ip = server_config.client_ip(config)
+    key = server_config.presented_api_key()
+    if key:
+        if not server_config.is_https(config) and not server_config.ip_in_cidrs(ip, config["security"].get("admin_cidrs", [])):
+            return _deny("Use the server's https:// address to send an API key from this network.", 403)
+        if server_config.auth_store(config).check_api_key(key, ip):
+            return None
+        logger.warning(f"Rejected unknown API key from {ip}")
+        return _deny("This API key is not valid here. It may have been revoked, or be limited to another network.", 401)
+    if not config.get("auth", {}).get("require_api_key", False):
+        return None
+    if server_config.auth_store(config).session_email(request.cookies.get(server_config.SESSION_COOKIE)):
+        return None
+    return _deny("Send an API key (Authorization: Bearer dlh_...), or use a signed link from POST /warehouse/links.", 401)
+
+
+@app.after_request
+def add_headers(response):
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    origin, allowed = request.headers.get("Origin"), _loaded["config"]["server"].get("cors_origins") or []
+    if origin and _loaded["config"]["server"].get("cors_enabled", True) and ("*" in allowed or origin in allowed):
+        response.headers["Access-Control-Allow-Origin"] = "*" if "*" in allowed else origin
+        response.headers["Access-Control-Allow-Headers"] = "Authorization, X-API-Key, Range"
+        response.headers["Access-Control-Expose-Headers"] = "Content-Range, Content-Length, Accept-Ranges"
+        response.vary.add("Origin")
+    return response
+
+
+@app.route("/", methods=["GET"])
+def health():
+    _, stores = settings()
+    return jsonify({"service": "DuckLakeHouse Warehouse", "status": "online", "stores": {s["id"]: store_online(s) for s in stores}})
+
+
+@app.route("/warehouse/files/<path:filename>", methods=["GET"])  # Flask adds HEAD and OPTIONS
+def warehouse_file(filename):
+    """One file, whole or in part (Range). Audio, video and pictures play in the browser unless ?download=1."""
+    config, stores = settings()
+    denied = check_access(config, filename)
+    if denied:
+        return denied
+    wanted = request.args.get("store")
+    if wanted and wanted not in {s["id"] for s in stores}:
+        return _deny(f"Unknown Warehouse store '{wanted}'.", 404)
+    offline = []
+    for store in stores:
+        if wanted and store["id"] != wanted:
+            continue
+        if not store_online(store):
+            offline.append(store["id"])
+            continue
+        path = resolve_safe_path(store_root(store), filename)
+        # Hidden files are the server's own, such as unfinished uploads
+        if path and path.is_file() and not any(p.startswith(".") for p in path.relative_to(store_root(store)).parts):
+            break
+    else:
+        hint = f" It may be in a store that is offline: {', '.join(offline)}." if offline else ""
+        return _deny(f"File '{filename}' not found.{hint}", 503 if wanted and offline else 404)
+
+    kind = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    # Anything else could carry scripts that would run with this server's address
+    playable = kind.startswith(("audio/", "video/", "image/")) and "svg" not in kind and "xml" not in kind
+    inline = playable and request.args.get("download") not in ("1", "true")
+    return send_file(path.resolve(), mimetype=kind, as_attachment=not inline, download_name=path.name, conditional=True, max_age=0)
+
+
+if __name__ == "__main__":
+    _config, _ = settings()
+    app.run(host=_config["server"]["host"], port=_config["server"]["warehouse_port"], threaded=True)

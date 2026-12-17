@@ -202,6 +202,7 @@ Give each app its own key instead of relying on the network it connects from:
 - Keys can read and write all data and use AI chat from allowed networks. They can't change settings, certificates or other keys.
 - A **Read-only** key can view and download tables and files. It can't change data or run SQL, because some DuckDB functions change data even inside a `SELECT`.
 - A key can be limited to one network, such as `10.0.2.0/24`.
+- A **Warehouse files only** key can't reach tables or run SQL. Use it for media players and similar apps.
 - Outside `security.admin_cidrs` a key is only accepted over `https://`.
 - A key made with **Can download the SSL certificate and private key** can fetch them. `certificates.allowed_cidrs` still applies:
   ```bash
@@ -226,7 +227,31 @@ Each node is a DuckLakeHouse server with its own data. Linking one shows its tab
 | `GET /nodes/<id>/status`, `GET /nodes/<id>/tables` | State and tables of a server |
 | `POST /nodes/<id>/copy` `{"direction": "from_node"\|"to_node", "project", "table", "tier", "replace"}` | Copy a table in the background |
 
-### E. Configuration REST API
+### E. Warehouse File Server (Audio, Video and Other Raw Files)
+Raw files are sent by a service of their own, `aisrv-warehouse` on port 5001, so long downloads and streams never hold up lake queries. `install.sh` sets it up; on an existing server run:
+
+```bash
+sudo bash setup_warehouse_server.sh
+```
+
+It starts and stops together with `aisrv`, and only reads. Upload and delete files through the lake server, or copy them to the drive and choose **Scan now**.
+
+```bash
+# With a key. Parts of a file (Range) work, so players can seek
+curl -H "Authorization: Bearer $DUCKLAKE_API_KEY" -O "http://10.0.2.1:5001/warehouse/files/default/av/talk.mp4?store=default"
+
+# A link for a player or web page that can't send a key. It works for 12 hours unless you give "hours" (at most 168)
+curl -X POST http://10.0.2.1:5000/warehouse/links -H "Authorization: Bearer $DUCKLAKE_API_KEY" \
+  -H 'Content-Type: application/json' -d '{"path": "default/av/talk.mp4", "store": "default", "hours": 24}'
+```
+
+- The **Warehouse** tab has **Play** and **Link** buttons for this.
+- Anyone who has a link can open that one file until it expires. To end all links at once, delete `<db_cache_dir>/file_links.key`.
+- The same access rules apply as on the lake server: API keys, `auth.require_api_key`, and `https://` outside `security.admin_cidrs`.
+- The lake server still sends files under 8 MB itself, and redirects requests for larger ones. With `curl`, add `-L` to follow the redirect. If the file server is off, the lake server sends everything.
+- For `https://`, add a service to `certificates.services` that leads to port 5001, and set `server.warehouse_url` to its address. Until then, the Play and Link buttons only work over `http://`.
+
+### F. Configuration REST API
 - **Read Active Configuration (`GET /config`):** Returns sanitized runtime configuration.
 - **Update Configuration Live (`PATCH /config`):** Persists updates back to `server.yaml` and reloads runtime engine pragmas immediately (e.g. dynamic memory limits, query threads, and security CIDRs):
   ```bash

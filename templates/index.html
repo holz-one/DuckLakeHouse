@@ -800,6 +800,9 @@
                     <label style="font-size:0.82rem; display:flex; align-items:center; gap:6px;" title="Can view and download tables and files, but not change them or run SQL">
                         <input type="checkbox" id="apiKeyReadOnly"> Read-only
                     </label>
+                    <label style="font-size:0.82rem; display:flex; align-items:center; gap:6px;" title="Can use raw files, such as audio and video, but no tables and no SQL">
+                        <input type="checkbox" id="apiKeyWarehouseOnly"> Warehouse files only
+                    </label>
                     <input type="text" id="apiKeyNetwork" class="form-input" style="width:210px;" maxlength="43" placeholder="Any network, or 10.0.2.0/24" aria-label="Only accept the key from this network (optional)">
                     <button type="submit" class="btn btn-primary">Generate key</button>
                 </form>
@@ -1348,6 +1351,18 @@
             <div class="btn-group" style="justify-content: flex-end; margin-top: 10px;">
                 <button class="btn" onclick="closeModal('projectAssetsModal')">Close</button>
             </div>
+        </div>
+    </div>
+
+    <!-- Audio and Video Player -->
+    <div id="playerModal" class="modal-backdrop">
+        <div class="modal-box" style="max-width: 900px;">
+            <div class="modal-header">
+                <h3>▶ <span id="playerTitle" style="word-break:break-all;"></span></h3>
+                <button class="modal-close" onclick="closePlayer()" aria-label="Close">&times;</button>
+            </div>
+            <div id="playerBody"></div>
+            <p id="playerMessage" role="status" style="font-size:0.85rem; color:#f85149;"></p>
         </div>
     </div>
 
@@ -2712,7 +2727,7 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                 <tr>
                     <td>${escapeHtml(k.app_name)}</td>
                     <td><code>${escapeHtml(k.key_hint)}</code></td>
-                    <td>${k.read_only ? 'Read-only' : 'Read and write'}${k.network ? ` from ${escapeHtml(k.network)}` : ''}</td>
+                    <td>${k.read_only ? 'Read-only' : 'Read and write'}${k.warehouse_only ? ', Warehouse files only' : ''}${k.network ? `, from ${escapeHtml(k.network)}` : ''}</td>
                     <td>${k.can_pull_certs ? 'Allowed' : 'No'}</td>
                     <td>${when(k.created_at)}</td>
                     <td>${when(k.last_used_at)}${k.last_used_ip ? ` from ${escapeHtml(k.last_used_ip)}` : ''}</td>
@@ -2724,17 +2739,18 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
             const name = document.getElementById('apiKeyAppName');
             const certs = document.getElementById('apiKeyCerts');
             const readOnly = document.getElementById('apiKeyReadOnly');
+            const warehouseOnly = document.getElementById('apiKeyWarehouseOnly');
             const network = document.getElementById('apiKeyNetwork');
             const data = await apiKeyRequest('/api-keys', 'POST', {
                 app_name: name.value.trim(), can_pull_certs: certs.checked,
-                read_only: readOnly.checked, network: network.value.trim()
+                read_only: readOnly.checked, warehouse_only: warehouseOnly.checked, network: network.value.trim()
             });
             if (!data) return;
             document.getElementById('apiKeyResultName').textContent = data.app_name;
             document.getElementById('apiKeyValue').textContent = data.api_key;
             document.getElementById('apiKeyResult').style.display = '';
             name.value = network.value = '';
-            certs.checked = readOnly.checked = false;
+            certs.checked = readOnly.checked = warehouseOnly.checked = false;
             fetchApiKeys();
         }
 
@@ -3350,6 +3366,8 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                         <td><span class="badge badge-amber">${escapeHtml(w.status || 'raw')}</span></td>
                         <td style="white-space:nowrap;">
                             <button class="btn" style="padding:2px 8px; font-size:0.75rem;" ${fileData} onclick="previewWarehouseFile(this.dataset.path, this.dataset.store)">👁 Preview</button>
+                            ${mediaKind(w.format) ? `<button class="btn" style="padding:2px 8px; font-size:0.75rem;" ${fileData} data-kind="${mediaKind(w.format)}" onclick="playWarehouseFile(this.dataset.path, this.dataset.store, this.dataset.kind)">▶ Play</button>` : ''}
+                            <button class="btn" style="padding:2px 8px; font-size:0.75rem;" ${fileData} title="Copy a link that works without a key for 12 hours" onclick="copyWarehouseLink(this)">🔗 Link</button>
                             ${isConvertible ? `<button class="btn" style="padding:2px 8px; font-size:0.75rem;" ${fileData} onclick="convertToParquet(this.dataset.path, this.dataset.store)">Convert</button>` : ''}
                             <a href="${escapeHtml(warehouseFileUrl(filePath, w.store))}" class="btn" style="padding:2px 8px; font-size:0.75rem; text-decoration:none;">Download</a>
                             <button class="btn btn-danger" style="padding:2px 8px; font-size:0.75rem;" ${fileData} onclick="deleteWarehouseFile(this.dataset.path, this.dataset.store)">Delete</button>
@@ -3400,6 +3418,73 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
         function copyPreviewContent() {
             const content = document.getElementById('previewModalBody').textContent;
             copyTextToClipboard(content, "File preview content copied to clipboard!");
+        }
+
+        function mediaKind(format) {
+            const f = (format || '').toLowerCase();
+            if (['mp4', 'm4v', 'mov', 'webm', 'mkv', 'avi', 'ts'].includes(f)) return 'video';
+            return ['mp3', 'm4a', 'aac', 'flac', 'ogg', 'opus', 'wav'].includes(f) ? 'audio' : '';
+        }
+
+        // A temporary address on the Warehouse file server, as players can't send an API key
+        async function warehouseLink(path, store) {
+            const res = await fetch('/warehouse/links', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ path, store })
+            });
+            const data = await res.json();
+            if (data.status !== 'success') throw new Error(data.error || `HTTP ${res.status}`);
+            return data.url;
+        }
+
+        async function playWarehouseFile(path, store, kind) {
+            let url;
+            try {
+                url = await warehouseLink(path, store);
+            } catch (err) {
+                return alert('The file could not be played: ' + err.message);
+            }
+            const player = document.createElement(kind);
+            player.controls = player.autoplay = true;
+            player.style.cssText = 'width:100%; max-height:65vh;';
+            player.onerror = () => {
+                document.getElementById('playerMessage').textContent =
+                    "This browser can't play the file. Copy its link and open it in a player such as VLC.";
+            };
+            player.src = url;
+            document.getElementById('playerTitle').textContent = path;
+            document.getElementById('playerMessage').textContent = '';
+            document.getElementById('playerBody').replaceChildren(player);
+            openModal('playerModal');
+        }
+
+        function closePlayer() {
+            const player = document.getElementById('playerBody').firstElementChild;
+            if (player) {
+                player.onerror = null;
+                player.pause();
+                player.removeAttribute('src');
+                player.load();  // ends the download
+                player.remove();
+            }
+            closeModal('playerModal');
+        }
+
+        async function copyWarehouseLink(button) {
+            let url;
+            try {
+                url = await warehouseLink(button.dataset.path, button.dataset.store);
+            } catch (err) {
+                return alert('No link could be made: ' + err.message);
+            }
+            try {
+                await navigator.clipboard.writeText(url);
+                button.textContent = '✓ Copied';
+                setTimeout(() => { button.textContent = '🔗 Link'; }, 2000);
+            } catch {
+                prompt('Copy this link. It works for 12 hours:', url);  // no clipboard access on plain http
+            }
         }
 
         async function deleteWarehouseFile(filePath, store) {
