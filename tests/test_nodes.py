@@ -93,7 +93,7 @@ def test_copy(servers, direction):
     assert (job.get("error"), job["rows"], job["notes"]) == (None, 1000, [])
     everything = "SELECT * FROM silver.mail.letters ORDER BY id"
     assert sql(target, everything) == sql(source, everything)
-    assert not list(here.ducklake_engine.staging_dir.iterdir())
+    assert not [p for p in here.ducklake_engine.staging_dir.iterdir() if p.is_file()]
 
     # An existing table is only replaced when asked to
     make_table(source, 5)

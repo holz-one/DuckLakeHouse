@@ -835,6 +835,7 @@
                 <p style="font-size:0.85rem; color:#8b949e; margin-bottom:12px;">
                     Link another DuckLakeHouse server to see its tables and copy them either way. Generate a key for this server
                     on the other one first. A read-only key lets you copy from it, but not to it.
+                    A node that <b>helps with queries</b> runs heavy searches of this server's tables. It can read the tables, but not change them.
                 </p>
                 <form onsubmit="event.preventDefault(); addNode(this);" style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
                     <input type="text" id="nodeName" class="form-input" style="flex:1; min-width:140px;" maxlength="64" placeholder="Name, e.g. opi5plus" aria-label="Node name" required>
@@ -845,8 +846,8 @@
                 <p id="nodesMsg" role="status" style="font-size:0.85rem; margin-top:8px;"></p>
                 <div class="table-responsive">
                     <table class="data-table">
-                        <thead><tr><th>Name</th><th>State</th><th>Tables</th><th>Free space</th><th>Key</th><th></th></tr></thead>
-                        <tbody id="nodesBody"><tr><td colspan="6" style="color:#8b949e;">Loading...</td></tr></tbody>
+                        <thead><tr><th>Name</th><th>State</th><th>Tables</th><th>Free space</th><th>Key</th><th>Helps with queries</th><th></th></tr></thead>
+                        <tbody id="nodesBody"><tr><td colspan="7" style="color:#8b949e;">Loading...</td></tr></tbody>
                     </table>
                 </div>
                 <div id="nodeTables" style="display:none; margin-top:14px;">
@@ -2567,9 +2568,10 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                 <tr id="node-${n.id}" data-name="${escapeHtml(n.name)}">
                     <td>${escapeHtml(n.name)}<br><small style="color:#8b949e;">${escapeHtml(n.url)}</small></td>
                     <td data-f="state">Checking…</td><td data-f="tables"></td><td data-f="free"></td><td data-f="key"></td>
+                    <td><input type="checkbox" ${n.helper ? 'checked' : ''} aria-label="${escapeHtml(n.name)} helps with heavy queries" onchange="setHelper(${n.id}, this)"></td>
                     <td><button class="btn" data-f="open" onclick="showNodeTables(${n.id})" disabled>Tables</button>
                         <button class="btn" onclick="removeNode(${n.id})">Remove</button></td>
-                </tr>`).join('') || '<tr><td colspan="6" style="color:#8b949e;">No linked servers yet</td></tr>';
+                </tr>`).join('') || '<tr><td colspan="7" style="color:#8b949e;">No linked servers yet</td></tr>';
             if (openNode && !data.nodes.some(n => n.id === openNode.id)) {
                 openNode = null;
                 document.getElementById('nodeTables').style.display = 'none';
@@ -2613,6 +2615,21 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                 nodesMessage(err.message, true);
             } finally {
                 button.disabled = false;
+            }
+        }
+
+        async function setHelper(id, box) {
+            const name = document.getElementById(`node-${id}`).dataset.name;
+            box.disabled = true;
+            nodesMessage(box.checked ? `Trying a query on ${name}…` : '');
+            try {
+                await nodeRequest(`/nodes/${id}/helper`, 'POST', { enabled: box.checked });
+                nodesMessage(box.checked ? `${name} now helps with heavy queries.` : `${name} no longer helps with queries.`);
+            } catch (err) {
+                box.checked = !box.checked;
+                nodesMessage(err.message, true);
+            } finally {
+                box.disabled = false;
             }
         }
 
@@ -3037,7 +3054,7 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                 const data = await res.json();
 
                 if (data.status === 'success') {
-                    statsDiv.textContent = `Returned ${data.row_count} row(s) in ${data.execution_time_ms} ms.`;
+                    statsDiv.textContent = `Returned ${data.row_count} row(s) in ${data.execution_time_ms} ms${data.ran_on ? `, with help from ${data.ran_on}` : ''}.`;
                     
                     let headerHtml = '<thead><tr>' + data.columns.map(c => `<th>${escapeHtml(c)}</th>`).join('') + '</tr></thead>';
                     let bodyHtml = '<tbody>';

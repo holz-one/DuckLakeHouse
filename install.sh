@@ -378,11 +378,11 @@ fi
 log_success "Python dependencies installed successfully."
 
 # Ensure DuckDB ducklake & postgres extensions are installed for APP_USER
-log_info "Verifying DuckDB extensions (ducklake, postgres)..."
+log_info "Verifying DuckDB extensions (ducklake, postgres, httpfs)..."
 sudo -u "${APP_USER}" "${VENV_DIR}/bin/python" -c "
 import duckdb
 c = duckdb.connect(':memory:')
-for ext in ('ducklake', 'postgres'):
+for ext in ('ducklake', 'postgres', 'httpfs'):  # httpfs: only for helping other servers
     try:
         c.execute(f'INSTALL {ext}; LOAD {ext};')
         print(f'[OK] DuckDB extension {ext} ready (duckdb {duckdb.__version__})')

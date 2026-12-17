@@ -88,6 +88,8 @@ def load_server_config(filepath: Optional[Path] = None) -> Dict[str, Any]:
             "memory_limit": "1GB",
             "threads": 4,
             "max_query_rows": 5000,
+            # Queries of lake tables of at least this size go to a helper node, if one is set up
+            "helper_min_mb": 20,
             "auto_scan_on_startup": True,
             "auto_create_views": True,
             # Limit DuckDB file access to the lakes, warehouse mounts and upload staging dir.

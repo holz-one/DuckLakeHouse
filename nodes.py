@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS nodes (
     name TEXT NOT NULL UNIQUE COLLATE NOCASE,
     url TEXT NOT NULL UNIQUE,
     api_key TEXT NOT NULL,
-    created_at REAL NOT NULL
+    created_at REAL NOT NULL,
+    helper INTEGER NOT NULL DEFAULT 0
 );
 """
 
@@ -85,6 +86,8 @@ class NodeStore:
         try:
             db.row_factory = sqlite3.Row
             db.executescript(_SCHEMA)
+            if "helper" not in {r["name"] for r in db.execute("PRAGMA table_info(nodes)")}:  # made by an older version
+                db.execute("ALTER TABLE nodes ADD COLUMN helper INTEGER NOT NULL DEFAULT 0")
             with db:
                 yield db
         finally:
@@ -93,7 +96,11 @@ class NodeStore:
     def list(self) -> List[Dict[str, Any]]:
         """Every node, without its key."""
         with self._db() as db:
-            return [dict(r) for r in db.execute("SELECT id, name, url, created_at FROM nodes ORDER BY name")]
+            return [{**dict(r), "helper": bool(r["helper"])} for r in db.execute("SELECT id, name, url, created_at, helper FROM nodes ORDER BY name")]
+
+    def set_helper(self, node_id: int, helper: bool):
+        with self._db() as db:
+            db.execute("UPDATE nodes SET helper = ? WHERE id = ?", (int(helper), node_id))
 
     def add(self, name: Any, url: str, api_key: str) -> int:
         name = str(name or "").strip()
@@ -136,6 +143,13 @@ class Node:
             raise NodeError("That is not a DuckLakeHouse API key. It starts with dlh_.", 400)
         self.name = name or self.url
 
+    @classmethod
+    def for_lake(cls, url: str, token: str) -> "Node":
+        """The server whose lake this one helps with. The token only opens its lake files."""
+        node = cls.__new__(cls)
+        node.url, node.api_key, node.name = check_url(url), token, "The server that asked"
+        return node
+
     @contextmanager
     def _open(self, path: str, params: Optional[Dict[str, Any]] = None, method: str = "GET", data=None,
               headers: Optional[Dict[str, str]] = None, timeout: float = 60):
@@ -160,15 +174,17 @@ class Node:
             reason = getattr(e, "reason", None) or e
             raise NodeError(f"{self.name} could not be reached: {reason}")
 
-    def _json(self, path: str, **kwargs) -> Dict[str, Any]:
+    def _json(self, path: str, body: Any = None, **kwargs) -> Dict[str, Any]:
+        if body is not None:
+            kwargs.update(data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
         with self._open(path, **kwargs) as res:
             try:
-                body = json.load(res)
+                answer = json.load(res)
             except ValueError:
-                body = None
-        if not isinstance(body, dict):
+                answer = None
+        if not isinstance(answer, dict):
             raise NodeError(f"{self.name} did not answer like a DuckLakeHouse server")
-        return body
+        return answer
 
     def status(self) -> Dict[str, Any]:
         """What the console shows about a node."""

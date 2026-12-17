@@ -59,6 +59,7 @@ from aisrv import AIEngine
 from CertManager import CertManager, default_cert_config, init_cert_tables
 import auth
 import file_links
+import helpers
 import nodes
 import server_config
 from server_config import BASE_DIR, SESSION_COOKIE, ip_in_cidrs, load_dotenv_file, load_server_config, presented_api_key
@@ -383,7 +384,7 @@ ADMIN_ENDPOINTS = {
     "local_ca_init_endpoint", "local_ca_certs_collection", "local_ca_cert_revoke",
     "local_ca_cert_delete", "local_ca_cert_install_token",
     "api_keys_collection", "api_key_item",
-    "nodes_collection", "node_item", "node_status", "node_tables", "node_copy",
+    "nodes_collection", "node_item", "node_helper", "node_status", "node_tables", "node_copy",
 }
 
 # These show another server's data with the key stored here, so even reading is for admins
@@ -392,7 +393,7 @@ ADMIN_READ_ENDPOINTS = {"node_status", "node_tables"}
 # GET requests that do work, which a read-only key may not start
 CHANGING_GET_ENDPOINTS = {"ducklake_sync"}
 # POST requests that change nothing
-READING_POST_ENDPOINTS = {"warehouse_link"}
+READING_POST_ENDPOINTS = {"warehouse_link", "helper_query"}
 
 # All that a Warehouse-only key may use
 WAREHOUSE_ENDPOINTS = {
@@ -406,6 +407,7 @@ PUBLIC_ENDPOINTS = {
     "static", "index", "auth_status", "auth_login", "auth_email_code", "auth_logout",
     "certs_public_download", "certs_download_bundle_endpoint", "certs_bearer_pull_endpoint",
     "local_ca_cert_download", "local_ca_install_script",
+    "lake_catalog_copy", "lake_file",  # check the key that helpers get with a query
 }
 
 
@@ -518,6 +520,10 @@ def api_key_item(key_id):
 node_store = nodes.NodeStore(Path(CONFIG["storage"]["db_cache_dir"]) / "nodes.sqlite3")
 table_copier = nodes.TableCopier(ducklake_engine, node_store)
 
+lake_share = helpers.LakeShare(ducklake_engine)
+helper_pool = helpers.HelperPool(ducklake_engine, node_store, lake_share, lambda: CONFIG["server"].get("port", 5000))
+helper_runner = helpers.HelperRunner(ducklake_engine)
+
 @app.errorhandler(nodes.NodeError)
 def node_error(error):
     return jsonify({"status": "error", "error": str(error), "exists": getattr(error, "exists", False)}), error.status
@@ -541,6 +547,49 @@ def node_item(node_id):
         raise nodes.NodeError("Node not found", 404)
     logger.info(f"Node {node_id} removed from {get_client_ip()}")
     return jsonify({"status": "success"})
+
+@app.route("/nodes/<int:node_id>/helper", methods=["POST"])
+def node_helper(node_id):
+    """Starts or stops sending heavy queries to a node. Starting first runs a small query on it."""
+    wanted = (request.get_json(silent=True) or {}).get("enabled") is True
+    node_store.connect(node_id)
+    if wanted:
+        helper_pool.check(node_id)
+    node_store.set_helper(node_id, wanted)
+    logger.info(f"Node {node_id} {'helps' if wanted else 'no longer helps'} with queries, set from {get_client_ip()}")
+    return jsonify({"status": "success", "helper": wanted})
+
+@app.route("/helper/query", methods=["POST"])
+def helper_query():
+    """Runs a query on the lake of the server that asks. Nothing of this server's own data can be reached."""
+    if not g.api_client:
+        return _deny("api_key_required", "Helpers only work for servers that have an API key.", 401)
+    body = request.get_json(silent=True) or {}
+    return jsonify(helper_runner.run(helper_runner.check_owner(body.get("owner"), get_client_ip()), body))
+
+def _lake_reader_denied():
+    scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+    if scheme.lower() == "bearer" and lake_share.may_read(token.strip(), request.remote_addr or ""):
+        return None
+    return _deny("lake_key_required", "Only helper nodes can read lake files.", 403)
+
+@app.route("/lake/catalog/<source>", methods=["GET"])
+def lake_catalog_copy(source):
+    """The copy of a lake's catalog, for helper nodes."""
+    path = None
+    denied = _lake_reader_denied()
+    if not denied:
+        path = lake_share.copy_path(source, request.args.get("version", ""))
+    return denied or (send_file(path, mimetype="application/octet-stream") if path else _deny("not_found", "The lake has changed", 404))
+
+@app.route("/lake/files/<source>/<path:name>", methods=["GET"])
+def lake_file(source, name):
+    """A Parquet file of the lake, whole or in part, for helper nodes."""
+    path = None
+    denied = _lake_reader_denied()
+    if not denied:
+        path = lake_share.file_path(source, name)
+    return denied or (send_file(path, mimetype="application/octet-stream", conditional=True) if path else _deny("not_found", "File not found", 404))
 
 @app.route("/nodes/<int:node_id>/status", methods=["GET"])
 def node_status(node_id):
@@ -1333,6 +1382,8 @@ def ducklake_query():
 
     Optional: `params` (a list for the query's ? placeholders), `project_id` and `tier` (where unqualified
     table names are looked up) and `max_rows`. `truncated` in the answer says whether rows were left out.
+    Heavy queries of lake tables go to a helper node, if there is one, unless `run_on` is "local"; with
+    "helper" lighter ones do too. `ran_on` in the answer names the helper.
     """
     body = request.get_json(silent=True) or {}
     sql = str(body.get("query") or "").strip()
@@ -1343,6 +1394,15 @@ def ducklake_query():
         return jsonify({"status": "error", "error": "'params' must be a list"}), 400
     if max_rows is not None and (not isinstance(max_rows, int) or max_rows < 1):
         return jsonify({"status": "error", "error": "'max_rows' must be a positive number"}), 400
+    run_on = body.get("run_on") or "auto"
+    if run_on not in ("auto", "local", "helper"):
+        return jsonify({"status": "error", "error": "'run_on' must be auto, local or helper"}), 400
+
+    if run_on != "local":
+        answer = helper_pool.run(sql, params, body.get("project_id"), body.get("tier"), max_rows, only_heavy=run_on == "auto")
+        if answer:
+            ducklake_engine.log_query(sql, get_client_ip(), answer["execution_time_ms"], answer["row_count"])
+            return jsonify(answer)
 
     result = ducklake_engine.execute_query(
         sql, get_client_ip(), params=params, project_id=body.get("project_id"), tier=body.get("tier"), max_rows=max_rows,

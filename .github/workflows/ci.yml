@@ -16,6 +16,13 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12"]  # oldest supported; Orange Pi RV2
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -h 127.0.0.1" --health-interval 2s --health-retries 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -27,3 +34,5 @@ jobs:
         run: ruff check .
       - name: Test
         run: pytest -q
+        env:
+          TEST_POSTGRES: host=127.0.0.1 port=5432 user=postgres password=test dbname=postgres

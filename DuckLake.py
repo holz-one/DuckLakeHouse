@@ -31,7 +31,7 @@ import threading
 import time
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 import duckdb
 import pandas as pd
@@ -214,6 +214,19 @@ def normalize_storage_config(config: Optional[Dict[str, Any]] = None) -> Tuple[L
         dl_sources[0]["default"] = True
 
     return wh_sources, dl_sources
+
+
+def format_rows(rows: Iterable[Tuple]) -> List[List[Any]]:
+    """Query results as values that JSON can hold."""
+    def plain(value):
+        if hasattr(value, "isoformat"):
+            return value.isoformat()
+        if isinstance(value, decimal.Decimal):
+            return float(value)
+        if isinstance(value, (bytes, bytearray)):
+            return f"<blob {len(value)} bytes>"
+        return value
+    return [[plain(value) for value in row] for row in rows]
 
 
 def _paths_overlap(path_a: str, path_b: str) -> bool:
@@ -1758,6 +1771,29 @@ class DuckLakeEngine:
     # ==========================================================================
     # Analytical SQL Query Execution
     # ==========================================================================
+    def row_limit(self, max_rows: Optional[int] = None) -> int:
+        """How many rows a query returns at most: max_query_rows unless asked otherwise."""
+        limits = self.config.get("ducklake", {})
+        default_rows = int(limits.get("max_query_rows", 5000))
+        ceiling = max(default_rows, int(limits.get("max_query_rows_limit", 100_000)))
+        return default_rows if max_rows is None else min(max(1, int(max_rows)), ceiling)
+
+    def log_query(self, sql: str, client_ip: str, duration_ms: float, row_count: int):
+        """Adds a successful query to the history."""
+        try:
+            with self.get_pg_connection() as pg_conn:
+                with pg_conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO warehouse.query_history (query_text, client_ip, execution_time_ms, row_count, status)
+                        VALUES (%s, %s, %s, %s, 'success');
+                        """,
+                        (sql, client_ip, duration_ms, row_count),
+                    )
+                    pg_conn.commit()
+        except Exception as log_err:
+            logger.debug(f"Could not record query telemetry in PostgreSQL: {log_err}")
+
     def execute_query(
         self,
         sql_query: str,
@@ -1775,10 +1811,7 @@ class DuckLakeEngine:
         Results are cut at max_rows (max_query_rows unless asked otherwise); `truncated` says if they were.
         """
         start_time = time.time()
-        limits = self.config.get("ducklake", {})
-        default_rows = int(limits.get("max_query_rows", 5000))
-        ceiling = max(default_rows, int(limits.get("max_query_rows_limit", 100_000)))
-        max_rows = default_rows if max_rows is None else min(max(1, int(max_rows)), ceiling)
+        max_rows = self.row_limit(max_rows)
 
         violation = self._validate_sql_storage_isolation(sql_query)
         if violation:
@@ -1799,36 +1832,12 @@ class DuckLakeEngine:
 
             raw_rows = rel.fetchmany(max_rows + 1)
             truncated = len(raw_rows) > max_rows
-            rows = []
-            for r in raw_rows[:max_rows]:
-                formatted_row = []
-                for val in r:
-                    if hasattr(val, "isoformat"):
-                        formatted_row.append(val.isoformat())
-                    elif isinstance(val, decimal.Decimal):
-                        formatted_row.append(float(val))
-                    elif isinstance(val, (bytes, bytearray)):
-                        formatted_row.append(f"<blob {len(val)} bytes>")
-                    else:
-                        formatted_row.append(val)
-                rows.append(formatted_row)
+            rows = format_rows(raw_rows[:max_rows])
 
             duration_ms = round((time.time() - start_time) * 1000, 2)
             row_count = len(rows)
 
-            try:
-                with self.get_pg_connection() as pg_conn:
-                    with pg_conn.cursor() as cur:
-                        cur.execute(
-                            """
-                            INSERT INTO warehouse.query_history (query_text, client_ip, execution_time_ms, row_count, status)
-                            VALUES (%s, %s, %s, %s, 'success');
-                            """,
-                            (sql_query, client_ip, duration_ms, row_count),
-                        )
-                        pg_conn.commit()
-            except Exception as log_err:
-                logger.debug(f"Could not record query telemetry in PostgreSQL: {log_err}")
+            self.log_query(sql_query, client_ip, duration_ms, row_count)
 
             return {
                 "status": "success",
@@ -2375,19 +2384,7 @@ class DuckLakeEngine:
             preview_cols = [d[0] for d in preview_res.description]
             preview_types = [str(d[1]) for d in preview_res.description]
 
-            rows = []
-            for r in preview_res.fetchall():
-                formatted = []
-                for v in r:
-                    if hasattr(v, "isoformat"):
-                        formatted.append(v.isoformat())
-                    elif isinstance(v, decimal.Decimal):
-                        formatted.append(float(v))
-                    elif isinstance(v, (bytes, bytearray)):
-                        formatted.append(f"<blob {len(v)} bytes>")
-                    else:
-                        formatted.append(v)
-                rows.append(formatted)
+            rows = format_rows(preview_res.fetchall())
 
             return {
                 "status": "success",

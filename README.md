@@ -227,6 +227,16 @@ Each node is a DuckLakeHouse server with its own data. Linking one shows its tab
 | `GET /nodes/<id>/status`, `GET /nodes/<id>/tables` | State and tables of a server |
 | `POST /nodes/<id>/copy` `{"direction": "from_node"\|"to_node", "project", "table", "tier", "replace"}` | Copy a table in the background |
 
+#### Helper Nodes
+Tick **Helps with queries** beside a node to have it run heavy searches of this server's tables. Use it for a node that is faster than this server. The node reads the Parquet files it needs over the network, and keeps no data of its own from them after a restart.
+
+- A query is sent if it is a single `SELECT` of lake tables that take at least `ducklake.helper_min_mb` together (20 MB). Queries of Warehouse files, views and everything that writes run here.
+- After each change to a lake, this server first copies its catalog for the helper, in the background. Until that is done it runs queries itself, so answers are never out of date.
+- If the helper is off, busy or fails, this server runs the query. `ran_on` in the answer names the helper that was used.
+- `"run_on": "local"` in `POST /ducklake/query` keeps a query here, and `"helper"` also sends a small one.
+- A read-only key is enough. The helper gets a separate key that only opens this lake's files, works only from its address, and changes when this server restarts. It can read every project's tables, so only use nodes you trust.
+- The files travel over plain `http://`, so a helper must have a private address. It needs DuckDB's `httpfs` extension, which is downloaded on first use.
+
 ### E. Warehouse File Server (Audio, Video and Other Raw Files)
 Raw files are sent by a service of their own, `aisrv-warehouse` on port 5001, so long downloads and streams never hold up lake queries. `install.sh` sets it up; on an existing server run:
 
