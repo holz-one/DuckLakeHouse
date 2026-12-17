@@ -61,6 +61,7 @@ import auth
 import file_links
 import helpers
 import nodes
+import ownership
 import server_config
 from server_config import BASE_DIR, SESSION_COOKIE, ip_in_cidrs, load_dotenv_file, load_server_config, presented_api_key
 
@@ -184,10 +185,16 @@ def require_ai_network(f):
 # ==============================================================================
 # Instantiate Engines & Initialize Metadata Catalog
 # ==============================================================================
+ownership.wait_for_postgres(CONFIG)
 try:
+    ownership.claim(CONFIG)
     init_postgres_metadata(CONFIG)
     init_cert_tables(lambda: get_pg_connection(CONFIG))
+except ownership.NotOwner:
+    raise  # two servers would damage the records of one lake
 except Exception as _e:
+    if ownership.is_remote(str(CONFIG["postgres"].get("host") or "")):
+        raise  # it answered a moment ago; without an answer about the owner, try again
     logger.warning(f"Deferred PostgreSQL initialization: {_e}")
 
 ducklake_engine = DuckLakeEngine(CONFIG)

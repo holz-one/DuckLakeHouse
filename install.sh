@@ -50,6 +50,11 @@ DB_USER="$APP_USER"
 DB_NAME="$APP_USER"
 PG_NETWORK_MODE="trusted_network"
 PG_ALLOWED_CIDR="10.0.2.0/24"
+PG_REMOTE_HOST=""
+PG_REMOTE_PORT=5432
+DB_USER_SET=""
+MEMORY_LIMIT="1GB"
+START_AT_BOOT=false
 WITH_ADGUARD=false
 ADGUARD_DOMAIN=""
 WITH_CA=false
@@ -72,6 +77,12 @@ Options:
   --warehouse-dir <path>      Bronze raw warehouse directory (default: $WAREHOUSE_DIR)
   --pg-mode <mode>            PostgreSQL access mode: local | trusted_network | mtls (default: $PG_NETWORK_MODE)
   --pg-cidr <cidr>            Trusted cluster CIDR for PostgreSQL (default: $PG_ALLOWED_CIDR)
+  --remote-postgres <host>    Use PostgreSQL on another machine; none is installed or changed on this one.
+                              Asks for its password, or takes it from the PG_PASSWORD environment variable
+  --remote-postgres-port <p>  Its port (default: $PG_REMOTE_PORT)
+  --db-user <name>            Postgres user, if it isn't the Linux user
+  --memory <size>             Memory limit for queries (default: $MEMORY_LIMIT)
+  --start-at-boot             Start the server at boot
   --with-adguard              Also install & configure AdGuard Home (optional DNS blocker/cache)
   --adguard-domain <dom>      Optional home lab domain for AdGuard DNS rewrites (implies --with-adguard)
   --with-ca                   Also install & configure CA/TLS reverse proxy (Caddy + acme.sh)
@@ -108,6 +119,21 @@ while [[ $# -gt 0 ]]; do
         --pg-cidr)
             PG_ALLOWED_CIDR="$2"
             shift 2 ;;
+        --remote-postgres)
+            PG_REMOTE_HOST="$2"
+            shift 2 ;;
+        --remote-postgres-port)
+            PG_REMOTE_PORT="$2"
+            shift 2 ;;
+        --db-user)
+            DB_USER_SET="$2"
+            shift 2 ;;
+        --memory)
+            MEMORY_LIMIT="$2"
+            shift 2 ;;
+        --start-at-boot)
+            START_AT_BOOT=true
+            shift ;;
         --with-adguard)
             WITH_ADGUARD=true
             shift ;;
@@ -134,6 +160,14 @@ while [[ $# -gt 0 ]]; do
             exit 1 ;;
     esac
 done
+DB_USER="${DB_USER_SET:-$DB_USER}"
+# These end up in settings files and SQL
+for value in "$DB_USER" "$DB_NAME" "$PG_REMOTE_HOST" "$PG_REMOTE_PORT" "$MEMORY_LIMIT"; do
+    if [[ ! "$value" =~ ^[A-Za-z0-9._:-]*$ ]]; then
+        log_error "Not a valid value: $value"
+        exit 1
+    fi
+done
 
 echo -e "${C_CYAN}${C_BOLD}"
 echo "=================================================================="
@@ -145,14 +179,14 @@ log_info "Project Root    : ${C_BOLD}${SCRIPT_DIR}${C_RESET}"
 log_info "Silver Path     : ${C_BOLD}${DUCKLAKE_SILVER_DIR}${C_RESET}"
 log_info "Gold Path       : ${C_BOLD}${DUCKLAKE_GOLD_DIR}${C_RESET}"
 log_info "Bronze Path     : ${C_BOLD}${WAREHOUSE_DIR}${C_RESET}"
-log_info "Database Target : ${C_BOLD}${DB_USER}@localhost/${DB_NAME} (mode=${PG_NETWORK_MODE})${C_RESET}"
+log_info "Database Target : ${C_BOLD}${DB_USER}@${PG_REMOTE_HOST:-localhost}/${DB_NAME} (mode=${PG_NETWORK_MODE})${C_RESET}"
 log_info "Service Port    : ${C_BOLD}${SERVER_PORT}${C_RESET}"
 echo ""
 
 # --- Self-elevate for root operations if needed ---
 if [ "$(id -u)" -ne 0 ]; then
     log_info "Requesting sudo permissions for system package & storage setup..."
-    exec sudo bash "$0" \
+    exec sudo --preserve-env=PG_PASSWORD bash "$0" \
         --user "$APP_USER" \
         --db-name "$DB_NAME" \
         --port "$SERVER_PORT" \
@@ -161,6 +195,11 @@ if [ "$(id -u)" -ne 0 ]; then
         --warehouse-dir "$WAREHOUSE_DIR" \
         --pg-mode "$PG_NETWORK_MODE" \
         --pg-cidr "$PG_ALLOWED_CIDR" \
+        --db-user "$DB_USER" \
+        --memory "$MEMORY_LIMIT" \
+        --remote-postgres-port "$PG_REMOTE_PORT" \
+        $([ -n "$PG_REMOTE_HOST" ] && echo "--remote-postgres" "$PG_REMOTE_HOST") \
+        $([ "$START_AT_BOOT" = true ] && echo "--start-at-boot") \
         $([ "$WITH_ADGUARD" = true ] && echo "--with-adguard") \
         $([ -n "$ADGUARD_DOMAIN" ] && echo "--adguard-domain" "$ADGUARD_DOMAIN") \
         $([ "$WITH_CA" = true ] && echo "--with-ca") \
@@ -188,14 +227,18 @@ log_info "Updating apt package lists..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 
-log_info "Installing core system packages, PostgreSQL, and build tools..."
+log_info "Installing core system packages and build tools..."
+if [ -n "$PG_REMOTE_HOST" ]; then
+    PG_PACKAGES=(postgresql-client)
+else
+    PG_PACKAGES=(postgresql postgresql-contrib)
+fi
 apt-get install -y -qq \
     python3 \
     python3-venv \
     python3-dev \
     build-essential \
-    postgresql \
-    postgresql-contrib \
+    "${PG_PACKAGES[@]}" \
     libpq-dev \
     curl \
     git \
@@ -204,6 +247,22 @@ apt-get install -y -qq \
     ca-certificates
 
 log_success "System packages installed successfully."
+
+# A server elsewhere must be reachable before anything here is set up
+if [ -n "$PG_REMOTE_HOST" ]; then
+    if [ -z "${PG_PASSWORD:-}" ] && [ -f "${SCRIPT_DIR}/.env" ]; then
+        PG_PASSWORD="$(sed -n 's/^PG_PASSWORD=//p' "${SCRIPT_DIR}/.env" | tail -n 1)"
+    fi
+    if [ -z "${PG_PASSWORD:-}" ] && [ -t 0 ]; then
+        read -rsp "Password of PostgreSQL user '${DB_USER}' on ${PG_REMOTE_HOST}: " PG_PASSWORD
+        echo ""
+    fi
+    if ! PGPASSWORD="${PG_PASSWORD:-}" PGCONNECT_TIMEOUT=10 psql -w -h "$PG_REMOTE_HOST" -p "$PG_REMOTE_PORT" -U "$DB_USER" -d "$DB_NAME" -c "SELECT 1" >/dev/null; then
+        log_error "Could not sign in to database '${DB_NAME}' on ${PG_REMOTE_HOST}:${PG_REMOTE_PORT} as '${DB_USER}'."
+        exit 1
+    fi
+    log_success "PostgreSQL on ${PG_REMOTE_HOST} answers."
+fi
 
 # ==============================================================================
 # Step 3: Setup Medallion Storage Directories (Bronze / Silver / Gold)
@@ -232,6 +291,7 @@ log_success "Medallion storage initialized: Silver=${DUCKLAKE_SILVER_DIR}, Gold=
 # ==============================================================================
 # Step 4: Configure PostgreSQL Metadata Store (Local-Only / DuckLake Exclusive)
 # ==============================================================================
+if [ -z "$PG_REMOTE_HOST" ]; then
 log_info "Configuring PostgreSQL service for local-only DuckLake access..."
 systemctl start postgresql
 systemctl enable postgresql
@@ -340,6 +400,7 @@ if sudo -u "${APP_USER}" psql -d "${DB_NAME}" -c "SELECT 1" >/dev/null 2>&1; the
 else
     log_warn "Direct peer auth test was non-zero; ensuring local socket access..."
 fi
+fi  # no --remote-postgres
 
 # ==============================================================================
 # Step 5: Setup Python Virtual Environment & Dependencies
@@ -474,6 +535,7 @@ EOF
     sed -i "s|data_path: \"/srv/DuckLakeGold\"|data_path: \"${DUCKLAKE_GOLD_DIR}\"|g" "${SCRIPT_DIR}/server.yaml"
     sed -i "s|warehouse_dir: \"/srv/Warehouse\"|warehouse_dir: \"${WAREHOUSE_DIR}\"|g" "${SCRIPT_DIR}/server.yaml"
     sed -i "s|path: \"/srv/Warehouse\"|path: \"${WAREHOUSE_DIR}\"|g" "${SCRIPT_DIR}/server.yaml"
+    sed -i "s|db_cache_dir: \"/cluster/database\"|db_cache_dir: \"${SCRIPT_DIR}/database\"|g" "${SCRIPT_DIR}/server.yaml"
     sed -i "s|port: 5000|port: ${SERVER_PORT}|g" "${SCRIPT_DIR}/server.yaml"
     chown "${APP_USER}:${APP_GROUP}" "${SCRIPT_DIR}/server.yaml"
     log_success "Generated customized server.yaml"
@@ -484,11 +546,11 @@ if [ ! -f "${SCRIPT_DIR}/.env" ]; then
     RANDOM_KEY=$(head -c 32 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 32)
     cat << EOF > "${SCRIPT_DIR}/.env"
 # Auto-generated environment secrets
-PG_HOST=
-PG_PORT=5432
+PG_HOST=${PG_REMOTE_HOST}
+PG_PORT=${PG_REMOTE_PORT}
 PG_DBNAME=${DB_NAME}
 PG_USER=${DB_USER}
-PG_PASSWORD=
+PG_PASSWORD=${PG_REMOTE_HOST:+${PG_PASSWORD:-}}
 PG_NETWORK_MODE=${PG_NETWORK_MODE}
 PG_SSLMODE=prefer
 PG_SSLROOTCERT=
@@ -498,7 +560,7 @@ SERVER_HOST=${SERVER_HOST}
 SERVER_PORT=${SERVER_PORT}
 SECRET_KEY=${RANDOM_KEY}
 CERT_DISTRIBUTION_TOKEN=
-DUCKLAKE_MEMORY_LIMIT=1GB
+DUCKLAKE_MEMORY_LIMIT=${MEMORY_LIMIT}
 DUCKLAKE_THREADS=4
 HF_TOKEN=
 # Optional: email sign-in codes for admins (leave SMTP_HOST empty on offline systems)
@@ -512,6 +574,9 @@ EOF
     chown "${APP_USER}:${APP_GROUP}" "${SCRIPT_DIR}/.env"
     chmod 600 "${SCRIPT_DIR}/.env"
     log_success "Generated secure .env file"
+elif [ -n "$PG_REMOTE_HOST" ] && ! grep -qx "PG_HOST=${PG_REMOTE_HOST}" "${SCRIPT_DIR}/.env"; then
+    log_error "${SCRIPT_DIR}/.env already exists with another PG_HOST. Set PG_HOST=${PG_REMOTE_HOST} and PG_PASSWORD there, and run this again."
+    exit 1
 fi
 
 # ==============================================================================
@@ -521,11 +586,17 @@ if [ "$INSTALL_SERVICE" = true ]; then
     SERVICE_FILE="/etc/systemd/system/aisrv.service"
     log_info "Installing systemd service unit: ${C_BOLD}${SERVICE_FILE}${C_RESET}..."
 
+    if [ -n "$PG_REMOTE_HOST" ]; then
+        UNIT_AFTER="After=network-online.target
+Wants=network-online.target"
+    else
+        UNIT_AFTER="After=network.target postgresql.service
+Wants=postgresql.service"
+    fi
     cat << EOF > "$SERVICE_FILE"
 [Unit]
 Description=DuckLakeHouse (Gunicorn WSGI)
-After=network.target postgresql.service
-Wants=postgresql.service
+${UNIT_AFTER}
 
 [Service]
 Type=simple
@@ -545,9 +616,13 @@ EOF
     bash "${SCRIPT_DIR}/setup_warehouse_server.sh" --user "$APP_USER" --no-start
 
     systemctl daemon-reload
-    systemctl disable aisrv.service >/dev/null 2>&1 || true
+    if [ "$START_AT_BOOT" = true ]; then
+        systemctl enable aisrv.service >/dev/null 2>&1
+    else
+        systemctl disable aisrv.service >/dev/null 2>&1 || true
+    fi
     systemctl restart aisrv.service
-    log_success "aisrv.service installed and started (disabled on boot by default)."
+    log_success "aisrv.service installed and started ($([ "$START_AT_BOOT" = true ] && echo "starts" || echo "does not start") at boot)."
 
     # ==============================================================================
     # Step 8: Service Health Check Verification
