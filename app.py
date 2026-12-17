@@ -64,6 +64,8 @@ import helpers
 import nodes
 import ownership
 import server_config
+import totp_qr
+import uploads
 from server_config import BASE_DIR, SESSION_COOKIE, ip_in_cidrs, load_dotenv_file, load_server_config, presented_api_key
 
 # ==============================================================================
@@ -421,6 +423,7 @@ WAREHOUSE_ENDPOINTS = {
     "medallion_sources",
     "get_status", "warehouse_categories_list", "warehouse_files_list", "warehouse_file_resource", "warehouse_link",
     "warehouse_upload", "warehouse_write", "project_file_endpoint", "project_files_archive",
+    "upload_start", "upload_finish", "upload_cancel",
 }
 
 # Open even when API keys are required: the sign-in page, and certificate endpoints that
@@ -430,6 +433,8 @@ PUBLIC_ENDPOINTS = {
     "certs_public_download", "certs_download_bundle_endpoint", "certs_bearer_pull_endpoint",
     "local_ca_cert_download", "local_ca_install_script",
     "lake_catalog_copy", "lake_file",  # check the key that helpers get with a query
+    "upload_part",  # checks the signature in its address
+    "upload_page", "upload_manifest", "upload_worker", "upload_shared", "download_upload_client",
 }
 
 
@@ -534,7 +539,13 @@ def api_keys_collection():
     except ValueError as e:
         return jsonify({"status": "error", "error": str(e)}), 400
     logger.info(f"API key created for '{body['app_name']}' from {get_client_ip()}")
-    response = jsonify({"status": "success", "app_name": body["app_name"].strip(), "api_key": key})
+    # For the camera of a phone. What follows # is never sent to a server.
+    page = f"{'https' if is_https_request() else 'http'}://{request.host}/upload#key={key}"
+    try:
+        qr = ["".join(str(int(bool(c))) for c in row) for row in totp_qr._pure_python_qr_matrix(page)]
+    except ValueError:  # a very long host name
+        qr = None
+    response = jsonify({"status": "success", "app_name": body["app_name"].strip(), "api_key": key, "upload_qr": qr})
     response.headers["Cache-Control"] = "no-store"
     return response, 201
 
@@ -1770,6 +1781,65 @@ def warehouse_link():
         return jsonify({"status": "error", "error": reason}), 503
     url = base + file_links.make_link(CONFIG, *_store_path(path), hours=hours, download=body.get("download") is True)
     return jsonify({"status": "success", "url": url, "expires_at": int(time.time() + hours * 3600)})
+
+warehouse_uploads = uploads.Uploads(ducklake_engine)
+uploads.add_routes(app, lambda: (CONFIG, ducklake_engine.warehouse_sources))  # used while there is no file server
+
+@app.route("/warehouse/uploads", methods=["POST"])
+def upload_start():
+    """Starts an upload of any size, or goes on with it. See uploads.py."""
+    result = warehouse_uploads.start(CONFIG, request.get_json(silent=True) or {})
+    if "address" in result:
+        result["url"] = (file_server_url() or "") + result.pop("address")  # else on this server
+    return jsonify({"status": "success", **result})
+
+@app.route("/warehouse/uploads/<upload_id>/finish", methods=["POST"])
+def upload_finish(upload_id):
+    """Puts an upload that has arrived in its place."""
+    return jsonify({"status": "success", **warehouse_uploads.finish(upload_id, request.get_json(silent=True) or {})}), 201
+
+@app.route("/warehouse/uploads/<upload_id>", methods=["DELETE"])
+def upload_cancel(upload_id):
+    """Gives up an unfinished upload and deletes what has arrived."""
+    warehouse_uploads.cancel(upload_id, request.args.get("store"))
+    return jsonify({"status": "success"})
+
+# The upload app for phones, and the command for Linux
+@app.route("/upload", methods=["GET"])
+def upload_page():
+    response = app.make_response(render_template("upload.html"))
+    response.headers["Cache-Control"] = "no-cache"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Content-Security-Policy"] = "frame-ancestors 'none'"
+    return response
+
+@app.route("/upload/app.webmanifest", methods=["GET"])
+def upload_manifest():
+    icons = [{"src": f"/static/upload-{n}.png", "sizes": f"{n}x{n}", "type": "image/png", "purpose": p} for n in (192, 512) for p in ("any", "maskable")]
+    response = jsonify({
+        "id": "/upload", "name": "Warehouse Upload", "short_name": "Warehouse", "start_url": "/upload", "scope": "/upload",
+        "display": "standalone", "background_color": "#0d1117", "theme_color": "#0d1117", "icons": icons,
+        "share_target": {"action": "/upload/share", "method": "POST", "enctype": "multipart/form-data",
+                         "params": {"files": [{"name": "files", "accept": ["*/*"]}]}},
+    })
+    response.mimetype = "application/manifest+json"
+    return response
+
+@app.route("/upload/sw.js", methods=["GET"])
+def upload_worker():
+    response = send_file(BASE_DIR / "static" / "upload-sw.js", mimetype="text/javascript", max_age=0)
+    response.headers["Service-Worker-Allowed"] = "/upload"
+    return response
+
+@app.route("/upload/share", methods=["POST"])
+def upload_shared():
+    """Shared files are handled in the phone by the service worker. Without it, only the page can be shown."""
+    return redirect("/upload?share=failed", 303)
+
+@app.route("/client/upload", methods=["GET"])
+def download_upload_client():
+    """The upload command for Linux, and for Termux on Android."""
+    return send_file(BASE_DIR / "clients" / "warehouse_upload.py", mimetype="text/x-python", as_attachment=True, download_name="warehouse-upload")
 
 @app.route("/warehouse/categories", methods=["GET"])
 def warehouse_categories_list():

@@ -3,8 +3,8 @@
 Warehouse file server.
 
 Sends raw files, such as audio and video, over HTTP GET on a port of its own, so that long downloads
-and streams never take the threads of the lake server. It only reads: files are added, changed and
-deleted through the lake server. Addresses are the same as there: /warehouse/files/<path>?store=<id>
+and streams never take the threads of the lake server. It also takes the parts of uploads (uploads.py).
+Anything else is changed through the lake server. Addresses are the same as there: /warehouse/files/<path>?store=<id>
 
     gunicorn --worker-class gthread --threads 32 --bind 0.0.0.0:5001 warehouse_server:app
 """
@@ -20,6 +20,7 @@ from flask import Flask, jsonify, request, send_file
 
 import file_links
 import server_config
+import uploads
 from DuckLake import normalize_storage_config, resolve_safe_path, store_online, store_root
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] [%(name)s] %(message)s")
@@ -91,6 +92,14 @@ def check_access(config, filename: str):
 @app.after_request
 def add_headers(response):
     response.headers["X-Content-Type-Options"] = "nosniff"
+    if request.path.startswith("/warehouse/uploads/"):
+        # The upload page is on the lake server's address. Only the signature in the address counts here.
+        response.headers["Access-Control-Allow-Origin"] = "*"
+        response.headers["Access-Control-Allow-Methods"] = "GET, PATCH"
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type, Upload-Offset"
+        response.headers["Access-Control-Max-Age"] = "7200"
+        response.headers["Cache-Control"] = "no-store"
+        return response
     origin, allowed = request.headers.get("Origin"), _loaded["config"]["server"].get("cors_origins") or []
     if origin and _loaded["config"]["server"].get("cors_enabled", True) and ("*" in allowed or origin in allowed):
         response.headers["Access-Control-Allow-Origin"] = "*" if "*" in allowed else origin
@@ -104,6 +113,9 @@ def add_headers(response):
 def health():
     _, stores = settings()
     return jsonify({"service": "DuckLakeHouse Warehouse", "status": "online", "stores": {s["id"]: store_online(s) for s in stores}})
+
+
+uploads.add_routes(app, settings)
 
 
 @app.route("/warehouse/files/<path:filename>", methods=["GET"])  # Flask adds HEAD and OPTIONS
