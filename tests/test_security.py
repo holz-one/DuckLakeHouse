@@ -61,7 +61,6 @@ def test_admin_endpoints_exist(load_app):
     ("post", "/services/remote-ai"),
     ("post", "/ducklake/options"),
     ("post", "/certs/generate"),
-    ("post", "/certs/apps"),
     ("post", "/local-ca/init"),
     ("post", "/local-ca/certs"),
     ("post", "/local-ca/certs/1/revoke"),

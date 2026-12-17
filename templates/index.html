@@ -442,8 +442,8 @@
                     <h2>🦆 DuckLake Analytics & Active Catalog</h2>
                     <div class="btn-group">
                         <button class="btn btn-primary" onclick="openSqlModal()">🔍 Open SQL Console</button>
-                        <button class="btn" onclick="flushInlinedData()" title="Flush small inlined records buffer into Parquet storage">⚡ Flush Inlined</button>
-                        <button class="btn" onclick="compactTables()" title="Merge adjacent small Parquet files into consolidated storage">📦 Compact Parquet</button>
+                        <button class="btn" onclick="runMaintenance(this, 'flush').then(m => alert(m || document.getElementById('maintenanceMsg').textContent))" title="Flush small inlined records buffer into Parquet storage">⚡ Flush Inlined</button>
+                        <button class="btn" onclick="runMaintenance(this, 'compact').then(m => alert(m || document.getElementById('maintenanceMsg').textContent))" title="Merge adjacent small Parquet files into consolidated storage">📦 Compact Parquet</button>
                         <button class="btn" onclick="openSnapshotsModal()" title="View snapshot history and transaction log">📜 View Snapshots</button>
                         <button class="btn" onclick="rescanStorage()">🔄 Rescan Storage & Sync Metadata</button>
                     </div>
@@ -820,38 +820,35 @@
                 <p style="font-size:0.8rem; color:#8b949e;">Turn this on only when every app has a key. Apps without one stop working straight away.</p>
             </div>
 
-            <!-- Certificates & App SSL Enrollment (Simplified Default View) -->
+            <!-- Maintenance -->
             <div class="panel">
                 <div class="panel-header">
-                    <h2>🔐 Certificates &amp; App SSL Enrollment</h2>
-                    <div class="btn-group">
-                        <button class="btn btn-primary" onclick="openEnrollAppModal()">➕ Enroll App (SSH push)</button>
-                        <button class="btn" onclick="deployAllApps()">🚀 Push SSL to All</button>
-                        <button class="btn" onclick="generateLabCert(false)">📜 Renew / Issue Cert</button>
-                        <button class="btn" onclick="openModal('advancedCaModal')">⚙️ Advanced CA &amp; Key Distribution</button>
+                    <h2>🧰 Maintenance</h2>
+                </div>
+                <div class="ingest-grid">
+                    <div class="ingest-card">
+                        <h4>🔄 Scan the Warehouse</h4>
+                        <p>Finds files that were added, changed or deleted outside DuckLakeHouse. Runs by itself when the server starts.</p>
+                        <button class="btn btn-primary" data-scan onclick="startScan(false)">Scan now</button>
+                        <button class="btn" data-scan onclick="startScan(true)">Full check</button>
+                        <p style="font-size:0.75rem;">The full check compares every detail of every file, so it takes longer. Use it after an upgrade, or if a file is listed wrongly.</p>
+                    </div>
+                    <div class="ingest-card">
+                        <h4>📦 Tidy up tables</h4>
+                        <p>Small changes are kept in PostgreSQL first. This writes them to Parquet files, and joins small files into bigger ones. No data is removed.</p>
+                        <button class="btn" onclick="runMaintenance(this, 'flush')">Write small changes to files</button>
+                        <button class="btn" onclick="runMaintenance(this, 'compact')">Join small files</button>
+                    </div>
+                    <div class="ingest-card">
+                        <h4>🧹 Delete old versions</h4>
+                        <p>Frees the space of dropped tables and replaced data. Current data stays, but you can't go back to the deleted versions.</p>
+                        <label style="font-size:0.82rem;">Delete versions older than
+                            <input type="number" id="historyDays" class="form-input" style="width:80px; display:inline-block;" min="0" max="3650" step="1" value="30"> days
+                        </label>
+                        <button class="btn btn-danger" onclick="clearHistory(this)">Delete old versions…</button>
                     </div>
                 </div>
-                <div id="certQuickStatus" style="padding: 10px 14px; border-radius: 6px; background: #0d1117; border: 1px solid var(--border-color); font-size: 0.84rem; color: #c9d1d9; margin-bottom: 14px;">
-                    Loading certificate status...
-                </div>
-
-                <div class="table-responsive">
-                    <table class="data-table">
-                        <thead>
-                            <tr>
-                                <th>App &amp; Domain</th>
-                                <th>SSH Target</th>
-                                <th>Stack</th>
-                                <th>SSL Directory</th>
-                                <th>Last Sync</th>
-                                <th>Actions</th>
-                            </tr>
-                        </thead>
-                        <tbody id="enrolledAppsBody">
-                            <tr><td colspan="6" style="color:#8b949e;">Loading enrolled apps...</td></tr>
-                        </tbody>
-                    </table>
-                </div>
+                <p id="maintenanceMsg" role="status" style="font-size:0.85rem; margin-top:12px;"></p>
             </div>
         </div>
 
@@ -859,6 +856,18 @@
         <!-- TAB: Local Internal CA                                         -->
         <!-- ============================================================== -->
         <div id="local-ca-tab" class="tab-content">
+            <div class="panel">
+                <div class="panel-header">
+                    <h2>🔐 HTTPS Certificate</h2>
+                    <div class="btn-group">
+                        <button class="btn" onclick="generateLabCert(false)">📜 Renew / Issue Cert</button>
+                        <button class="btn" onclick="openModal('advancedCaModal')">⚙️ Domains &amp; Key Distribution</button>
+                    </div>
+                </div>
+                <div id="certQuickStatus" style="padding: 10px 14px; border-radius: 6px; background: #0d1117; border: 1px solid var(--border-color); font-size: 0.84rem; color: #c9d1d9;">
+                    Loading certificate status...
+                </div>
+            </div>
             <div class="panel">
                 <div class="panel-header">
                     <h2>🔏 Local Internal CA (Private Signing Authority)</h2>
@@ -870,7 +879,7 @@
                     </div>
                 </div>
                 <div style="padding:10px 14px; border-radius:6px; background:rgba(88,166,255,0.08); border:1px solid rgba(88,166,255,0.28); font-size:0.84rem; color:#c9d1d9; margin-bottom:12px;">
-                    <b>Let's Encrypt vs. Local CA:</b> Public HTTPS certificates (<code>*.lab...</code> under <b>⚙️ Settings</b>) come from Let's Encrypt and only identify servers. Let's Encrypt never provides a signing CA key — this separate <b>Local CA</b> signs private certificates for <b>PostgreSQL TLS &amp; cert auth</b>, <b>service-to-service App mTLS</b>, <b>browser <code>.p12</code> auth</b>, and <b>internal LAN IPs</b>.
+                    <b>Let's Encrypt vs. Local CA:</b> Public HTTPS certificates (<code>*.lab...</code>, above) come from Let's Encrypt and only identify servers. Let's Encrypt never provides a signing CA key — this separate <b>Local CA</b> signs private certificates for <b>PostgreSQL TLS &amp; cert auth</b>, <b>service-to-service App mTLS</b>, <b>browser <code>.p12</code> auth</b>, and <b>internal LAN IPs</b>.
                 </div>
                 <div id="localCaStatusBar" style="padding: 10px 14px; border-radius: 6px; background: #0d1117; border: 1px solid var(--border-color); font-size: 0.84rem; color: #c9d1d9;">
                     Loading Local CA status...
@@ -1454,7 +1463,7 @@
     <div id="advancedCaModal" class="modal-backdrop">
         <div class="modal-box" style="max-width: 1080px; max-height: 92vh;">
             <div class="modal-header">
-                <h3>🔐 Advanced CA, Lab Domains &amp; Key Distribution</h3>
+                <h3>🔐 Domains &amp; Key Distribution</h3>
                 <div class="btn-group">
                     <button class="btn" onclick="fetchCertStatus()">🔄 Refresh</button>
                     <button class="btn" onclick="checkCertDns()">🔍 Check DNS</button>
@@ -1560,93 +1569,6 @@
         </div>
     </div>
 
-    <!-- 10. Enroll App (Keyless SSH SSL Push) Modal -->
-    <div id="enrollAppModal" class="modal-backdrop">
-        <div class="modal-box" style="max-width: 740px; max-height: 92vh;">
-            <div class="modal-header">
-                <h3>➕ <span id="enrollModalTitle">Enroll Application for SSL</span></h3>
-                <button class="modal-close" onclick="closeModal('enrollAppModal')">&times;</button>
-            </div>
-            <input type="hidden" id="enrollAppId">
-            <div class="config-grid">
-                <div class="form-group" style="margin-bottom:0;">
-                    <label class="form-label">App Name</label>
-                    <input type="text" id="enrollAppName" class="form-input" placeholder="e.g. telemetry-api" oninput="syncEnrollSslPathFromName()">
-                </div>
-                <div class="form-group" style="margin-bottom:0;">
-                    <label class="form-label">Subdomain</label>
-                    <input type="text" id="enrollAppSubdomain" class="form-input" placeholder="e.g. telemetry">
-                </div>
-                <div class="form-group" style="margin-bottom:0;">
-                    <label class="form-label">Application Stack</label>
-                    <select id="enrollAppType" class="form-input" onchange="applyAppTypePreset()">
-                        <option value="flask">Flask (Python)</option>
-                        <option value="gunicorn">Gunicorn (WSGI)</option>
-                        <option value="uvicorn">Uvicorn / FastAPI</option>
-                        <option value="nginx">Nginx</option>
-                        <option value="caddy">Caddy</option>
-                        <option value="custom">Custom SSL Software</option>
-                    </select>
-                </div>
-                <div class="form-group" style="margin-bottom:0;">
-                    <label class="form-label">App HTTPS Port</label>
-                    <input type="number" id="enrollAppPort" class="form-input" value="5000">
-                </div>
-                <div class="form-group" style="margin-bottom:0;">
-                    <label class="form-label">Target Host / IP (SSH)</label>
-                    <input type="text" id="enrollSshHost" class="form-input" placeholder="e.g. 10.0.2.20">
-                </div>
-                <div class="form-group" style="margin-bottom:0;">
-                    <label class="form-label">SSH User &amp; Port</label>
-                    <div style="display:flex; gap:8px;">
-                        <input type="text" id="enrollSshUser" class="form-input" placeholder="user">
-                        <input type="number" id="enrollSshPort" class="form-input" style="width:95px;" value="22">
-                    </div>
-                </div>
-            </div>
-            <div class="form-group" style="margin-bottom:0;">
-                <label class="form-label">Remote SSL Target Directory</label>
-                <input type="text" id="enrollSslDir" class="form-input" style="font-family:monospace;" value="~/.ssl/app" oninput="this.dataset.manual='1'">
-            </div>
-            <div class="form-group" style="margin-bottom:0;">
-                <label class="form-label">Optional Reload Command (executed over SSH after cert push)</label>
-                <input type="text" id="enrollReloadCmd" class="form-input" style="font-family:monospace;" placeholder="e.g. sudo systemctl restart my-flask-app">
-            </div>
-            <div class="form-group" style="margin-bottom:0;">
-                <label style="font-size:0.82rem; color:var(--text-heading); display:flex; align-items:center; gap:8px;">
-                    <input type="checkbox" id="enrollAutoSync" checked> Automatically push SSL certs whenever server renews certificates
-                </label>
-            </div>
-            <div style="background:#0d1117; border:1px solid var(--border-color); border-radius:6px; padding:10px; font-size:0.78rem;">
-                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
-                    <span style="color:#8b949e;">Server Keyless SSH Public Key (authorize on target host in <code>~/.ssh/authorized_keys</code>):</span>
-                    <button class="btn" style="padding:2px 8px; font-size:0.72rem;" onclick="copyCodeBlock('serverSshPubKey')">📋 Copy Key</button>
-                </div>
-                <code id="serverSshPubKey" style="word-break:break-all; color:#79c0ff;">Loading...</code>
-            </div>
-            <div class="btn-group" style="justify-content: flex-end; margin-top: 4px;">
-                <button class="btn" onclick="closeModal('enrollAppModal')">Cancel</button>
-                <button class="btn btn-primary" onclick="submitEnrollApp()">💾 Save Enrolled App</button>
-            </div>
-        </div>
-    </div>
-
-    <!-- 11. App SSL Config Snippet Modal -->
-    <div id="appSslSnippetModal" class="modal-backdrop">
-        <div class="modal-box" style="max-width: 820px;">
-            <div class="modal-header">
-                <h3>📋 SSL Configuration Snippet: <span id="appSnippetTitle" style="color:var(--accent-blue)"></span></h3>
-                <button class="modal-close" onclick="closeModal('appSslSnippetModal')">&times;</button>
-            </div>
-            <p style="font-size:0.82rem; color:#8b949e;">Configure your enrolled service to load the pushed certificate and private key:</p>
-            <pre id="appSnippetCode" class="code-block"></pre>
-            <div class="btn-group" style="justify-content: flex-end;">
-                <button class="btn" onclick="copyCodeBlock('appSnippetCode')">📋 Copy Config</button>
-                <button class="btn" onclick="closeModal('appSslSnippetModal')">Close</button>
-            </div>
-        </div>
-    </div>
-
     <!-- 12. Initialize / Rotate Local CA Modal -->
     <div id="initLocalCaModal" class="modal-backdrop">
         <div class="modal-box" style="max-width: 560px;">
@@ -1727,12 +1649,15 @@
                 fetchAdminerStatus();
                 fetchAiChatStatus();
                 fetchRemoteAiStatus();
-                fetchCertStatus();
                 fetchApiKeys();
+                watchScan();
             }
             if (tabId === 'projects-tab') fetchProjects();
             if (tabId === 'ai-tab') fetchAiModels();
-            if (tabId === 'local-ca-tab') fetchLocalCaStatus();
+            if (tabId === 'local-ca-tab') {
+                fetchLocalCaStatus();
+                fetchCertStatus();
+            }
         }
 
         function openModal(id) {
@@ -2204,40 +2129,131 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
             }
         }
 
-        async function flushInlinedData() {
-            if (!confirm("Flush inlined small-record buffers into persistent Parquet storage?")) return;
+        // ==================== Maintenance ====================
+        function maintenanceMessage(text, failed) {
+            const msg = document.getElementById('maintenanceMsg');
+            msg.textContent = text;
+            msg.style.color = failed ? '#f85149' : '#c9d1d9';
+        }
+
+        async function maintenanceRequest(path, body) {
+            const res = await fetch(path, body === undefined ? {} : {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body)
+            });
+            const data = await res.json();
+            if (data.status !== 'success') throw new Error(data.error || `HTTP ${res.status}`);
+            return data;
+        }
+
+        function refreshLists() {
+            fetchCatalog();
+            fetchProjects();
+            fetchStatus();
+        }
+
+        function describeScan(scan) {
+            if (scan.running) {
+                return `Scanning the Warehouse${scan.reason === 'startup' ? ' after the server started' : ''}… You can keep working.`;
+            }
+            if (!scan.finished_at) return '';
+            const when = `${new Date(scan.finished_at * 1000).toLocaleString()}, ${Math.max(1, Math.round(scan.finished_at - scan.started_at))} s`;
+            if (scan.error) return `The last scan failed (${when}): ${scan.error}`;
+            const r = scan.result;
+            return `Last ${scan.full ? 'full check' : 'scan'} (${when}): ${r.warehouse_files.toLocaleString()} files; ` +
+                `${r.new_files.toLocaleString()} new, ${r.updated_files.toLocaleString()} changed, ${r.removed_files.toLocaleString()} gone.` +
+                (r.errors.length ? ` Problems: ${r.errors.slice(0, 3).join('; ')}${r.errors.length > 3 ? ` and ${r.errors.length - 3} more` : ''}` : '');
+        }
+
+        let scanTimer = null;
+
+        // Shows the state of the scan, and follows it while it runs. Resolves with the finished scan.
+        async function watchScan() {
+            clearTimeout(scanTimer);
+            let scan;
             try {
-                const res = await fetch('/ducklake/flush', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' });
-                const data = await res.json();
-                if (data.status === 'success') {
-                    alert(`Flush completed! Flushed ${data.flushed_rows} rows across ${data.flushed_tables} tables.`);
-                    fetchCatalog();
-                    fetchProjects();
-                    fetchStatus();
-                } else {
-                    alert("Flush failed: " + data.error);
-                }
+                scan = (await maintenanceRequest('/ducklake/scan')).scan;
             } catch (err) {
-                alert("Request error: " + err.message);
+                maintenanceMessage('Could not get the state of the scan: ' + err.message, true);
+                scan = {};
+            }
+            document.querySelectorAll('[data-scan]').forEach(b => { b.disabled = !!scan.running; });
+            if (scan.running || scan.finished_at) {
+                maintenanceMessage(describeScan(scan), !!(scan.error || scan.result?.errors.length));
+            }
+            if (!scan.running) return scan;
+            await new Promise(done => { scanTimer = setTimeout(done, 1000); });
+            return watchScan();
+        }
+
+        async function startScan(full) {
+            try {
+                await maintenanceRequest('/ducklake/scan', { full });
+                const scan = await watchScan();
+                refreshLists();
+                return scan;
+            } catch (err) {
+                maintenanceMessage('The scan could not be started: ' + err.message, true);
             }
         }
 
-        async function compactTables() {
-            if (!confirm("Compact Parquet tables to optimize row group size and ZSTD compression?")) return;
-            try {
-                const res = await fetch('/ducklake/compact', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' });
-                const data = await res.json();
-                if (data.status === 'success') {
-                    alert(`Compaction completed! Compacted ${data.compacted_tables} Parquet tables (Snapshot #${data.snapshot_id}).`);
-                    fetchCatalog();
-                    fetchProjects();
-                    fetchStatus();
-                } else {
-                    alert("Compaction failed: " + data.error);
-                }
-            } catch (err) {
-                alert("Request error: " + err.message);
+        async function rescanStorage() {
+            const scan = await startScan(false);
+            alert(scan?.finished_at ? describeScan(scan) : document.getElementById('maintenanceMsg').textContent);
+        }
+
+        const maintenanceTasks = {
+            flush: () => maintenanceRequest('/ducklake/flush', {}).then(d =>
+                d.flushed_rows ? `Wrote ${d.flushed_rows.toLocaleString()} rows of ${d.flushed_tables} tables to files.` : 'There were no small changes to write.'),
+            compact: () => maintenanceRequest('/ducklake/compact', {}).then(d =>
+                d.compacted_tables ? `Joined small files: ${d.compacted_tables} merges done.` : 'There were no small files to join.'),
+            clearHistory: async () => {
+                const expired = await maintenanceRequest('/ducklake/expire', { older_than_days: historyDays() });
+                const cleaned = await maintenanceRequest('/ducklake/cleanup', { cleanup_all: true });
+                return `Deleted ${expired.expired_snapshots.toLocaleString()} old versions and ${cleaned.cleaned_files.toLocaleString()} files, ` +
+                    `and freed ${(cleaned.freed_bytes / (1024 * 1024)).toFixed(1)} MB.`;
             }
+        };
+
+        async function runMaintenance(button, task) {
+            button.disabled = true;
+            maintenanceMessage('Working…');
+            try {
+                const result = await maintenanceTasks[task]();
+                maintenanceMessage(result);
+                refreshLists();
+                return result;
+            } catch (err) {
+                maintenanceMessage('That did not work: ' + err.message, true);
+            } finally {
+                button.disabled = false;
+            }
+        }
+
+        function historyDays() {
+            const input = document.getElementById('historyDays');
+            if (input.value === '' || !input.checkValidity()) throw new Error('Enter a whole number of days, 0 or more.');
+            return Number(input.value);
+        }
+
+        async function clearHistory(button) {
+            let days, old;
+            button.disabled = true;
+            try {
+                days = historyDays();
+                old = (await maintenanceRequest('/ducklake/expire', { older_than_days: days, dry_run: true })).expired_snapshots;
+            } catch (err) {
+                return maintenanceMessage(err.message, true);
+            } finally {
+                button.disabled = false;
+            }
+            const question = (old
+                ? `Delete ${old.toLocaleString()} old versions (${days ? `older than ${days} days` : 'all but the current one'}) of the Silver and Gold tables, in every project?`
+                : 'There are no old versions to delete. Remove files left over from earlier?') +
+                '\n\nCurrent data stays. This cannot be undone.';
+            if (!confirm(question)) return maintenanceMessage('Nothing was deleted.');
+            await runMaintenance(button, 'clearHistory');
         }
 
         async function openAssetsModal(pid, displayName) {
@@ -2527,10 +2543,8 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
             if (!await apiKeyRequest('/config', 'PATCH', { auth: { require_api_key: box.checked } })) box.checked = !box.checked;
         }
 
-        // ==================== Certificates & App Enrollment ====================
+        // ==================== Certificates ====================
         let cachedCertServices = [];
-        let cachedEnrolledApps = [];
-        let cachedSshPubKey = '';
         let cachedCertBaseDomain = '';
 
         async function fetchCertStatus() {
@@ -2543,11 +2557,6 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                 const cert = data.certificate || {};
                 const acme = data.acme_dns || {};
                 cachedCertBaseDomain = cfg.base_domain || '';
-                cachedSshPubKey = data.ssh_public_key || '';
-                cachedEnrolledApps = data.enrolled_apps || [];
-
-                const pubKeyEl = document.getElementById('serverSshPubKey');
-                if (pubKeyEl) pubKeyEl.textContent = cachedSshPubKey || 'No SSH public key found in ~/.ssh/';
 
                 document.getElementById('certBaseDomain').value = cachedCertBaseDomain;
                 document.getElementById('certIncludeWildcard').checked = cfg.include_wildcard !== false;
@@ -2555,7 +2564,6 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
 
                 cachedCertServices = cfg.services || [];
                 renderCertServicesTable();
-                renderEnrolledAppsTable();
 
                 // Simplified Settings summary bar
                 const quickEl = document.getElementById('certQuickStatus');
@@ -2567,12 +2575,11 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                             &nbsp; <b>Domains:</b> <code>${escapeHtml(sans)}</code>
                             &nbsp;&bull;&nbsp; <b>Expires:</b> ${escapeHtml(cert.not_after || '')}
                             &nbsp;&bull;&nbsp; <b>Caddy:</b> ${data.caddy_active ? '<span style="color:#3fb950">Running (:443)</span>' : '<span style="color:#e3b341">Stopped</span>'}
-                            &nbsp;&bull;&nbsp; <b>Enrolled Apps:</b> ${cachedEnrolledApps.length}
                         `;
                     } else {
                         quickEl.innerHTML = `
                             <span class="badge badge-amber">⚠ No Certificate Installed</span>
-                            &nbsp; Open <b>Advanced CA &amp; Key Distribution</b> to verify DNS CNAME, then click <b>Renew / Issue Cert</b>.
+                            &nbsp; Open <b>Domains &amp; Key Distribution</b> to verify DNS CNAME, then click <b>Renew / Issue Cert</b>.
                         `;
                     }
                 }
@@ -2637,218 +2644,6 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
             } catch (err) {
                 console.error("Failed to fetch certificate status:", err);
             }
-        }
-
-        function renderEnrolledAppsTable() {
-            const tbody = document.getElementById('enrolledAppsBody');
-            if (!tbody) return;
-            if (!cachedEnrolledApps.length) {
-                tbody.innerHTML = '<tr><td colspan="6" style="color:#8b949e;">No apps enrolled yet. Click <b>+ Enroll App (SSH SSL)</b> to register a Flask, Gunicorn, or web service host.</td></tr>';
-                return;
-            }
-            tbody.innerHTML = cachedEnrolledApps.map(a => {
-                const statusBadge = a.last_status === 'deployed'
-                    ? `<span class="badge badge-green">Deployed</span>`
-                    : (a.last_status === 'failed'
-                        ? `<span class="badge badge-amber" style="color:#f85149;border-color:rgba(248,81,73,0.4);" title="${escapeHtml(a.last_message)}">Failed</span>`
-                        : `<span class="badge badge-blue">Pending</span>`);
-                const whenStr = a.last_deployed_at ? `<div style="font-size:0.72rem; color:#8b949e;">${escapeHtml(a.last_deployed_at.replace('T', ' ').slice(0, 19))}</div>` : '';
-                return `
-                    <tr>
-                        <td>
-                            <b>${escapeHtml(a.app_name)}</b>
-                            <div style="font-family:monospace; font-size:0.75rem; color:var(--accent-blue);">${escapeHtml(a.fqdn)}:${a.app_port}</div>
-                        </td>
-                        <td style="font-family:monospace; font-size:0.8rem;">${escapeHtml(a.ssh_user)}@${escapeHtml(a.ssh_host)}:${a.ssh_port}</td>
-                        <td><span class="badge badge-purple">${escapeHtml(a.app_type)}</span></td>
-                        <td style="font-family:monospace; font-size:0.76rem; color:#8b949e;">${escapeHtml(a.remote_ssl_dir)}</td>
-                        <td>${statusBadge}${whenStr}</td>
-                        <td style="white-space:nowrap;">
-                            <button class="btn btn-primary" style="padding:2px 8px; font-size:0.75rem;" onclick="deployAppSsl(${a.id})">🚀 Push SSL</button>
-                            <button class="btn" style="padding:2px 8px; font-size:0.75rem;" onclick="testAppSsh(${a.id})">🧪 Test SSH</button>
-                            <button class="btn" style="padding:2px 8px; font-size:0.75rem;" onclick="openAppSslSnippet(${a.id})">📋 Config</button>
-                            <button class="btn" style="padding:2px 8px; font-size:0.75rem;" onclick="openEnrollAppModal(${a.id})">✏️</button>
-                            <button class="btn btn-danger" style="padding:2px 8px; font-size:0.75rem;" onclick="deleteEnrolledApp(${a.id}, '${escapeHtml(a.app_name)}')">🗑</button>
-                        </td>
-                    </tr>
-                `;
-            }).join('');
-        }
-
-        function syncEnrollSslPathFromName() {
-            if (document.getElementById('enrollAppId').value) return;
-            const sslInput = document.getElementById('enrollSslDir');
-            if (sslInput.dataset.manual === '1') return;
-            const name = document.getElementById('enrollAppName').value.trim().replace(/[^a-zA-Z0-9._-]/g, '') || 'app';
-            sslInput.value = `~/.ssl/${name}`;
-        }
-
-        function applyAppTypePreset() {
-            if (document.getElementById('enrollAppId').value) return;
-            const t = document.getElementById('enrollAppType').value;
-            const appName = document.getElementById('enrollAppName').value.trim().replace(/[^a-zA-Z0-9._-]/g, '') || 'app';
-            const sslDir = `~/.ssl/${appName}`;
-            const presets = {
-                flask:    { port: 5000, dir: sslDir, cmd: '' },
-                gunicorn: { port: 8000, dir: sslDir, cmd: '' },
-                uvicorn:  { port: 8000, dir: sslDir, cmd: '' },
-                nginx:    { port: 443,  dir: sslDir, cmd: 'sudo nginx -t && sudo systemctl reload nginx' },
-                caddy:    { port: 443,  dir: sslDir, cmd: 'sudo systemctl reload caddy' },
-                custom:   { port: 8443, dir: sslDir, cmd: '' }
-            };
-            const p = presets[t] || presets.custom;
-            document.getElementById('enrollAppPort').value = p.port;
-            const sslInput = document.getElementById('enrollSslDir');
-            if (sslInput.dataset.manual !== '1') sslInput.value = p.dir;
-            document.getElementById('enrollReloadCmd').value = p.cmd;
-        }
-
-        function openEnrollAppModal(appId = null) {
-            document.getElementById('serverSshPubKey').textContent = cachedSshPubKey || 'No SSH public key found in ~/.ssh/';
-            const sslInput = document.getElementById('enrollSslDir');
-            sslInput.dataset.manual = '';
-            if (appId) {
-                const app = cachedEnrolledApps.find(a => a.id === appId);
-                if (!app) return;
-                sslInput.dataset.manual = '1';
-                document.getElementById('enrollModalTitle').textContent = `Edit Enrolled App: ${app.app_name}`;
-                document.getElementById('enrollAppId').value = app.id;
-                document.getElementById('enrollAppName').value = app.app_name;
-                document.getElementById('enrollAppSubdomain').value = app.subdomain;
-                document.getElementById('enrollAppType').value = app.app_type;
-                document.getElementById('enrollAppPort').value = app.app_port || 5000;
-                document.getElementById('enrollSshHost').value = app.ssh_host;
-                document.getElementById('enrollSshUser').value = app.ssh_user;
-                document.getElementById('enrollSshPort').value = app.ssh_port || 22;
-                sslInput.value = app.remote_ssl_dir;
-                document.getElementById('enrollReloadCmd').value = app.reload_cmd || '';
-                document.getElementById('enrollAutoSync').checked = !!app.auto_sync;
-            } else {
-                document.getElementById('enrollModalTitle').textContent = 'Enroll Application for SSL';
-                document.getElementById('enrollAppId').value = '';
-                document.getElementById('enrollAppName').value = '';
-                document.getElementById('enrollAppSubdomain').value = '';
-                document.getElementById('enrollAppType').value = 'flask';
-                document.getElementById('enrollSshHost').value = '';
-                document.getElementById('enrollSshUser').value = '';
-                document.getElementById('enrollSshPort').value = 22;
-                document.getElementById('enrollAutoSync').checked = true;
-                applyAppTypePreset();
-            }
-            openModal('enrollAppModal');
-        }
-
-        async function submitEnrollApp() {
-            const idVal = document.getElementById('enrollAppId').value;
-            const payload = {
-                id: idVal ? parseInt(idVal) : null,
-                app_name: document.getElementById('enrollAppName').value.trim(),
-                subdomain: document.getElementById('enrollAppSubdomain').value.trim().toLowerCase(),
-                app_type: document.getElementById('enrollAppType').value,
-                app_port: parseInt(document.getElementById('enrollAppPort').value) || 5000,
-                ssh_host: document.getElementById('enrollSshHost').value.trim(),
-                ssh_user: document.getElementById('enrollSshUser').value.trim(),
-                ssh_port: parseInt(document.getElementById('enrollSshPort').value) || 22,
-                remote_ssl_dir: document.getElementById('enrollSslDir').value.trim() || `~/.ssl/${document.getElementById('enrollAppName').value.trim() || 'app'}`,
-                reload_cmd: document.getElementById('enrollReloadCmd').value.trim(),
-                auto_sync: document.getElementById('enrollAutoSync').checked
-            };
-            try {
-                const res = await fetch('/certs/apps', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(payload)
-                });
-                const data = await res.json();
-                if (data.status === 'success') {
-                    closeModal('enrollAppModal');
-                    fetchCertStatus();
-                } else {
-                    alert("Enrollment error: " + data.error);
-                }
-            } catch (err) {
-                alert("Enrollment request failed: " + err.message);
-            }
-        }
-
-        async function deleteEnrolledApp(appId, appName) {
-            if (!confirm(`Remove enrolled app '${appName}'? (Remote cert files are untouched.)`)) return;
-            try {
-                const res = await fetch(`/certs/apps/${appId}`, { method: 'DELETE' });
-                const data = await res.json();
-                if (data.status === 'success') fetchCertStatus();
-                else alert("Delete failed: " + data.error);
-            } catch (err) {
-                alert("Delete failed: " + err.message);
-            }
-        }
-
-        async function testAppSsh(appId) {
-            try {
-                const res = await fetch(`/certs/apps/${appId}/test`, { method: 'POST' });
-                const data = await res.json();
-                alert((data.reachable ? "✓ Keyless SSH & Directory Writable!\n\n" : "✗ SSH Test Failed\n\n") + (data.output || data.error || ''));
-            } catch (err) {
-                alert("SSH test error: " + err.message);
-            }
-        }
-
-        async function deployAppSsl(appId) {
-            try {
-                const res = await fetch(`/certs/apps/${appId}/deploy`, { method: 'POST' });
-                const data = await res.json();
-                if (data.status === 'success') {
-                    alert("✓ SSL certificate & private key deployed via SSH!\n\n" + (data.message || ''));
-                } else {
-                    alert("✗ Deployment failed:\n\n" + (data.message || data.error || ''));
-                }
-                fetchCertStatus();
-            } catch (err) {
-                alert("Deploy request error: " + err.message);
-            }
-        }
-
-        async function deployAllApps() {
-            if (!cachedEnrolledApps.length) {
-                alert("No apps enrolled yet.");
-                return;
-            }
-            if (!confirm("Push latest SSL certificate & key to all auto-sync enrolled apps via SSH?")) return;
-            try {
-                const res = await fetch('/certs/apps/deploy-all', { method: 'POST' });
-                const data = await res.json();
-                alert(`Synced ${data.succeeded}/${data.total} enrolled apps.` + (data.failed ? ` (${data.failed} failed)` : ''));
-                fetchCertStatus();
-            } catch (err) {
-                alert("Bulk deploy failed: " + err.message);
-            }
-        }
-
-        function openAppSslSnippet(appId) {
-            const app = cachedEnrolledApps.find(a => a.id === appId);
-            if (!app) return;
-            const d = app.remote_ssl_dir.replace(/\/+$/, '');
-            const certPath = `${d}/fullchain.pem`;
-            const keyPath = `${d}/privkey.pem`;
-            let code = '';
-
-            if (app.app_type === 'flask') {
-                code = `# Flask auto-detecting SSL from ${d} (${app.fqdn}:${app.app_port})\nimport os\nfrom flask import Flask\n\napp = Flask(__name__)\n\nif __name__ == "__main__":\n    cert = os.path.expanduser("${certPath}")\n    key = os.path.expanduser("${keyPath}")\n    ssl_ctx = (cert, key) if (os.path.isfile(cert) and os.path.isfile(key)) else None\n    app.run(host="0.0.0.0", port=${app.app_port}, ssl_context=ssl_ctx)`;
-            } else if (app.app_type === 'gunicorn') {
-                code = `# gunicorn.conf.py - Auto-enables HTTPS when certs exist in ${d} (${app.fqdn}:${app.app_port})\nimport os\n\ncert = os.path.expanduser("${certPath}")\nkey = os.path.expanduser("${keyPath}")\n\nif os.path.isfile(cert) and os.path.isfile(key):\n    certfile = cert\n    keyfile = key\nbind = "0.0.0.0:${app.app_port}"\nworkers = 2\nthreads = 4`;
-            } else if (app.app_type === 'uvicorn') {
-                code = `# Uvicorn / FastAPI native TLS (${app.fqdn}:${app.app_port})\nuvicorn main:app \\\n  --host 0.0.0.0 --port ${app.app_port} \\\n  --ssl-certfile "${certPath}" \\\n  --ssl-keyfile "${keyPath}"`;
-            } else if (app.app_type === 'nginx') {
-                code = `# Nginx HTTPS server block (${app.fqdn})\nserver {\n    listen 443 ssl http2;\n    server_name ${app.fqdn};\n\n    ssl_certificate     ${certPath};\n    ssl_certificate_key ${keyPath};\n\n    location / {\n        proxy_pass http://127.0.0.1:${app.app_port};\n        proxy_set_header Host $host;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n    }\n}`;
-            } else if (app.app_type === 'caddy') {
-                code = `# Caddyfile site block (${app.fqdn})\n${app.fqdn} {\n    tls ${certPath} ${keyPath}\n    reverse_proxy 127.0.0.1:${app.app_port}\n}`;
-            } else {
-                code = `# Custom SSL paths pushed by DuckLakeHouse CA (${app.fqdn})\nSSL_CERT_FILE=${certPath}\nSSL_KEY_FILE=${keyPath}\nAPP_DOMAIN=${app.fqdn}\nAPP_PORT=${app.app_port}`;
-            }
-
-            document.getElementById('appSnippetTitle').textContent = `${app.app_name} (${app.app_type})`;
-            document.getElementById('appSnippetCode').textContent = code;
-            openModal('appSslSnippetModal');
         }
 
         function renderCertServicesTable() {
@@ -3409,19 +3204,6 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                 }
             } catch (err) {
                 alert("Delete request failed: " + err.message);
-            }
-        }
-
-        async function rescanStorage() {
-            try {
-                const res = await fetch('/ducklake/sync', { method: 'POST' });
-                const data = await res.json();
-                fetchCatalog();
-                fetchProjects();
-                fetchStatus();
-                alert(`Storage synchronized: ${data.synced.parquet_tables} Parquet tables, ${data.synced.warehouse_files} raw files.`);
-            } catch (err) {
-                alert("Rescan failed: " + err.message);
             }
         }
 

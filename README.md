@@ -41,7 +41,7 @@ Combines an embedded **DuckDB** analytical query engine with **PostgreSQL 16** m
              |                     |                     |             ├── ducklake_gold   (Native DuckLake)
       /srv/DuckLakeSilver   /srv/DuckLakeGold    /srv/Warehouse        ├── warehouse (sources, raw_files, projects)
        (Silver Parquet)      (Gold Parquet)       (Bronze Raw)         ├── ai        (models, chat_logs)
-       ├── main/             ├── main/           ├── default/app/      └── ca        (local_ca_*, enrolled_apps)
+       ├── main/             ├── main/           ├── default/app/      └── ca        (local_ca_*, cert_*)
        └── <project>/        └── <project>/      ├── cluster/<proj>/
                                                  └── usb3/tvshows/
 ```
@@ -165,7 +165,7 @@ security:
 
 **Security settings:**
 - **`security.trusted_proxies`:** `X-Forwarded-For` / `X-Real-IP` are believed only when the request arrives from one of these addresses (e.g. Caddy on the same host).
-- **`security.admin_cidrs`:** Before an admin is enrolled, the only networks allowed to change configuration, certificates, the Local CA, enrolled SSH apps and services. Afterwards sign-in decides, and these are the only networks where sign-in works without HTTPS. Reads are unaffected.
+- **`security.admin_cidrs`:** Before an admin is enrolled, the only networks allowed to change configuration, certificates, the Local CA and services. Afterwards sign-in decides, and these are the only networks where sign-in works without HTTPS. Reads are unaffected.
 - **`server.cors_origins`:** Browser origins allowed to call the API cross-site. `["*"]` allows any.
 - **`ducklake.sandbox`:** DuckDB can access only the lakes, the warehouse (including symlinked drives) and a private staging directory. `postgres_query`, `postgres_execute` and dynamic SQL functions such as `query()` are rejected. After adding a symlinked drive, run `POST /ducklake/sync`.
 - The PostgreSQL role should not be a superuser: the sandbox does not limit what that role can do inside PostgreSQL.
@@ -201,7 +201,7 @@ Give each app its own key instead of relying on the network it connects from:
 
 - Keys can read and write all data and use AI chat from allowed networks. They can't change settings, certificates or other keys.
 - Outside `security.admin_cidrs` a key is only accepted over `https://`.
-- A key made with **Can download the SSL certificate and private key** can fetch them, which replaces the SSH push for that app. `certificates.allowed_cidrs` still applies:
+- A key made with **Can download the SSL certificate and private key** can fetch them. `certificates.allowed_cidrs` still applies:
   ```bash
   curl -H "Authorization: Bearer $DUCKLAKE_API_KEY" https://ducklake.lab.<your-domain>/certs/pull -o ssl-bundle.tar.gz
   ```
@@ -338,7 +338,7 @@ SELECT * FROM silver.iot_sensors.readings WHERE temp > 23.0 LIMIT 10;
 ### URL Prefix Convention:
 - **`/v1/` is reserved strictly for OpenAI-compatible AI functions:** `GET /v1/models` and `POST /v1/chat/completions`.
 - **Analytical & storage endpoints reside at clean root paths:**
-  - DuckLake: `/ducklake/query`, `/ducklake/catalog`, `/ducklake/tables/*`, `/ducklake/sync`, `/ducklake/convert`
+  - DuckLake: `/ducklake/query`, `/ducklake/catalog`, `/ducklake/tables/*`, `/ducklake/sync`, `/ducklake/scan`, `/ducklake/convert`
   - Warehouse: `/warehouse/files`, `/warehouse/files/*`
   - Projects: `/projects`, `/projects/<id>/*`
   - Management & Discovery: `/config`, `/status`, `/services/*`, `/manifest`, `/openapi.json`
@@ -480,10 +480,16 @@ curl -X POST http://10.0.2.1:5000/ducklake/convert \
 ```
 
 #### 3. Synchronize Storage Catalog (`POST /ducklake/sync`)
-Triggers a full rescan of `/srv/DuckLake` and `/srv/Warehouse`, auto-discovering project partitions and updating PostgreSQL:
+PostgreSQL holds what is known about every Warehouse file, so a scan only has to find what changed on disk outside DuckLakeHouse. One runs in the background when the server starts. `/ducklake/sync` runs one and waits for it:
 ```bash
 curl -X POST http://10.0.2.1:5000/ducklake/sync
 ```
+`/ducklake/scan` starts one in the background instead, and tells how it went. A scan compares where files are and their size; `{"full": true}` compares every detail of every file, which is slower:
+```bash
+curl -X POST http://10.0.2.1:5000/ducklake/scan -H "Content-Type: application/json" -d '{"full": true}'
+curl http://10.0.2.1:5000/ducklake/scan
+```
+These are also under **Settings > Maintenance**, with the tasks that join small files and delete old versions.
 
 #### 4. Local AI Chat Completions (`POST /v1/chat/completions`)
 OpenAI-compatible chat, limited to `security.ai_allowed_cidrs` unless remote AI is allowed:
