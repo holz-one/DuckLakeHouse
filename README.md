@@ -260,6 +260,7 @@ curl -X POST http://10.0.2.1:5000/warehouse/links -H "Authorization: Bearer $DUC
 - The same access rules apply as on the lake server: API keys, `auth.require_api_key`, and `https://` outside `security.admin_cidrs`.
 - The lake server still sends files under 8 MB itself, and redirects requests for larger ones. With `curl`, add `-L` to follow the redirect. If the file server is off, the lake server sends everything.
 - For `https://`, add a service to `certificates.services` that leads to port 5001, and set `server.warehouse_url` to its address. Until then, the Play and Link buttons only work over `http://`.
+- See [PERFORMANCE.md](PERFORMANCE.md) for HTML5 video, formats, a DNS name for the file server, and measured speeds.
 
 ### F. Configuration REST API
 - **Read Active Configuration (`GET /config`):** Returns sanitized runtime configuration.

@@ -53,6 +53,7 @@ def default_cert_config() -> Dict[str, Any]:
         "services": [
             {"subdomain": "@", "type": "static", "target": "/var/www/lab", "enabled": True, "tls": True},
             {"subdomain": "ducklake", "type": "proxy", "target": "127.0.0.1:5000", "enabled": True, "tls": True},
+            {"subdomain": "warehouse", "type": "proxy", "target": "127.0.0.1:5001", "enabled": True, "tls": True},
             {"subdomain": "adminer", "type": "proxy", "target": "127.0.0.1:8080", "enabled": True, "tls": True},
             {"subdomain": "adguard", "type": "proxy", "target": "127.0.0.1:3000", "enabled": True, "tls": True},
         ],
