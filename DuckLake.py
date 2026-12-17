@@ -2407,13 +2407,12 @@ class DuckLakeEngine:
         except Exception as e:
             return {"status": "error", "error": str(e)}
 
-    def export_table_parquet(
-        self,
-        table_name: str,
-        project_id: Optional[str] = None,
-        tier: str = "silver",
-    ) -> Tuple[Optional[bytes], Optional[str]]:
-        """Exports a consistent snapshot of a DuckLake table to Parquet bytes via DuckDB SQL."""
+    def parquet_rows(self, path: str) -> int:
+        """The number of rows in a Parquet file."""
+        return self._get_conn().execute(f"SELECT count(*) FROM read_parquet({_quote_lit(path)});").fetchone()[0]
+
+    def export_table_to(self, path: str, table_name: str, project_id: Optional[str] = None, tier: str = "silver") -> Optional[str]:
+        """Writes a consistent snapshot of a DuckLake table to a Parquet file. Returns an error, or None."""
         dl = self._get_ducklake_source(tier)
         _, schema_name = self._project_to_schema(project_id)
         sanitized_table = self.sanitize_table_name(table_name)
@@ -2432,17 +2431,25 @@ class DuckLakeEngine:
             is not None
         )
         if not exists:
-            return None, f"Table '{dl['id']}.{schema_name}.{sanitized_table}' does not exist"
+            return f"Table '{dl['id']}.{schema_name}.{sanitized_table}' does not exist"
+        try:
+            conn.execute(f"COPY (SELECT * FROM {fq_table}) TO {_quote_lit(path)} (FORMAT PARQUET, COMPRESSION ZSTD);")
+        except Exception as e:
+            return str(e)
+        return None
 
+    def export_table_parquet(
+        self,
+        table_name: str,
+        project_id: Optional[str] = None,
+        tier: str = "silver",
+    ) -> Tuple[Optional[bytes], Optional[str]]:
+        """Exports a consistent snapshot of a DuckLake table to Parquet bytes via DuckDB SQL."""
         fd, tmp_path = tempfile.mkstemp(prefix="ducklake_export_", suffix=".parquet", dir=str(self.staging_dir))
         os.close(fd)
         try:
-            conn.execute(
-                f"COPY (SELECT * FROM {fq_table}) TO {_quote_lit(tmp_path)} (FORMAT PARQUET, COMPRESSION ZSTD);"
-            )
-            return Path(tmp_path).read_bytes(), None
-        except Exception as e:
-            return None, str(e)
+            error = self.export_table_to(tmp_path, table_name, project_id, tier)
+            return (None, error) if error else (Path(tmp_path).read_bytes(), None)
         finally:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)

@@ -790,13 +790,17 @@
                     <h2>🗝️ Application API Keys</h2>
                 </div>
                 <p style="font-size:0.85rem; color:#8b949e; margin-bottom:12px;">
-                    Give each app that uses DuckLakeHouse its own key. Keys can read and write data, but cannot change server settings.
+                    Give each app that uses DuckLakeHouse its own key. Keys can read and write data, but cannot change server settings. Another DuckLakeHouse server needs a key too.
                 </p>
                 <form onsubmit="event.preventDefault(); createApiKey();" style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
                     <input type="text" id="apiKeyAppName" class="form-input" style="flex:1; min-width:200px;" maxlength="64" placeholder="App name, e.g. MailData" aria-label="App name" required>
                     <label style="font-size:0.82rem; display:flex; align-items:center; gap:6px;">
                         <input type="checkbox" id="apiKeyCerts"> Can download the SSL certificate and private key
                     </label>
+                    <label style="font-size:0.82rem; display:flex; align-items:center; gap:6px;" title="Can view and download tables and files, but not change them or run SQL">
+                        <input type="checkbox" id="apiKeyReadOnly"> Read-only
+                    </label>
+                    <input type="text" id="apiKeyNetwork" class="form-input" style="width:210px;" maxlength="43" placeholder="Any network, or 10.0.2.0/24" aria-label="Only accept the key from this network (optional)">
                     <button type="submit" class="btn btn-primary">Generate key</button>
                 </form>
                 <div id="apiKeyResult" style="display:none; margin-top:12px; padding:12px; border:1px solid var(--border-color); border-radius:6px; background:#0d1117;">
@@ -810,14 +814,51 @@
                 <p id="apiKeyMsg" role="status" style="font-size:0.85rem; color:#f85149; margin-top:8px;"></p>
                 <div class="table-responsive">
                     <table class="data-table">
-                        <thead><tr><th>App</th><th>Key</th><th>SSL certificate</th><th>Created</th><th>Last used</th><th></th></tr></thead>
-                        <tbody id="apiKeysBody"><tr><td colspan="6" style="color:#8b949e;">Loading...</td></tr></tbody>
+                        <thead><tr><th>App</th><th>Key</th><th>Access</th><th>SSL certificate</th><th>Created</th><th>Last used</th><th></th></tr></thead>
+                        <tbody id="apiKeysBody"><tr><td colspan="7" style="color:#8b949e;">Loading...</td></tr></tbody>
                     </table>
                 </div>
                 <label style="font-size:0.85rem; display:flex; align-items:center; gap:8px; margin-top:14px;">
                     <input type="checkbox" id="apiKeyRequired" onchange="setApiKeyRequired(this)"> Require a key or admin sign-in for all data access
                 </label>
                 <p style="font-size:0.8rem; color:#8b949e;">Turn this on only when every app has a key. Apps without one stop working straight away.</p>
+            </div>
+
+            <!-- Linked servers -->
+            <div class="panel">
+                <div class="panel-header">
+                    <h2>🔗 Nodes</h2>
+                </div>
+                <p style="font-size:0.85rem; color:#8b949e; margin-bottom:12px;">
+                    Link another DuckLakeHouse server to see its tables and copy them either way. Generate a key for this server
+                    on the other one first. A read-only key lets you copy from it, but not to it.
+                </p>
+                <form onsubmit="event.preventDefault(); addNode(this);" style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+                    <input type="text" id="nodeName" class="form-input" style="flex:1; min-width:140px;" maxlength="64" placeholder="Name, e.g. opi5plus" aria-label="Node name" required>
+                    <input type="url" id="nodeUrl" class="form-input" style="flex:2; min-width:200px;" placeholder="http://10.0.2.2:5000" aria-label="Node address" required>
+                    <input type="password" id="nodeKey" class="form-input" style="flex:2; min-width:200px;" placeholder="API key from that server (dlh_...)" aria-label="API key" autocomplete="off" required>
+                    <button type="submit" class="btn btn-primary">Link server</button>
+                </form>
+                <p id="nodesMsg" role="status" style="font-size:0.85rem; margin-top:8px;"></p>
+                <div class="table-responsive">
+                    <table class="data-table">
+                        <thead><tr><th>Name</th><th>State</th><th>Tables</th><th>Free space</th><th>Key</th><th></th></tr></thead>
+                        <tbody id="nodesBody"><tr><td colspan="6" style="color:#8b949e;">Loading...</td></tr></tbody>
+                    </table>
+                </div>
+                <div id="nodeTables" style="display:none; margin-top:14px;">
+                    <h4 style="margin-bottom:8px;">Tables on <span id="nodeTablesName"></span></h4>
+                    <div class="table-responsive" style="max-height:360px; overflow-y:auto;">
+                        <table class="data-table">
+                            <thead><tr><th>Project</th><th>Table</th><th>Tier</th><th>Rows</th><th></th></tr></thead>
+                            <tbody id="nodeTablesBody"></tbody>
+                        </table>
+                    </div>
+                    <div id="nodeSend" style="display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-top:12px;">
+                        <select id="nodeSendTable" class="form-input" style="flex:1; min-width:200px;" aria-label="Table on this server"></select>
+                        <button class="btn" data-copy onclick="sendTableToNode()">Copy this table to the node</button>
+                    </div>
+                </div>
             </div>
 
             <!-- Maintenance -->
@@ -1650,6 +1691,7 @@
                 fetchAiChatStatus();
                 fetchRemoteAiStatus();
                 fetchApiKeys();
+                fetchNodes();
                 watchScan();
             }
             if (tabId === 'projects-tab') fetchProjects();
@@ -2477,6 +2519,171 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
             }
         }
 
+        // ==================== Nodes ====================
+        let openNode = null;       // the node whose tables are shown
+        let nodeTableList = [];
+        let copyTimer = null;
+
+        function nodesMessage(text, failed) {
+            const msg = document.getElementById('nodesMsg');
+            msg.textContent = text;
+            msg.style.color = failed ? '#f85149' : '#c9d1d9';
+        }
+
+        async function nodeRequest(path, method = 'GET', body) {
+            const res = await fetch(path, {
+                method,
+                headers: { 'Content-Type': 'application/json' },
+                body: body && JSON.stringify(body)
+            });
+            const data = await res.json();
+            if (data.status !== 'success') throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { exists: data.exists });
+            return data;
+        }
+
+        async function fetchNodes() {
+            let data;
+            try {
+                data = await nodeRequest('/nodes');
+            } catch (err) {
+                return nodesMessage('Could not list the nodes: ' + err.message, true);
+            }
+            document.getElementById('nodesBody').innerHTML = data.nodes.map(n => `
+                <tr id="node-${n.id}" data-name="${escapeHtml(n.name)}">
+                    <td>${escapeHtml(n.name)}<br><small style="color:#8b949e;">${escapeHtml(n.url)}</small></td>
+                    <td data-f="state">Checking…</td><td data-f="tables"></td><td data-f="free"></td><td data-f="key"></td>
+                    <td><button class="btn" data-f="open" onclick="showNodeTables(${n.id})" disabled>Tables</button>
+                        <button class="btn" onclick="removeNode(${n.id})">Remove</button></td>
+                </tr>`).join('') || '<tr><td colspan="6" style="color:#8b949e;">No linked servers yet</td></tr>';
+            if (openNode && !data.nodes.some(n => n.id === openNode.id)) {
+                openNode = null;
+                document.getElementById('nodeTables').style.display = 'none';
+            }
+            if (data.copy.running) followCopy();
+            data.nodes.forEach(checkNode);
+        }
+
+        // Each node is asked on its own, so that one that is switched off doesn't hold up the others
+        async function checkNode(node) {
+            let info = null, error = '';
+            try {
+                info = (await nodeRequest(`/nodes/${node.id}/status`)).node;
+            } catch (err) {
+                error = err.message;
+            }
+            const row = document.getElementById(`node-${node.id}`);
+            if (!row) return;
+            const cell = name => row.querySelector(`[data-f="${name}"]`);
+            cell('state').textContent = info ? `🟢 Online${info.architecture ? ` (${info.architecture})` : ''}` : `🔴 ${error}`;
+            cell('tables').textContent = info ? (info.tables ?? 0).toLocaleString() : '';
+            cell('free').textContent = info?.disk_free_gb != null ? `${info.disk_free_gb.toLocaleString()} GB` : '';
+            cell('key').textContent = info ? (info.read_only ? 'Read-only' : 'Read and write') : '';
+            cell('open').disabled = !info;
+            row.dataset.readOnly = info?.read_only ? '1' : '';
+        }
+
+        async function addNode(form) {
+            const button = form.querySelector('button');
+            button.disabled = true;
+            nodesMessage('Connecting…');
+            try {
+                const name = document.getElementById('nodeName').value.trim();
+                await nodeRequest('/nodes', 'POST', {
+                    name, url: document.getElementById('nodeUrl').value.trim(), api_key: document.getElementById('nodeKey').value.trim()
+                });
+                form.reset();
+                nodesMessage(`${name} is linked.`);
+                fetchNodes();
+            } catch (err) {
+                nodesMessage(err.message, true);
+            } finally {
+                button.disabled = false;
+            }
+        }
+
+        async function removeNode(id) {
+            const name = document.getElementById(`node-${id}`).dataset.name;
+            if (!confirm(`Remove the link to ${name}? Its data and copied tables stay. Revoke its key on ${name} too if you no longer need it.`)) return;
+            try {
+                await nodeRequest(`/nodes/${id}`, 'DELETE');
+                nodesMessage(`${name} was removed.`);
+            } catch (err) {
+                nodesMessage(err.message, true);
+            }
+            fetchNodes();
+        }
+
+        async function showNodeTables(id) {
+            const row = document.getElementById(`node-${id}`);
+            try {
+                nodeTableList = (await nodeRequest(`/nodes/${id}/tables`)).tables;
+            } catch (err) {
+                return nodesMessage(err.message, true);
+            }
+            openNode = { id, name: row.dataset.name };
+            document.getElementById('nodeTablesName').textContent = openNode.name;
+            document.getElementById('nodeTablesBody').innerHTML = nodeTableList.map((t, i) => `
+                <tr><td>${escapeHtml(t.project_id)}</td><td>${escapeHtml(t.table_name)}</td><td>${escapeHtml(t.tier)}</td>
+                    <td>${Number(t.row_count || 0).toLocaleString()}</td>
+                    <td><button class="btn" data-copy onclick="copyFromNode(${i})">Copy to this server</button></td></tr>`).join('') ||
+                '<tr><td colspan="5" style="color:#8b949e;">No tables yet</td></tr>';
+            document.getElementById('nodeSendTable').innerHTML = cachedParquetTables.map((t, i) =>
+                `<option value="${i}">${escapeHtml(t.project_id)}.${escapeHtml(t.table_name)} (${escapeHtml(t.tier)})</option>`).join('');
+            document.getElementById('nodeSend').style.display = row.dataset.readOnly || !cachedParquetTables.length ? 'none' : 'flex';
+            document.getElementById('nodeTables').style.display = '';
+        }
+
+        function copyFromNode(index) {
+            return copyTable('from_node', nodeTableList[index]);
+        }
+
+        function sendTableToNode() {
+            return copyTable('to_node', cachedParquetTables[Number(document.getElementById('nodeSendTable').value)]);
+        }
+
+        async function copyTable(direction, t) {
+            const body = { direction, project: t.project_id, table: t.table_name, tier: t.tier };
+            const path = `/nodes/${openNode.id}/copy`;
+            try {
+                try {
+                    await nodeRequest(path, 'POST', body);
+                } catch (err) {
+                    if (!err.exists) throw err;
+                    if (!confirm(`${err.message}. Replace it with the copy?`)) return nodesMessage('Nothing was copied.');
+                    await nodeRequest(path, 'POST', { ...body, replace: true });
+                }
+                followCopy();
+            } catch (err) {
+                nodesMessage(err.message, true);
+            }
+        }
+
+        async function followCopy() {
+            clearTimeout(copyTimer);
+            let copy;
+            try {
+                copy = (await nodeRequest('/nodes')).copy;
+            } catch (err) {
+                document.querySelectorAll('[data-copy]').forEach(b => { b.disabled = false; });
+                return nodesMessage('Could not get the state of the copy: ' + err.message, true);
+            }
+            document.querySelectorAll('[data-copy]').forEach(b => { b.disabled = copy.running; });
+            const what = `${copy.project}.${copy.table} ${copy.direction === 'from_node' ? 'from' : 'to'} ${copy.node}`;
+            if (copy.running) {
+                nodesMessage(`Copying ${what}…`);
+                copyTimer = setTimeout(followCopy, 1000);
+                return;
+            }
+            if (!copy.finished_at) return;
+            if (copy.error) return nodesMessage(`Copying ${what} failed: ${copy.error}`, true);
+            nodesMessage(`Copied ${what}: ${copy.rows.toLocaleString()} rows.` +
+                (copy.notes.length ? ` Some column types changed: ${copy.notes.join('; ')}.` : ''));
+            fetchProjects();
+            fetchStatus();
+            await fetchCatalog();
+            if (openNode) showNodeTables(openNode.id);
+        }
+
         // ==================== Application API Keys ====================
         async function apiKeyRequest(path, method, body) {
             const msg = document.getElementById('apiKeyMsg');
@@ -2505,23 +2712,29 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                 <tr>
                     <td>${escapeHtml(k.app_name)}</td>
                     <td><code>${escapeHtml(k.key_hint)}</code></td>
+                    <td>${k.read_only ? 'Read-only' : 'Read and write'}${k.network ? ` from ${escapeHtml(k.network)}` : ''}</td>
                     <td>${k.can_pull_certs ? 'Allowed' : 'No'}</td>
                     <td>${when(k.created_at)}</td>
                     <td>${when(k.last_used_at)}${k.last_used_ip ? ` from ${escapeHtml(k.last_used_ip)}` : ''}</td>
                     <td><button class="btn" data-name="${escapeHtml(k.app_name)}" onclick="revokeApiKey(${k.id}, this.dataset.name)">Revoke</button></td>
-                </tr>`).join('') || '<tr><td colspan="6" style="color:#8b949e;">No keys yet</td></tr>';
+                </tr>`).join('') || '<tr><td colspan="7" style="color:#8b949e;">No keys yet</td></tr>';
         }
 
         async function createApiKey() {
             const name = document.getElementById('apiKeyAppName');
             const certs = document.getElementById('apiKeyCerts');
-            const data = await apiKeyRequest('/api-keys', 'POST', { app_name: name.value.trim(), can_pull_certs: certs.checked });
+            const readOnly = document.getElementById('apiKeyReadOnly');
+            const network = document.getElementById('apiKeyNetwork');
+            const data = await apiKeyRequest('/api-keys', 'POST', {
+                app_name: name.value.trim(), can_pull_certs: certs.checked,
+                read_only: readOnly.checked, network: network.value.trim()
+            });
             if (!data) return;
             document.getElementById('apiKeyResultName').textContent = data.app_name;
             document.getElementById('apiKeyValue').textContent = data.api_key;
             document.getElementById('apiKeyResult').style.display = '';
-            name.value = '';
-            certs.checked = false;
+            name.value = network.value = '';
+            certs.checked = readOnly.checked = false;
             fetchApiKeys();
         }
 

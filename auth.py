@@ -17,6 +17,7 @@ import argparse
 import base64
 import hashlib
 import hmac
+import ipaddress
 import logging
 import os
 import re
@@ -80,7 +81,9 @@ CREATE TABLE IF NOT EXISTS api_keys (
     can_pull_certs INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL,
     last_used_at REAL,
-    last_used_ip TEXT
+    last_used_ip TEXT,
+    read_only INTEGER NOT NULL DEFAULT 0,
+    network TEXT
 );
 """
 
@@ -90,6 +93,14 @@ API_KEY_PREFIX = "dlh_"
 
 def _hash(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _in_network(ip: str, network: str) -> bool:
+    try:
+        address = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return (getattr(address, "ipv4_mapped", None) or address) in ipaddress.ip_network(network)
 
 
 def normalize_email(email: Any) -> str:
@@ -155,6 +166,9 @@ class AuthStore:
             conn.execute("PRAGMA foreign_keys = ON")
             conn.executescript(_SCHEMA)
             conn.execute("BEGIN IMMEDIATE")
+            if "network" not in {r["name"] for r in conn.execute("PRAGMA table_info(api_keys)")}:  # made by an older version
+                conn.execute("ALTER TABLE api_keys ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0")
+                conn.execute("ALTER TABLE api_keys ADD COLUMN network TEXT")
             yield conn
             conn.execute("COMMIT")
         finally:
@@ -200,8 +214,18 @@ class AuthStore:
             ).rowcount > 0
 
     # -- Application API keys ----------------------------------------------
-    def create_api_key(self, app_name: str, can_pull_certs: bool = False) -> str:
-        """Creates an application's key and returns it. Only a hash is stored, so it cannot be shown again."""
+    def create_api_key(self, app_name: str, can_pull_certs: bool = False, read_only: bool = False,
+                       network: Optional[str] = None) -> str:
+        """
+        Creates an application's key and returns it. Only a hash is stored, so it cannot be shown again.
+        With network, the key is only accepted from there.
+        """
+        network = str(network or "").strip() or None
+        if network:
+            try:
+                network = str(ipaddress.ip_network(network, strict=False))
+            except ValueError:
+                raise ValueError("Enter a network such as 10.0.2.0/24, or a single address")
         app_name = str(app_name or "").strip()
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}", app_name):
             raise ValueError("Use 1-64 letters, digits, spaces, dots, dashes or underscores for the app name")
@@ -210,15 +234,17 @@ class AuthStore:
             if db.execute("SELECT 1 FROM api_keys WHERE app_name = ?", (app_name,)).fetchone():
                 raise ValueError(f"'{app_name}' already has a key. Revoke it first to make a new one.")
             db.execute(
-                "INSERT INTO api_keys (app_name, key_hash, key_hint, can_pull_certs, created_at) VALUES (?, ?, ?, ?, ?)",
-                (app_name, _hash(key), f"{key[:8]}...{key[-4:]}", int(can_pull_certs), time.time()),
+                "INSERT INTO api_keys (app_name, key_hash, key_hint, can_pull_certs, created_at, read_only, network)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (app_name, _hash(key), f"{key[:8]}...{key[-4:]}", int(can_pull_certs), time.time(),
+                 int(read_only), network),
             )
         return key
 
     def list_api_keys(self) -> List[Dict[str, Any]]:
         with self._db() as db:
-            return [{**dict(r), "can_pull_certs": bool(r["can_pull_certs"])} for r in db.execute(
-                "SELECT id, app_name, key_hint, can_pull_certs, created_at, last_used_at, last_used_ip"
+            return [{**dict(r), "can_pull_certs": bool(r["can_pull_certs"]), "read_only": bool(r["read_only"])} for r in db.execute(
+                "SELECT id, app_name, key_hint, can_pull_certs, created_at, last_used_at, last_used_ip, read_only, network"
                 " FROM api_keys ORDER BY app_name")]
 
     def revoke_api_key(self, key_id: int) -> bool:
@@ -231,10 +257,14 @@ class AuthStore:
             row = db.execute("SELECT * FROM api_keys WHERE key_hash = ?", (_hash(key),)).fetchone()
             if not row:
                 return None
+            if row["network"] and not _in_network(client_ip, row["network"]):
+                logger.warning(f"Rejected the key of '{row['app_name']}' from {client_ip}, outside {row['network']}")
+                return None
             now = time.time()
             if row["last_used_ip"] != client_ip or now - (row["last_used_at"] or 0) > 60:  # avoid a write per request
                 db.execute("UPDATE api_keys SET last_used_at = ?, last_used_ip = ? WHERE id = ?", (now, client_ip, row["id"]))
-            return {"app_name": row["app_name"], "can_pull_certs": bool(row["can_pull_certs"])}
+            return {"app_name": row["app_name"], "can_pull_certs": bool(row["can_pull_certs"]),
+                    "read_only": bool(row["read_only"])}
 
     # -- Sign-in -----------------------------------------------------------
     def _start_session(self, db, email: str) -> str:

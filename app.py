@@ -57,6 +57,7 @@ from DuckLake import (
 from aisrv import AIEngine
 from CertManager import CertManager, default_cert_config, init_cert_tables
 import auth
+import nodes
 
 # ==============================================================================
 # Logging Configuration
@@ -562,7 +563,14 @@ ADMIN_ENDPOINTS = {
     "local_ca_init_endpoint", "local_ca_certs_collection", "local_ca_cert_revoke",
     "local_ca_cert_delete", "local_ca_cert_install_token",
     "api_keys_collection", "api_key_item",
+    "nodes_collection", "node_item", "node_status", "node_tables", "node_copy",
 }
+
+# These show another server's data with the key stored here, so even reading is for admins
+ADMIN_READ_ENDPOINTS = {"node_status", "node_tables"}
+
+# GET requests that do work, which a read-only key may not start
+CHANGING_GET_ENDPOINTS = {"ducklake_sync"}
 
 # Open even when API keys are required: the sign-in page, and certificate endpoints that
 # serve public files or check their own one-time token.
@@ -609,7 +617,9 @@ def check_login_transport():
 
 @app.before_request
 def enforce_admin_access():
-    if request.method in ("GET", "HEAD", "OPTIONS") or request.endpoint not in ADMIN_ENDPOINTS:
+    if request.endpoint not in ADMIN_ENDPOINTS or request.method == "OPTIONS":
+        return None
+    if request.method in ("GET", "HEAD") and request.endpoint not in ADMIN_READ_ENDPOINTS:
         return None
     client_ip = get_client_ip()
     if login_required_for_admin():
@@ -648,11 +658,13 @@ def enforce_api_key():
         g.api_client = auth_store().check_api_key(key, client_ip)
         if not g.api_client:
             logger.warning(f"Rejected unknown API key from {client_ip}")
-            return _deny("invalid_api_key", "This API key is not valid. It may have been revoked.", 401)
+            return _deny("invalid_api_key", "This API key is not valid here. It may have been revoked, or be limited to another network.", 401)
         if request.endpoint not in PUBLIC_ENDPOINTS and (
             request.endpoint in ADMIN_ENDPOINTS or request.endpoint.startswith(("certs_", "local_ca_"))
         ):
             return _deny("admin_only", "API keys cannot be used for server administration.", 403)
+        if g.api_client["read_only"] and (request.method not in ("GET", "HEAD") or request.endpoint in CHANGING_GET_ENDPOINTS):
+            return _deny("read_only_key", "This API key is read-only: it can view and download data, but not change it or run SQL.", 403)
         return None
 
     if not CONFIG.get("auth", {}).get("require_api_key", False) or request.endpoint in PUBLIC_ENDPOINTS:
@@ -675,7 +687,8 @@ def api_keys_collection():
         })
     body = request.get_json(silent=True) or {}
     try:
-        key = auth_store().create_api_key(body.get("app_name"), body.get("can_pull_certs") is True)
+        key = auth_store().create_api_key(body.get("app_name"), body.get("can_pull_certs") is True,
+                                          body.get("read_only") is True, body.get("network"))
     except ValueError as e:
         return jsonify({"status": "error", "error": str(e)}), 400
     logger.info(f"API key created for '{body['app_name']}' from {get_client_ip()}")
@@ -690,6 +703,57 @@ def api_key_item(key_id):
         return jsonify({"status": "error", "error": "API key not found"}), 404
     logger.info(f"API key {key_id} revoked from {get_client_ip()}")
     return jsonify({"status": "success"})
+
+# ------------------------------------------------------------------------------
+# Linked Servers (Nodes)
+# ------------------------------------------------------------------------------
+node_store = nodes.NodeStore(Path(CONFIG["storage"]["db_cache_dir"]) / "nodes.sqlite3")
+table_copier = nodes.TableCopier(ducklake_engine, node_store)
+
+@app.errorhandler(nodes.NodeError)
+def node_error(error):
+    return jsonify({"status": "error", "error": str(error), "exists": getattr(error, "exists", False)}), error.status
+
+@app.route("/nodes", methods=["GET", "POST"])
+def nodes_collection():
+    """Lists the linked servers (never their keys) and the current or last copy, or links one."""
+    if request.method == "GET":
+        return jsonify({"status": "success", "nodes": node_store.list(), "copy": table_copier.status})
+    body = request.get_json(silent=True) or {}
+    node = nodes.Node(body.get("url"), body.get("api_key"))
+    info = node.status()  # only servers that answer, and accept the key, are added
+    node_id = node_store.add(body.get("name"), node.url, node.api_key)
+    logger.info(f"Node {node_id} linked from {get_client_ip()}")
+    return jsonify({"status": "success", "id": node_id, "node": info}), 201
+
+@app.route("/nodes/<int:node_id>", methods=["DELETE"])
+def node_item(node_id):
+    """Removes the link to a server. Nothing changes on that server."""
+    if not node_store.remove(node_id):
+        raise nodes.NodeError("Node not found", 404)
+    logger.info(f"Node {node_id} removed from {get_client_ip()}")
+    return jsonify({"status": "success"})
+
+@app.route("/nodes/<int:node_id>/status", methods=["GET"])
+def node_status(node_id):
+    """Whether a linked server answers, with its free space and number of tables."""
+    return jsonify({"status": "success", "node": node_store.connect(node_id).status()})
+
+@app.route("/nodes/<int:node_id>/tables", methods=["GET"])
+def node_tables(node_id):
+    """The Silver and Gold tables of a linked server."""
+    return jsonify({"status": "success", "tables": node_store.connect(node_id).tables()})
+
+@app.route("/nodes/<int:node_id>/copy", methods=["POST"])
+def node_copy(node_id):
+    """
+    Starts copying a table in the background. `direction` is from_node or to_node. An existing table is
+    only replaced with `replace`; otherwise the answer is 409 with `exists`.
+    """
+    body = request.get_json(silent=True) or {}
+    table_copier.start(node_id, body.get("direction"), body.get("project"), body.get("table"),
+                       body.get("tier") or "silver", body.get("replace") is True)
+    return jsonify({"status": "success", "copy": table_copier.status}), 202
 
 # ------------------------------------------------------------------------------
 # Admin Sign-In
@@ -814,8 +878,10 @@ def get_status():
             "ai_inference_allowed": ai_allowed,
             "allow_remote_ai": bool(CONFIG["security"].get("allow_remote_ai", False)),
             "required_ai_network": CONFIG["security"]["ai_allowed_cidrs"],
+            "api_key": {"read_only": g.api_client["read_only"]} if g.api_client else None,
         },
         "storage": {
+            "max_upload_size_mb": CONFIG["storage"].get("max_upload_size_mb", 250),
             "ducklake_dir": str(ducklake_engine.silver_dir),
             "ducklake_silver_dir": str(ducklake_engine.silver_dir),
             "ducklake_gold_dir": str(ducklake_engine.gold_dir),
@@ -1395,10 +1461,12 @@ def chat_completions():
 @app.route("/ducklake/catalog", methods=["GET"])
 @app.route("/ducklake/tables", methods=["GET"])
 def ducklake_catalog():
-    """Lists registered native DuckLake Silver/Gold tables, Bronze files, and categories."""
+    """Lists registered native DuckLake Silver/Gold tables, Bronze files, and categories. ?files=false leaves out the last two."""
     tier = (request.args.get("tier") or "").strip().lower() or None
     project_id = (request.args.get("project_id") or "").strip() or None
     tables = ducklake_engine.list_ducklake_tables(tier=tier, project_id=project_id)
+    if (request.args.get("files") or "").strip().lower() in {"false", "0", "no"}:
+        return jsonify({"status": "success", "tables": tables})
     raw_files = []
     categories = ducklake_engine.get_warehouse_categories()
     try:

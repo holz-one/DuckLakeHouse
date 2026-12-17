@@ -200,13 +200,33 @@ Give each app its own key instead of relying on the network it connects from:
 3. When every app has a key (check **Last used**), turn on **Require a key or admin sign-in for all data access** (`auth.require_api_key`). This needs an enrolled admin, so you can't lock yourself out of the console.
 
 - Keys can read and write all data and use AI chat from allowed networks. They can't change settings, certificates or other keys.
+- A **Read-only** key can view and download tables and files. It can't change data or run SQL, because some DuckDB functions change data even inside a `SELECT`.
+- A key can be limited to one network, such as `10.0.2.0/24`.
 - Outside `security.admin_cidrs` a key is only accepted over `https://`.
 - A key made with **Can download the SSL certificate and private key** can fetch them. `certificates.allowed_cidrs` still applies:
   ```bash
   curl -H "Authorization: Bearer $DUCKLAKE_API_KEY" https://ducklake.lab.<your-domain>/certs/pull -o ssl-bundle.tar.gz
   ```
 
-### D. Configuration REST API
+### D. Nodes (Linked Servers)
+Each node is a DuckLakeHouse server with its own data. Linking one shows its tables in this console and copies them either way:
+
+1. On the other server, generate an API key for this one. Make it read-only if you only want to copy from it, and limit it to your node network.
+2. Here, in **Settings → Nodes**, enter a name, the address (for example `http://10.0.2.2:5000`) and the key.
+
+- Plain `http://` is only accepted for private addresses. The other server also refuses a key over `http://` from outside its `security.admin_cidrs`.
+- The keys are kept in `<db_cache_dir>/nodes.sqlite3`, readable only by the server's account. They are never shown again or sent to the browser.
+- A copy replaces an existing table only after you confirm it, and its rows are counted afterwards. Parquet has no `HUGEINT`, so such a column (the type of `sum()` over whole numbers) arrives as `DOUBLE`; the console says so.
+- A table sent to a node can't be larger than that node's `storage.max_upload_size_mb`.
+
+| Request (admins only) | |
+|---|---|
+| `GET /nodes`, `POST /nodes` `{"name", "url", "api_key"}` | List or link servers; the list includes the current or last copy |
+| `DELETE /nodes/<id>` | Remove a link |
+| `GET /nodes/<id>/status`, `GET /nodes/<id>/tables` | State and tables of a server |
+| `POST /nodes/<id>/copy` `{"direction": "from_node"\|"to_node", "project", "table", "tier", "replace"}` | Copy a table in the background |
+
+### E. Configuration REST API
 - **Read Active Configuration (`GET /config`):** Returns sanitized runtime configuration.
 - **Update Configuration Live (`PATCH /config`):** Persists updates back to `server.yaml` and reloads runtime engine pragmas immediately (e.g. dynamic memory limits, query threads, and security CIDRs):
   ```bash
