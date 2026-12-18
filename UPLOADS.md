@@ -8,15 +8,29 @@ phone then can't reach your tables, and you can revoke its key alone. It can sti
 
 ## Android
 
+The Android app uploads in the background, also with the screen off, and can upload new photos and videos by
+itself. The server offers it once it has been built: see [clients/android/README.md](clients/android/README.md).
+
 1. Make the key on your computer. A code appears with it. Scan it with the phone's camera and open the link in Chrome.
-2. Tap **Install app**, or **Add to Home screen** in Chrome's menu.
+2. Tap **Open in the Android app**. Without the app, this downloads it: allow Chrome to install apps when Android
+   asks, install it, and tap the link again. The app asks whether to connect to your server.
 
-To upload, open the app and choose files, or choose **Share > Warehouse** in the gallery or a file manager.
+To upload, choose **Share > Warehouse** in the gallery or a file manager, or open the app and choose files.
+Switch on **Upload new photos and videos** to keep the camera backed up: they go to `default/phone/DCIM/Camera`,
+only on Wi-Fi unless you change it. You can choose whether the photos already on the phone go too.
 
-- Keep the app open until it is done: Android stops uploads of web apps in the background. The screen stays on meanwhile.
-- The phone must reach the server: your home network, or a VPN to it. Installing and sharing need the `https://` address.
-- A file with the same name as another one is kept as `name (2).jpg`. Nothing is replaced.
-- Android often leaves out the date of shared files. Sharing the same photo twice can therefore store it twice.
+- The phone must reach the server: your home network, or a VPN to it.
+- A file with the same name as another one is kept as `name (2).jpg`. Nothing is replaced. A file that is there
+  already, with the same size and date, is skipped.
+- Photos keep their location. Deleting a photo on the phone does not delete it in the Warehouse.
+- **Disconnect this phone** removes the key from the phone. Revoke it in the console, too, if the phone is lost.
+
+### Without the app
+
+The page that the code opens works in Chrome as an app as well: tap **Install app** or **Add to Home screen**. It
+needs the `https://` address, and it must stay open until it is done, because Android stops web apps in the
+background. Android often leaves out the date of files shared with it, so sharing the same photo twice can store
+it twice.
 
 ## Linux
 

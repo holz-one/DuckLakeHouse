@@ -2,7 +2,7 @@
 Uploads of any size to the Warehouse, in parts, that go on after a lost connection.
 
     POST  /warehouse/uploads             lake server: checks the name and the space, gives a signed address
-    PATCH <address>, Upload-Offset: n    Warehouse file server: adds a part
+    PATCH <address>, Upload-Offset: n    Warehouse file server: adds a part (or POST, for clients without PATCH)
     GET   <address>                      how much has arrived, to go on from there
     POST  /warehouse/uploads/<id>/finish lake server: puts the file in its place and lists it
 
@@ -69,7 +69,7 @@ def _fail(message: str, code: int, **extra):
 def add_routes(app, settings):
     """The addresses that take parts, on either server. settings() returns (config, stores)."""
 
-    @app.route("/warehouse/uploads/<upload_id>", methods=["GET", "PATCH"])
+    @app.route("/warehouse/uploads/<upload_id>", methods=["GET", "PATCH", "POST"])
     def upload_part(upload_id):
         """Adds the next part of an upload, or tells with GET how much has arrived."""
         config, stores = settings()

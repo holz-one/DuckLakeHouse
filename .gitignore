@@ -12,3 +12,9 @@ __pycache__/
 /server.yaml
 # Raw data, if a Warehouse store is kept inside this folder
 /warehouse/
+# Built Android app and its build files
+/clients/android/warehouse-upload.apk
+/clients/android/**/build/
+/clients/android/.gradle/
+/clients/android/.kotlin/
+/clients/android/local.properties

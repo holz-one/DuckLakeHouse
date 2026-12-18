@@ -217,3 +217,22 @@ def test_old_parts_are_removed(lake):
         os.utime(f, (old, old))
     start(lake, path="default/other.txt")
     assert lake.files.get(job["url"]).status_code == 404
+
+
+def test_parts_may_come_by_post(lake):
+    job = start(lake)
+    r = lake.files.post(job["url"], data=DATA, headers={"Upload-Offset": "0"})
+    assert (r.status_code, r.get_json()["offset"]) == (200, len(DATA))
+    assert finish(lake, job).status_code == 201
+
+
+def test_android_app_download(lake, tmp_path, monkeypatch):
+    monkeypatch.setattr(lake, "BASE_DIR", tmp_path)
+    client = lake.app.test_client()
+    r = client.get("/client/android")
+    assert r.status_code == 404 and "built" in r.get_json()["error"]
+    apk = tmp_path / "clients" / "android" / "warehouse-upload.apk"
+    apk.parent.mkdir(parents=True)
+    apk.write_bytes(b"PK test")
+    r = client.get("/client/android")
+    assert r.status_code == 200 and r.data == b"PK test" and r.mimetype == "application/vnd.android.package-archive"
