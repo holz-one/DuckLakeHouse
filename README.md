@@ -261,7 +261,7 @@ curl -X POST http://10.0.2.1:5000/warehouse/links -H "Authorization: Bearer $DUC
 - The lake server still sends files under 8 MB itself, and redirects requests for larger ones. With `curl`, add `-L` to follow the redirect. If the file server is off, the lake server sends everything.
 - For `https://`, add a service to `certificates.services` that leads to port 5001, and set `server.warehouse_url` to its address. Until then, the Play and Link buttons only work over `http://`.
 - See [PERFORMANCE.md](PERFORMANCE.md) for HTML5 video, formats, a DNS name for the file server, and measured speeds.
-- See [UPLOADS.md](UPLOADS.md) to upload files of any size from Linux and Android.
+- See [UPLOADS.md](UPLOADS.md) to upload files of any size from Linux and Android, with an [Android app](clients/android/README.md).
 - See [TWO_MACHINES.md](TWO_MACHINES.md) to use PostgreSQL on another machine, or to move the lake to one.
 
 ### F. Configuration REST API

@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/scroll" android:layout_width="match_parent" android:layout_height="match_parent"
+    android:fitsSystemWindows="true">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="vertical" android:padding="20dp">
+
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="Warehouse Upload" android:textSize="24sp" android:textStyle="bold" android:layout_marginBottom="8dp" />
+
+        <TextView android:id="@+id/message" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:textColor="@color/bad" android:layout_marginVertical="8dp" android:visibility="gone" />
+
+        <!-- Not connected yet -->
+        <LinearLayout android:id="@+id/setup" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:orientation="vertical" android:visibility="gone">
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="In the DuckLakeHouse console, open Settings and make an API key with “Warehouse files only”. Scan its code with the camera and tap “Open in the Android app”, or enter both here." />
+            <TextView style="@style/Label" android:text="Server" />
+            <EditText android:id="@+id/server" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:hint="https://ducklake.lab.example.com" android:inputType="textUri" android:importantForAutofill="no" />
+            <TextView style="@style/Label" android:text="API key" />
+            <EditText android:id="@+id/key" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:hint="dlh_…" android:inputType="textPassword" android:importantForAutofill="no" />
+            <Button android:id="@+id/connect" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="16dp" android:text="Connect" />
+        </LinearLayout>
+
+        <!-- Connected -->
+        <LinearLayout android:id="@+id/main" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:orientation="vertical" android:visibility="gone">
+            <TextView android:id="@+id/connectedTo" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:textColor="@color/muted" />
+            <TextView style="@style/Label" android:text="Folder in the Warehouse" />
+            <EditText android:id="@+id/folder" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:inputType="textUri" android:importantForAutofill="no" />
+            <Button android:id="@+id/choose" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="8dp" android:text="Choose files" />
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:textColor="@color/muted"
+                android:textSize="13sp" android:text="Or share files from any app with “Warehouse”. Uploads go on in the background." />
+
+            <Switch android:id="@+id/auto" android:saveEnabled="false" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="20dp" android:text="Upload new photos and videos" />
+            <LinearLayout android:id="@+id/autoOptions" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:orientation="vertical" android:visibility="gone">
+                <TextView style="@style/Label" android:text="Folder for photos and videos" />
+                <EditText android:id="@+id/autoFolder" android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:inputType="textUri" android:importantForAutofill="no" />
+                <Switch android:id="@+id/wifiOnly" android:saveEnabled="false" android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp" android:text="Only on Wi-Fi" />
+            </LinearLayout>
+
+            <TextView android:id="@+id/summary" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="20dp" android:textStyle="bold" />
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal">
+                <Button android:id="@+id/retry" style="?android:attr/buttonBarButtonStyle" android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" android:text="Try failed again" android:visibility="gone" />
+                <Button android:id="@+id/clear" style="?android:attr/buttonBarButtonStyle" android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" android:text="Clear list" android:visibility="gone" />
+            </LinearLayout>
+            <LinearLayout android:id="@+id/list" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:orientation="vertical" />
+
+            <Button android:id="@+id/forget" style="?android:attr/buttonBarButtonStyle" android:layout_width="wrap_content"
+                android:layout_height="wrap_content" android:layout_marginTop="24dp" android:text="Disconnect this phone" />
+        </LinearLayout>
+    </LinearLayout>
+</ScrollView>

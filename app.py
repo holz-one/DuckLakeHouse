@@ -434,7 +434,7 @@ PUBLIC_ENDPOINTS = {
     "local_ca_cert_download", "local_ca_install_script",
     "lake_catalog_copy", "lake_file",  # check the key that helpers get with a query
     "upload_part",  # checks the signature in its address
-    "upload_page", "upload_manifest", "upload_worker", "upload_shared", "download_upload_client",
+    "upload_page", "upload_manifest", "upload_worker", "upload_shared", "download_upload_client", "download_android_app",
 }
 
 
@@ -1840,6 +1840,15 @@ def upload_shared():
 def download_upload_client():
     """The upload command for Linux, and for Termux on Android."""
     return send_file(BASE_DIR / "clients" / "warehouse_upload.py", mimetype="text/x-python", as_attachment=True, download_name="warehouse-upload")
+
+@app.route("/client/android", methods=["GET"])
+def download_android_app():
+    """The Android app, if it has been built for this server: clients/android/build.sh puts it here."""
+    apk = BASE_DIR / "clients" / "android" / "warehouse-upload.apk"
+    if not apk.is_file():
+        return jsonify({"status": "error", "error": "The Android app has not been built for this server. See clients/android/README.md."}), 404
+    return send_file(apk, mimetype="application/vnd.android.package-archive", as_attachment=True,
+                     download_name="warehouse-upload.apk", max_age=0)
 
 @app.route("/warehouse/categories", methods=["GET"])
 def warehouse_categories_list():

@@ -100,6 +100,7 @@ With `https://`, give the file server a separate name, such as `warehouse.lab.ex
 ```yaml
 server:
   warehouse_url: "https://warehouse.lab.example.com"
+  console_url: "https://ducklake.lab.example.com"   # linked from the file server's page
 
 certificates:
   services:

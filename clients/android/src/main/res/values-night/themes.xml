@@ -1,0 +1,13 @@
+<resources>
+    <style name="Theme.Warehouse" parent="android:Theme.Material.NoActionBar">
+        <item name="android:colorAccent">#3FB950</item>
+        <item name="android:colorPrimary">#3FB950</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowBackground">@android:color/black</item>
+    </style>
+    <color name="muted">#9DA7B3</color>
+    <color name="good">#3FB950</color>
+    <color name="bad">#F85149</color>
+</resources>
