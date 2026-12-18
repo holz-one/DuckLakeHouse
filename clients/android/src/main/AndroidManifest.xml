@@ -42,6 +42,9 @@
             </intent-filter>
         </activity>
 
+        <activity android:name=".ViewerActivity" android:exported="false" android:label="Warehouse"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden" />
+
         <service android:name=".UploadJob" android:exported="false"
             android:permission="android.permission.BIND_JOB_SERVICE" />
         <service android:name=".MediaJob" android:exported="false"

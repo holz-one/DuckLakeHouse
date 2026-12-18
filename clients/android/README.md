@@ -1,6 +1,7 @@
 # Warehouse Upload for Android
 
-An app that uploads files of any size to the Warehouse, in the background. How to use it is in
+An app that uploads files of any size to the Warehouse, in the background, and shows the server's
+[viewer](../../VIEWER.md). How to use it is in
 [UPLOADS.md](../../UPLOADS.md). It uses only Android itself, no other libraries, and works on Android 8 and newer.
 
 ## Building
@@ -35,8 +36,9 @@ The phone page (`/upload`) then shows **Open in the Android app** in Chrome on A
 | `MediaJob.kt` | Puts new photos and videos in the queue: Android starts it when they change, and every 6 hours in case that was missed |
 | `Queue.kt` | The files to upload, in a small database, so that nothing is lost when the phone restarts |
 | `Uploader.kt`, `Api.kt` | The requests to the server. Parts go by POST, because Android can't send PATCH |
-| `Settings.kt` | The server and the key. The key is encrypted with a key in the phone's keystore |
+| `Settings.kt` | The server, the key and the project. The key is encrypted with a key in the phone's keystore |
 | `MainActivity.kt` | The screen, the Share menu and the link from the phone page |
+| `ViewerActivity.kt` | The server's viewer page. The key stays in the app: downloads, PDFs and links open in the phone's browser with signed links that need no key, and **Disconnect this phone** deletes what the page kept |
 
 Files shared with the app may only be read while a job holds them. After a restart of the phone, the app may no
 longer read a shared file that was not finished; it shows "Share it again". Files chosen in the app, and photos,

@@ -11,12 +11,17 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.View
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.Spinner
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
@@ -32,6 +37,8 @@ class MainActivity : Activity() {
     /** Files shared before this phone was connected. */
     private var waitingShares: List<Uri> = emptyList()
     private var settingSwitches = false
+    /** What the project list shows: the projects files can go to. */
+    private var shownProjects: List<Project> = emptyList()
 
     private fun <T : View> v(id: Int): T = findViewById(id)
 
@@ -48,6 +55,23 @@ class MainActivity : Activity() {
             saveFolders()
             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
                 .setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), REQUEST_FILES)
+        }
+        v<Button>(R.id.browse).setOnClickListener {
+            saveFolders()
+            startActivity(Intent(this, ViewerActivity::class.java))
+        }
+        v<Spinner>(R.id.project).onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                // Also called when the list is filled: only a change of project counts
+                if (position == shownProjects.size) {
+                    showProjects()
+                    askForNewProject()
+                } else if (position < shownProjects.size && shownProjects[position].id != settings.project.id) {
+                    settings.setProject(shownProjects[position])
+                }
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
         v<Switch>(R.id.auto).setOnCheckedChangeListener { _, on ->
             if (settingSwitches) return@setOnCheckedChangeListener
@@ -156,7 +180,7 @@ class MainActivity : Activity() {
     /** Puts files in the queue and starts uploading them. */
     private fun add(uris: List<Uri>) {
         saveFolders()
-        val folder = settings.folder
+        val folder = settings.destination(settings.folder)
         thread {
             val files = uris.map { it to "$folder/${Files.displayName(this, it)}" }
             val batch = System.currentTimeMillis()
@@ -206,6 +230,7 @@ class MainActivity : Activity() {
             runCatching { contentResolver.releasePersistableUriPermission(it.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
         }
         settings.forget()
+        ViewerActivity.forget()
         say(null)
         show()
     }
@@ -250,8 +275,64 @@ class MainActivity : Activity() {
     }
 
     private fun saveFolders() {
-        Files.safeFolder(v<EditText>(R.id.folder).text.toString()).takeIf { it.isNotEmpty() }?.let { settings.folder = it }
-        Files.safeFolder(v<EditText>(R.id.autoFolder).text.toString()).takeIf { it.isNotEmpty() }?.let { settings.autoFolder = it }
+        settings.folder = Files.safeFolder(v<EditText>(R.id.folder).text.toString())
+        settings.autoFolder = Files.safeFolder(v<EditText>(R.id.autoFolder).text.toString())
+    }
+
+    /** The projects from the server, or as they were last if it can't be reached. Not 'default', which has no folder. */
+    private fun loadProjects() {
+        val server = settings.server ?: return
+        val key = settings.apiKey
+        thread {
+            val list = runCatching { Api(server, key).get("/warehouse/projects").getJSONArray("projects") }.getOrNull()
+            if (list != null) settings.projects = list.toString()
+            runOnUiThread { if (settings.connected) showProjects() }
+        }
+    }
+
+    private fun showProjects() {
+        val known = runCatching { JSONArray(settings.projects ?: "[]") }.getOrDefault(JSONArray())
+        val list = (0 until known.length()).map { known.getJSONObject(it) }.filter { !it.isNull("folder") }
+            .map { Project(it.getString("project_id"), it.getString("name"), it.getString("folder")) }.toMutableList()
+        val chosen = settings.project
+        if (list.none { it.id == chosen.id }) list.add(0, chosen)
+        shownProjects = list
+        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, list.map { it.name } + "New project…")
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        v<Spinner>(R.id.project).adapter = adapter
+        v<Spinner>(R.id.project).setSelection(list.indexOfFirst { it.id == chosen.id }, false)
+    }
+
+    private fun askForNewProject() {
+        val name = EditText(this).apply { hint = "Name"; setSingleLine() }
+        AlertDialog.Builder(this)
+            .setTitle("New project")
+            .setView(name)
+            .setPositiveButton("Make") { _, _ -> makeProject(name.text.toString().trim()) }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun makeProject(name: String) {
+        if (name.isEmpty()) return
+        val server = settings.server ?: return
+        val key = settings.apiKey
+        thread {
+            val problem = try {
+                val answer = Api(server, key).post("/warehouse/projects", JSONObject().put("name", name))
+                val made = answer.getJSONObject("project")
+                if (made.isNull("folder")) "Files can't go to the project ${made.getString("name")}" else {
+                    settings.setProject(Project(made.getString("project_id"), made.getString("name"), made.getString("folder")))
+                    null
+                }
+            } catch (e: Failed) {
+                "The project could not be made: ${e.message}"
+            }
+            runOnUiThread {
+                say(problem)
+                loadProjects()
+            }
+        }
     }
 
     private fun say(text: String?, good: Boolean = false) {
@@ -270,6 +351,8 @@ class MainActivity : Activity() {
         v<TextView>(R.id.connectedTo).text = "Connected to ${settings.server}"
         v<EditText>(R.id.folder).setText(settings.folder)
         v<EditText>(R.id.autoFolder).setText(settings.autoFolder)
+        showProjects()
+        loadProjects()
         showSettings()
         refresh()
     }

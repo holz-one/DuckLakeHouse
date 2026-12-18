@@ -31,9 +31,14 @@
             android:orientation="vertical" android:visibility="gone">
             <TextView android:id="@+id/connectedTo" android:layout_width="match_parent" android:layout_height="wrap_content"
                 android:textColor="@color/muted" />
-            <TextView style="@style/Label" android:text="Folder in the Warehouse" />
+            <Button android:id="@+id/browse" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="8dp" android:text="Browse the Warehouse" />
+            <TextView style="@style/Label" android:text="Project" />
+            <Spinner android:id="@+id/project" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:minHeight="48dp" />
+            <TextView style="@style/Label" android:text="Folder in the project (optional)" />
             <EditText android:id="@+id/folder" android:layout_width="match_parent" android:layout_height="wrap_content"
-                android:inputType="textUri" android:importantForAutofill="no" />
+                android:hint="such as documents" android:inputType="textUri" android:importantForAutofill="no" />
             <Button android:id="@+id/choose" android:layout_width="match_parent" android:layout_height="wrap_content"
                 android:layout_marginTop="8dp" android:text="Choose files" />
             <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:textColor="@color/muted"
@@ -43,7 +48,7 @@
                 android:layout_marginTop="20dp" android:text="Upload new photos and videos" />
             <LinearLayout android:id="@+id/autoOptions" android:layout_width="match_parent" android:layout_height="wrap_content"
                 android:orientation="vertical" android:visibility="gone">
-                <TextView style="@style/Label" android:text="Folder for photos and videos" />
+                <TextView style="@style/Label" android:text="Folder for photos and videos, in the project" />
                 <EditText android:id="@+id/autoFolder" android:layout_width="match_parent" android:layout_height="wrap_content"
                     android:inputType="textUri" android:importantForAutofill="no" />
                 <Switch android:id="@+id/wifiOnly" android:saveEnabled="false" android:layout_width="match_parent" android:layout_height="wrap_content"
