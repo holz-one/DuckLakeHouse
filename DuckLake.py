@@ -544,6 +544,9 @@ def scan_tree(base: str) -> Iterator[Tuple[os.DirEntry, bool]]:
             yield entry, is_dir
 
 
+PERSONAL_PROJECT = "personal"  # for files that belong to no project
+
+
 def project_folders() -> Dict[str, str]:
     """Top-level Warehouse folders that belong to one project, as {folder: project_id} (storage.project_folders)."""
     owners: Dict[str, str] = {}
@@ -636,7 +639,8 @@ def init_postgres_metadata(config: Optional[Dict[str, Any]] = None):
                     """)
                     cur.execute("""
                         INSERT INTO warehouse.projects (project_id, display_name, description)
-                        VALUES ('default', 'Default Lake', 'Root schema (main) for standalone tables and general raw warehouse files')
+                        VALUES ('default', 'Default Lake', 'Root schema (main) for standalone tables and general raw warehouse files'),
+                               ('personal', 'Personal', 'Files that belong to no project')
                         ON CONFLICT (project_id) DO NOTHING;
                     """)
 
@@ -2630,6 +2634,109 @@ class DuckLakeEngine:
             "offset": offset,
             "files": files,
         }
+
+    # ==========================================================================
+    # Projects and folders, for the viewer and the upload clients
+    # ==========================================================================
+    def project_folder(self, project_id: str) -> Optional[str]:
+        """Where new files of a project go, such as default/personal, or None for 'default', which has no folder."""
+        if project_id == "default":
+            return None
+        owned = sorted(folder for folder, owner in project_folders().items() if owner == project_id)
+        return owned[0] if owned else f"default/{project_id}"
+
+    def warehouse_projects(self) -> List[Dict[str, Any]]:
+        """The projects, with their files: Personal first, the rest by name, and 'default' last."""
+        with self.get_pg_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT p.project_id, p.display_name, p.description, COALESCE(f.n, 0), COALESCE(f.bytes, 0)
+                    FROM warehouse.projects p
+                    LEFT JOIN (SELECT project_id, count(*) AS n, sum(file_size_bytes) AS bytes
+                               FROM warehouse.raw_files GROUP BY project_id) f USING (project_id);
+                    """
+                )
+                rows = cur.fetchall()
+        found = {r[0]: r for r in rows}
+        found.setdefault(PERSONAL_PROJECT, (PERSONAL_PROJECT, "Personal", "Files that belong to no project", 0, 0))
+        projects = [{
+            "project_id": pid, "name": "Other files" if pid == "default" else (name or pid), "description": description or "",
+            "file_count": int(n), "size_bytes": int(size), "folder": self.project_folder(pid),
+        } for pid, name, description, n, size in found.values()]
+        return sorted(projects, key=lambda p: (p["project_id"] != PERSONAL_PROJECT, p["project_id"] == "default", p["name"].lower()))
+
+    def browse_warehouse(
+        self, project_id: str, path: str = "", query: str = "", kinds: Optional[Iterable[str]] = None,
+        limit: int = 200, offset: int = 0,
+    ) -> Dict[str, Any]:
+        """
+        One folder of a project, as its subfolders and files, or with a query or kinds of files the matching
+        files anywhere below it. At the top a project's single folder, such as MailBoxData, is opened at once.
+        """
+        project_id = "default" if project_id == "default" else _sanitize_ident(project_id, "p")
+        path = path.strip("/")
+        opening = not path and offset == 0
+        limit, offset = min(max(1, limit), 500), max(0, offset)
+        search = bool(query or kinds)
+        columns = "file_name, relative_path, file_format, file_size_bytes, last_scanned, source_id, file_path"
+        with self.get_pg_connection() as conn:
+            with conn.cursor() as cur:
+                for _ in range(8):
+                    prefix = f"{path}/" if path else ""
+                    where, params = ["project_id = %s"], [project_id]
+                    if prefix:
+                        where.append("starts_with(relative_path, %s)")
+                        params.append(prefix)
+                    if search:
+                        if query:
+                            where.append("strpos(lower(relative_path), %s) > 0")
+                            params.append(query.lower())
+                        if kinds:
+                            where.append("lower(file_format) = ANY(%s)")
+                            params.append(sorted(kinds))
+                        folders = []
+                    else:
+                        cur.execute(
+                            f"""
+                            SELECT split_part(substr(relative_path, %s), '/', 1) AS name, count(*), sum(file_size_bytes)
+                            FROM warehouse.raw_files WHERE {' AND '.join(where)} AND strpos(substr(relative_path, %s), '/') > 0
+                            GROUP BY 1 ORDER BY 1;
+                            """,
+                            (len(prefix) + 1, *params, len(prefix) + 1),
+                        )
+                        folders = [{"name": r[0], "file_count": int(r[1]), "size_bytes": int(r[2] or 0)} for r in cur.fetchall()]
+                        where.append("strpos(substr(relative_path, %s), '/') = 0")
+                        params.append(len(prefix) + 1)
+                    cur.execute(f"SELECT count(*) FROM warehouse.raw_files WHERE {' AND '.join(where)};", params)
+                    total = cur.fetchone()[0]
+                    if opening and not search and not total and len(folders) == 1 and prefix.count("/") < 2:
+                        path = f"{prefix}{folders[0]['name']}"  # nothing else here, such as default/personal: open it
+                        continue
+                    break
+                cur.execute(
+                    f"SELECT {columns} FROM warehouse.raw_files WHERE {' AND '.join(where)}"
+                    " ORDER BY relative_path, source_id LIMIT %s OFFSET %s;",
+                    (*params, limit, offset),
+                )
+                files = [{
+                    "name": r[0], "path": r[1], "format": r[2], "size_bytes": int(r[3] or 0),
+                    "modified": r[4].isoformat() if r[4] else None, "store": r[5] or "default", "file_path": r[6],
+                } for r in cur.fetchall()]
+        return {"project_id": project_id, "path": path, "folders": folders, "files": files, "total_files": total,
+                "offset": offset, "limit": limit}
+
+    def viewer_file(self, path: str, store: Optional[str]) -> Optional[Path]:
+        """A file by its exact path in a store, never a hidden one such as an unfinished upload."""
+        if not path or any(part.startswith(".") for part in path.strip("/").split("/")):
+            return None
+        for wh in self._stores(store):
+            if not store_online(wh):
+                continue
+            candidate = resolve_safe_path(store_root(wh), path.strip("/"), allow_mounted_symlinks=True)
+            if candidate and candidate.is_file():
+                return candidate
+        return None
 
     # ==========================================================================
     # Table & Project Lifecycle (SQL-Only for DuckLake, OS ops only for Bronze)

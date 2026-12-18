@@ -17,7 +17,7 @@ import kotlin.concurrent.thread
 
 /**
  * Puts new photos and videos in the queue. Android starts it when the media change, and a few times a day in case
- * that was missed. They go to the folder for photos, with the phone's folders kept, as default/phone/DCIM/Camera.
+ * that was missed. They go to the folder for photos, with the phone's folders kept, as default/personal/phone/DCIM/Camera.
  */
 class MediaJob : JobService() {
 
@@ -122,7 +122,7 @@ class MediaJob : JobService() {
         fun scan(context: Context): Int {
             val settings = Settings(context)
             if (!settings.autoBackup || !settings.connected || !mayRead(context)) return 0
-            val base = Files.safeFolder(settings.autoFolder)
+            val base = settings.destination(settings.autoFolder)
             var added = 0
             for ((name, collection) in COLLECTIONS) {
                 var last = settings.lastMedia(name)

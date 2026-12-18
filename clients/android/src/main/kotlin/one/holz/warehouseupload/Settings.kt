@@ -10,6 +10,9 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+/** A project of the Warehouse. [folder] is where its files go, such as default/personal. */
+data class Project(val id: String, val name: String, val folder: String)
+
 /** What the app keeps. The API key is encrypted with a key that never leaves the phone's keystore. */
 class Settings(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -24,17 +27,35 @@ class Settings(context: Context) {
 
     val connected get() = server != null
 
+    /** The project files go to, and its folder in the Warehouse, such as default/personal. */
+    val project: Project
+        get() = Project(prefs.getString("project", null) ?: "personal", prefs.getString("project_name", null) ?: "Personal",
+                        prefs.getString("project_folder", null) ?: "default/personal")
+
+    fun setProject(project: Project) = prefs.edit().putString("project", project.id).putString("project_name", project.name)
+        .putString("project_folder", project.folder).apply()
+
+    /** The projects as the server gave them last, for when it can't be reached. */
+    var projects: String?
+        get() = prefs.getString("projects", null)
+        set(value) = prefs.edit().putString("projects", value).apply()
+
+    /** A folder in the project for chosen and shared files. Empty for the project's own folder. */
     var folder: String
-        get() = prefs.getString("folder", null) ?: "default/uploads"
-        set(value) = prefs.edit().putString("folder", value).apply()
+        get() = prefs.getString("subfolder", null) ?: ""
+        set(value) = prefs.edit().putString("subfolder", value).apply()
+
+    /** Where a file goes: the project's folder, the folder in it, and the file's name. */
+    fun destination(inside: String) = listOf(project.folder, Files.safeFolder(inside)).filter { it.isNotEmpty() }.joinToString("/")
 
     var autoBackup: Boolean
         get() = prefs.getBoolean("auto_backup", false)
         set(value) = prefs.edit().putBoolean("auto_backup", value).apply()
 
+    /** A folder in the project for photos and videos. */
     var autoFolder: String
-        get() = prefs.getString("auto_folder", null) ?: "default/phone"
-        set(value) = prefs.edit().putString("auto_folder", value).apply()
+        get() = prefs.getString("auto_subfolder", null) ?: "phone"
+        set(value) = prefs.edit().putString("auto_subfolder", value).apply()
 
     var wifiOnly: Boolean
         get() = prefs.getBoolean("wifi_only", true)

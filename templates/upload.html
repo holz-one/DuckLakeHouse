@@ -44,9 +44,10 @@
 </form>
 
 <div id="main" hidden>
-    <label for="folder">Folder in the Warehouse</label>
-    <input id="folder" autocapitalize="off" spellcheck="false" list="folders">
-    <datalist id="folders"></datalist>
+    <label for="project">Project</label>
+    <select id="project"></select>
+    <label for="folder">Folder in the project (optional)</label>
+    <input id="folder" autocapitalize="off" spellcheck="false" placeholder="such as photos/2026">
     <div id="storeRow">
         <label for="store">Store</label>
         <select id="store"></select>
@@ -57,6 +58,7 @@
     <ul id="list"></ul>
     <footer>
         <button class="small" id="install" type="button" hidden>Install app</button>
+        <a class="small" href="/viewer">Browse files</a>
         <a class="small" id="android" hidden>Open in the Android app</a>
         <button class="small" id="forget" type="button">Disconnect this device</button>
     </footer>
@@ -190,7 +192,7 @@ async function run() {
     stayAwake();
     while (queue.length) {
         const item = queue.shift();
-        item.folder ??= $('folder').value.trim().replace(/^\/+|\/+$/g, '') || 'default/uploads';
+        item.folder ??= destination();
         item.store ??= $('store').value;
         try {
             await upload(item);
@@ -228,8 +230,7 @@ async function connect() {
         $('store').value = localStorage.getItem('warehouseStore') || '';
         if ($('store').selectedIndex < 0) $('store').value = '';
         $('storeRow').hidden = stores.length < 2;
-        const names = new Set(((await call('/warehouse/categories')).categories || []).map(c => c.category));
-        $('folders').replaceChildren(...[...names].slice(0, 200).map(n => new Option(n)));
+        await loadProjects();
     } catch (e) {
         if ([401, 403].includes(e.status)) {
             if (key) say(e.message);
@@ -268,8 +269,48 @@ $('forget').onclick = () => {
     key = '';
     showSetup();
 };
-$('folder').value = localStorage.getItem('warehouseFolder') || 'default/uploads';
-$('folder').onchange = () => localStorage.setItem('warehouseFolder', $('folder').value.trim());
+// Where files go: the project's folder, such as default/personal, and a folder in it
+let projectFolders = {};
+
+function cleanFolder(text) {
+    return text.split('/').map(p => p.trim()).filter(p => p && !p.startsWith('.')).join('/');
+}
+
+function destination() {
+    const base = projectFolders[$('project').value] || localStorage.getItem('uploadProjectFolder') || 'default/personal';
+    const inside = cleanFolder($('folder').value);
+    return inside ? `${base}/${inside}` : base;
+}
+
+async function loadProjects(chosen) {
+    const projects = (await call('/warehouse/projects')).projects.filter(p => p.folder);
+    projectFolders = Object.fromEntries(projects.map(p => [p.project_id, p.folder]));
+    $('project').replaceChildren(...projects.map(p => new Option(p.name, p.project_id)), new Option('＋ New project…', '+new'));
+    $('project').value = chosen || localStorage.getItem('uploadProject') || 'personal';
+    if ($('project').selectedIndex < 0 || $('project').value === '+new') $('project').value = 'personal';
+    rememberProject();
+}
+
+function rememberProject() {
+    localStorage.setItem('uploadProject', $('project').value);
+    if (projectFolders[$('project').value]) localStorage.setItem('uploadProjectFolder', projectFolders[$('project').value]);
+}
+
+$('project').onchange = async () => {
+    if ($('project').value !== '+new') return rememberProject();
+    $('project').value = localStorage.getItem('uploadProject') || 'personal';
+    const name = prompt('Name of the new project:');
+    if (!name || !name.trim()) return;
+    try {
+        const made = await call('/warehouse/projects', { name: name.trim() });
+        await loadProjects(made.project.project_id);
+        say(made.created ? '' : `There is a project of that name already: ${made.project.name}.`);
+    } catch (e) {
+        say(`The project could not be made: ${e.message}`);
+    }
+};
+$('folder').value = localStorage.getItem('uploadSubfolder') || '';
+$('folder').onchange = () => localStorage.setItem('uploadSubfolder', cleanFolder($('folder').value));
 $('store').onchange = () => localStorage.setItem('warehouseStore', $('store').value);
 $('choose').onclick = () => $('picker').click();
 $('picker').onchange = () => {

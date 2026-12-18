@@ -1,0 +1,810 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0d1117">
+<title>Warehouse Viewer</title>
+<link rel="icon" href="/static/upload-192.png">
+<style>
+    * { box-sizing: border-box; margin: 0; }
+    [hidden] { display: none !important; }
+    body { background: #0d1117; color: #c9d1d9; font: 15px/1.45 system-ui, sans-serif; }
+    a { color: #58a6ff; }
+    button, select, input { font: inherit; color: inherit; background: #161b22; border: 1px solid #30363d; border-radius: 8px; }
+    button { padding: 7px 12px; cursor: pointer; color: #f0f6fc; background: #21262d; }
+    button:hover { border-color: #8b949e; }
+    button.on { background: #1f6feb; border-color: #388bfd; }
+    a.button { display: inline-block; padding: 12px 18px; border-radius: 8px; background: #238636; color: #fff; text-decoration: none; font-weight: 600; }
+    button.main { padding: 12px 16px; font-weight: 600; background: #238636; border-color: #2ea043; }
+    select, input { padding: 8px 10px; }
+    :focus-visible { outline: 2px solid #58a6ff; outline-offset: 2px; }
+    header { position: sticky; top: 0; z-index: 2; background: #0d1117; border-bottom: 1px solid #21262d; padding: 10px 14px; }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    h1 { font-size: 1.15rem; color: #f0f6fc; margin-right: 6px; white-space: nowrap; }
+    #project { max-width: 100%; }
+    #search { flex: 1 1 220px; display: flex; }
+    #q { width: 100%; }
+    #kinds { margin-top: 8px; gap: 6px; }
+    #kinds button { padding: 4px 10px; font-size: .85rem; border-radius: 14px; }
+    #message { margin: 10px 14px 0; padding: 9px 12px; border-radius: 8px; border: 1px solid #9e6a03; color: #e3b341; }
+    #setup { max-width: 520px; margin: 30px auto; padding: 0 14px; display: grid; gap: 10px; }
+    #layout { display: grid; grid-template-columns: minmax(0, 1fr); }
+    #layout.viewing { grid-template-columns: minmax(300px, 380px) minmax(0, 1fr); }
+    #browser { padding: 8px 14px 30px; min-width: 0; }
+    #layout.viewing #browser { border-right: 1px solid #21262d; height: calc(100vh - var(--top)); overflow: auto; position: sticky; top: var(--top); }
+    #crumbs { margin: 4px 0 8px; font-size: .9rem; overflow-wrap: anywhere; }
+    #crumbs button { background: none; border: none; padding: 2px 3px; color: #58a6ff; }
+    #crumbs span { color: #6e7681; }
+    #summary { font-size: .85rem; color: #9da7b3; margin-bottom: 6px; }
+    #entries { list-style: none; padding: 0; }
+    #entries li { border-top: 1px solid #21262d; }
+    #entries li > button { width: 100%; text-align: left; display: flex; gap: 10px; align-items: flex-start; border: none; border-radius: 0; background: none; padding: 9px 4px; color: inherit; }
+    #entries li > button:hover, #entries li.open > button { background: #161b22; }
+    .icon { width: 1.4em; flex: none; text-align: center; }
+    .what { min-width: 0; flex: 1; }
+    .name { overflow-wrap: anywhere; color: #e6edf3; }
+    .sub { font-size: .82rem; color: #8b949e; overflow-wrap: anywhere; }
+    #more { margin-top: 10px; width: 100%; }
+    #viewer { min-width: 0; padding: 10px 16px 40px; }
+    .bar { position: sticky; top: var(--top); z-index: 1; background: #0d1117; padding: 6px 0 8px; border-bottom: 1px solid #21262d; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    #fileName { flex: 1 1 200px; font-weight: 600; color: #f0f6fc; overflow-wrap: anywhere; }
+    #fileMeta { font-size: .82rem; color: #8b949e; margin: 6px 0 12px; overflow-wrap: anywhere; }
+    #content img, #content video { max-width: 100%; max-height: 78vh; display: block; margin: 0 auto; background: #161b22; }
+    #content audio { width: 100%; }
+    #content iframe { width: 100%; height: 78vh; border: 1px solid #30363d; border-radius: 6px; background: #fff; }
+    pre.text { white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; background: #161b22; padding: 12px; border-radius: 6px; }
+    .note { font-size: .85rem; color: #9da7b3; margin: 8px 0; }
+    .mail { border: 1px solid #30363d; border-radius: 8px; margin-bottom: 16px; }
+    .mail dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 10px; padding: 10px 12px; border-bottom: 1px solid #30363d; font-size: .9rem; }
+    .mail dt { color: #8b949e; } .mail dd { overflow-wrap: anywhere; } .mail dd.subject { color: #f0f6fc; font-weight: 600; }
+    .mail .body { padding: 10px 12px; }
+    .mail pre.text { background: none; padding: 0; }
+    .files { list-style: none; padding: 0; margin: 6px 0; }
+    .files li { padding: 4px 0; border-top: 1px solid #21262d; font-size: .9rem; overflow-wrap: anywhere; }
+    .files button { background: none; border: none; padding: 0; color: #58a6ff; text-align: left; }
+    .doc { background: #f6f8fa; color: #1f2328; padding: 18px 22px; border-radius: 6px; overflow-wrap: anywhere; }
+    .doc h1, .doc h2, .doc h3, .doc h4 { margin: 14px 0 6px; color: #1f2328; } .doc p, .doc li { margin: 6px 0; }
+    .doc a { color: #0969da; } .doc code { background: #eaeef2; padding: 1px 4px; border-radius: 4px; }
+    .doc pre { background: #eaeef2; padding: 10px; border-radius: 6px; overflow: auto; }
+    .doc blockquote { border-left: 4px solid #d0d7de; padding-left: 12px; color: #59636e; }
+    .doc .slide { border: 1px solid #d0d7de; border-radius: 6px; padding: 10px 14px; margin: 10px 0; background: #fff; }
+    .table-wrap { overflow: auto; max-height: 75vh; margin: 8px 0; }
+    table { border-collapse: collapse; font-size: .85rem; }
+    th, td { border: 1px solid #30363d; padding: 4px 8px; vertical-align: top; text-align: left; white-space: pre-wrap; }
+    th { background: #161b22; position: sticky; top: 0; }
+    .doc th, .doc td { border-color: #d0d7de; } .doc th { background: #eaeef2; }
+    footer { padding: 16px 14px 30px; display: flex; gap: 14px; font-size: .85rem; flex-wrap: wrap; }
+    @media (max-width: 860px) {
+        #layout.viewing { grid-template-columns: minmax(0, 1fr); }
+        #layout.viewing #browser { display: none; }
+        #kinds { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+        #kinds button { flex: none; }
+        #viewer { padding: 8px 12px 30px; }
+    }
+</style>
+</head>
+<body>
+<header id="top">
+    <div class="row">
+        <h1>🗂 Warehouse</h1>
+        <select id="project" aria-label="Project"></select>
+        <form id="search" role="search"><input id="q" type="search" placeholder="Search names in this folder" aria-label="Search names in this folder" autocapitalize="off" spellcheck="false"></form>
+    </div>
+    <div class="row" id="kinds" role="group" aria-label="Kind of file">
+        <button type="button" data-kind="" class="on">All</button>
+        <button type="button" data-kind="mail">✉️ Mail</button>
+        <button type="button" data-kind="pdf">📕 PDF</button>
+        <button type="button" data-kind="image">🖼️ Pictures</button>
+        <button type="button" data-kind="video">🎬 Video</button>
+        <button type="button" data-kind="audio">🎵 Audio</button>
+        <button type="button" data-kind="document">📄 Documents</button>
+        <button type="button" data-kind="text">📝 Text</button>
+    </div>
+</header>
+<p id="message" role="status" hidden></p>
+
+<form id="setup" hidden>
+    <p>Sign in to the console as an administrator, or connect this device with an API key. In the console,
+       open <b>Settings</b> and make an API key; one with <b>Warehouse files only</b> is enough.</p>
+    <label for="key">API key</label>
+    <input id="key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="dlh_…" required>
+    <button class="main">Connect</button>
+</form>
+
+<div id="layout" hidden>
+    <section id="browser" aria-label="Files">
+        <nav id="crumbs" aria-label="Folder"></nav>
+        <p id="summary"></p>
+        <ul id="entries"></ul>
+        <button id="more" type="button" hidden>Show more</button>
+    </section>
+    <section id="viewer" aria-label="File" hidden>
+        <div class="bar">
+            <button id="close" type="button" title="Back to the list (Esc)">← Back</button>
+            <span id="fileName"></span>
+            <button id="prev" type="button" title="Previous file (←)" aria-label="Previous file">‹</button>
+            <button id="next" type="button" title="Next file (→)" aria-label="Next file">›</button>
+            <button id="download" type="button">Download</button>
+            <button id="copy" type="button" title="A link that works without a key for 12 hours">Copy link</button>
+        </div>
+        <p id="fileMeta"></p>
+        <div id="content"></div>
+    </section>
+</div>
+
+<footer id="footer" hidden>
+    <a href="/upload">Upload files</a>
+    <a href="/" id="console">Console</a>
+    <a href="#" id="forget" hidden>Remove the key from this device</a>
+</footer>
+
+<script nonce="{{ nonce }}">
+'use strict';
+const $ = id => document.getElementById(id);
+const ICONS = { mail: '✉️', pdf: '📕', image: '🖼️', video: '🎬', audio: '🎵', document: '📄', table: '📊', markdown: '📝',
+                archive: '🗜️', text: '📝', other: '📎', folder: '📁' };
+let key = localStorage.getItem('warehouseKey') || '';
+let projects = [];
+const state = { project: '', path: '', q: '', kind: '', offset: 0, files: [], total: 0, open: null };
+const roots = {};  // the folder each project opens at, such as default/personal
+let viewToken = 0;      // a slow answer for a file that is no longer open must not be shown
+let browseToken = 0;
+let objectUrls = [];
+
+function say(text) {
+    $('message').textContent = text || '';
+    $('message').hidden = !text;
+}
+
+function human(n) {
+    for (const unit of ['B', 'KB', 'MB', 'GB']) {
+        if (n < 1000 || unit === 'GB') return unit === 'B' ? `${n} B` : `${n.toFixed(n < 10 ? 1 : 0)} ${unit}`;
+        n /= 1000;
+    }
+}
+
+function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+}
+
+function el(tag, props = {}, ...children) {
+    const node = Object.assign(document.createElement(tag), props);
+    node.append(...children.filter(c => c !== null && c !== undefined && c !== false));
+    return node;
+}
+
+async function call(path, options = {}) {
+    const headers = { Accept: 'application/json', ...(options.headers || {}) };
+    if (key) headers.Authorization = `Bearer ${key}`;
+    const res = await fetch(path, { ...options, headers });
+    let data = {};
+    try { data = await res.json(); } catch { /* not JSON */ }
+    if (!res.ok || data.status === 'error') {
+        const e = new Error(data.error || `HTTP ${res.status}`);
+        e.status = res.status;
+        throw e;
+    }
+    return data;
+}
+
+// ------------------------------------------------------------------ address: what is shown, so that Back works
+function readAddress() {
+    const p = new URLSearchParams(location.hash.slice(1));
+    state.project = p.get('project') || localStorage.getItem('viewerProject') || 'personal';
+    state.path = p.get('path') || '';
+    state.q = p.get('q') || '';
+    state.kind = p.get('kind') || '';
+    const file = p.get('file');
+    return file ? { path: file, store: p.get('store') || '' } : null;
+}
+
+function writeAddress(push) {
+    const p = new URLSearchParams({ project: state.project });
+    if (state.path) p.set('path', state.path);
+    if (state.q) p.set('q', state.q);
+    if (state.kind) p.set('kind', state.kind);
+    if (state.open) { p.set('file', state.open.path); p.set('store', state.open.store); }
+    const address = `/viewer#${p}`;
+    if (location.pathname + location.hash !== address) history[push ? 'pushState' : 'replaceState'](null, '', address);
+}
+
+window.addEventListener('popstate', () => {
+    const file = readAddress();
+    showChoices();
+    browse(false);
+    if (file) openFile(file, false); else closeFile(false);
+});
+
+// ------------------------------------------------------------------ projects
+function showChoices() {
+    $('q').value = state.q;
+    for (const b of $('kinds').querySelectorAll('button')) b.classList.toggle('on', b.dataset.kind === state.kind);
+    if (projects.some(p => p.project_id === state.project)) $('project').value = state.project;
+}
+
+async function loadProjects() {
+    projects = (await call('/warehouse/projects')).projects;
+    $('project').replaceChildren(
+        ...projects.map(p => new Option(`${p.name}${p.file_count ? ` (${p.file_count.toLocaleString()})` : ''}`, p.project_id)),
+        new Option('＋ New project…', '+new'));
+    if (!projects.some(p => p.project_id === state.project)) state.project = projects[0]?.project_id || 'personal';
+    $('project').value = state.project;
+}
+
+$('project').onchange = async () => {
+    if ($('project').value === '+new') {
+        $('project').value = state.project;
+        const name = prompt('Name of the new project:');
+        if (!name || !name.trim()) return;
+        try {
+            const made = await call('/warehouse/projects', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                                             body: JSON.stringify({ name: name.trim() }) });
+            await loadProjects();
+            say(made.created ? '' : `There is a project of that name already: ${made.project.name}.`);
+            setProject(made.project.project_id);
+        } catch (e) {
+            say(e.status === 403 ? `This key can't make projects: ${e.message}` : `The project could not be made: ${e.message}`);
+        }
+        return;
+    }
+    setProject($('project').value);
+};
+
+function setProject(id) {
+    state.project = id;
+    localStorage.setItem('viewerProject', id);
+    state.path = state.q = '';
+    $('project').value = id;
+    closeFile(false);
+    showChoices();
+    browse(true);
+}
+
+// ------------------------------------------------------------------ the list
+$('search').onsubmit = e => {
+    e.preventDefault();
+    state.q = $('q').value.trim();
+    browse(true);
+};
+let typing;
+$('q').oninput = () => {
+    clearTimeout(typing);
+    typing = setTimeout(() => {
+        if ($('q').value.trim() === state.q) return;
+        state.q = $('q').value.trim();
+        browse(false);
+    }, 350);
+};
+for (const b of $('kinds').querySelectorAll('button')) {
+    b.onclick = () => {
+        state.kind = b.dataset.kind;
+        showChoices();
+        browse(true);
+    };
+}
+$('more').onclick = () => browse(false, true);
+
+async function browse(push, more = false) {
+    const token = ++browseToken;
+    state.offset = more ? state.files.length : 0;
+    const params = new URLSearchParams({ project: state.project, path: state.path, offset: state.offset });
+    if (state.q) params.set('q', state.q);
+    if (state.kind) params.set('kind', state.kind);
+    if (!more) $('summary').textContent = 'Loading…';
+    let data;
+    try {
+        data = await call(`/warehouse/browse?${params}`);
+    } catch (e) {
+        if (token !== browseToken) return;
+        if (e.status === 401) return showSetup(e.message);
+        $('summary').textContent = '';
+        return say(`The files could not be listed: ${e.message}`);
+    }
+    if (token !== browseToken) return;
+    say('');
+    if (!state.path && !state.q && !state.kind) roots[state.project] = data.path;  // the server opens a project's only folder at once
+    state.path = data.path;
+    state.files = more ? state.files.concat(data.files) : data.files;
+    state.total = data.total_files;
+    if (!more) state.folders = data.folders;
+    writeAddress(push);
+    showList();
+}
+
+function showList() {
+    const searching = state.q || state.kind;
+    const project = projects.find(p => p.project_id === state.project);
+    // The trail starts at the project's own folder: Personal / Photos, not Personal / default / personal / Photos
+    const root = roots[state.project] || '';
+    const base = root && (state.path === root || state.path.startsWith(`${root}/`)) ? root : '';
+    const parts = state.path.slice(base.length).split('/').filter(Boolean);
+    const crumbs = [el('button', { type: 'button', textContent: project ? project.name : state.project, onclick: () => goTo('') })];
+    parts.forEach((part, i) => {
+        const to = [base, ...parts.slice(0, i + 1)].filter(Boolean).join('/');
+        crumbs.push(el('span', { textContent: ' / ' }), el('button', { type: 'button', textContent: part, onclick: () => goTo(to) }));
+    });
+    $('crumbs').replaceChildren(...crumbs);
+
+    const folders = searching ? [] : state.folders || [];
+    const what = searching ? `${state.total.toLocaleString()} found below this folder` :
+        [folders.length ? `${folders.length} ${folders.length === 1 ? 'folder' : 'folders'}` : '',
+         state.total ? `${state.total.toLocaleString()} ${state.total === 1 ? 'file' : 'files'}` : ''].filter(Boolean).join(', ');
+    $('summary').textContent = what || (state.path || searching ? 'Nothing here.' :
+        'This project has no files yet. Upload some with the upload page or the Android app.');
+
+    const stores = new Set(state.files.map(f => f.store));
+    const rows = folders.map(f => entry('folder', f.name, `${f.file_count.toLocaleString()} files · ${human(f.size_bytes)}`,
+                                        () => goTo(state.path ? `${state.path}/${f.name}` : f.name)));
+    for (const f of state.files) {
+        const below = searching ? f.path.slice(state.path ? state.path.length + 1 : 0) : f.name;
+        const title = f.title ? [f.title.subject || '(no subject)', [f.title.from, f.title.date].filter(Boolean).join(' · ')] : null;
+        const folder = below.includes('/') ? below.slice(0, below.lastIndexOf('/')) : '';
+        const sub = [title ? title[1] : '', searching && title ? folder : '', human(f.size_bytes), stores.size > 1 ? f.store : '']
+            .filter(Boolean).join(' · ');
+        const row = entry(f.kind, title ? title[0] : below, sub, () => openFile({ path: f.path, store: f.store }, true));
+        row.dataset.path = f.path;
+        row.dataset.store = f.store;
+        rows.push(row);
+    }
+    $('entries').replaceChildren(...rows);
+    $('more').hidden = state.files.length >= state.total;
+    $('more').textContent = `Show more (${(state.total - state.files.length).toLocaleString()} left)`;
+    markOpen();
+}
+
+function entry(kind, name, sub, open) {
+    return el('li', {}, el('button', { type: 'button', onclick: open },
+        el('span', { className: 'icon', textContent: ICONS[kind] || ICONS.other }),
+        el('span', { className: 'what' }, el('div', { className: 'name', textContent: name }), el('div', { className: 'sub', textContent: sub }))));
+}
+
+function goTo(path) {
+    state.path = path;
+    state.q = '';
+    showChoices();
+    browse(true);
+}
+
+function markOpen() {
+    for (const li of $('entries').children) {
+        li.classList.toggle('open', !!state.open && li.dataset.path === state.open.path && li.dataset.store === state.open.store);
+    }
+}
+
+// ------------------------------------------------------------------ a file
+function clearContent() {
+    for (const media of $('content').querySelectorAll('video, audio')) {
+        media.pause();
+        media.removeAttribute('src');
+        media.load();  // ends the download
+    }
+    $('content').replaceChildren();
+    objectUrls.forEach(u => URL.revokeObjectURL(u));
+    objectUrls = [];
+}
+
+function closeFile(push = true) {
+    viewToken++;
+    clearContent();
+    state.open = null;
+    $('viewer').hidden = true;
+    $('layout').classList.remove('viewing');
+    if (push) writeAddress(true);
+    markOpen();
+}
+
+$('close').onclick = () => closeFile(true);
+$('prev').onclick = () => step(-1);
+$('next').onclick = () => step(1);
+document.addEventListener('keydown', e => {
+    if (!state.open || e.target.closest('input, select, textarea, video, audio')) return;
+    if (e.key === 'Escape') closeFile(true);
+    else if (e.key === 'ArrowLeft') step(-1);
+    else if (e.key === 'ArrowRight') step(1);
+});
+
+function step(by) {
+    const i = state.files.findIndex(f => f.path === state.open?.path && f.store === state.open?.store);
+    const f = state.files[i + by];
+    if (i >= 0 && f) openFile({ path: f.path, store: f.store }, false);
+}
+
+async function openFile(file, push) {
+    const token = ++viewToken;
+    clearContent();
+    state.open = file;
+    writeAddress(push);
+    markOpen();
+    $('layout').classList.add('viewing');
+    $('viewer').hidden = false;
+    const name = file.path.split('/').pop();
+    $('fileName').textContent = name;
+    $('fileMeta').textContent = 'Loading…';
+    const i = state.files.findIndex(f => f.path === file.path && f.store === file.store);
+    $('prev').disabled = i <= 0;
+    $('next').disabled = i < 0 || i >= state.files.length - 1;
+    if (matchMedia('(max-width: 860px)').matches) window.scrollTo(0, 0);
+    let data;
+    try {
+        data = await call(`/warehouse/view?${new URLSearchParams({ path: file.path, store: file.store })}`);
+    } catch (e) {
+        if (token !== viewToken) return;
+        if (e.status === 401) return showSetup(e.message);
+        $('fileMeta').textContent = '';
+        return $('content').replaceChildren(el('p', { className: 'note', textContent: `The file could not be opened: ${e.message}` }));
+    }
+    if (token !== viewToken) return;
+    $('fileMeta').textContent = [human(data.size), data.store !== 'default' ? `store ${data.store}` : '', file.path].filter(Boolean).join(' · ');
+    try {
+        await (SHOW[data.kind] || showOther)(data, token);
+    } catch (e) {
+        if (token === viewToken) $('content').replaceChildren(el('p', { className: 'note', textContent: `It could not be shown: ${e.message}` }));
+    }
+}
+
+// A temporary address on the Warehouse file server: players and the PDF viewer can't send a key
+async function fileAddress(data, download = false) {
+    try {
+        return (await call('/warehouse/links', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                                 body: JSON.stringify({ path: data.path, store: data.store, download }) })).url;
+    } catch (e) {
+        if (data.size > 50e6) throw e;
+        // Without a file server: from this server, through the page
+        const headers = key ? { Authorization: `Bearer ${key}` } : {};
+        const res = await fetch(`/warehouse/files/${data.path.split('/').map(encodeURIComponent).join('/')}?store=${encodeURIComponent(data.store)}`, { headers });
+        if (!res.ok) throw e;
+        const url = URL.createObjectURL(await res.blob());
+        objectUrls.push(url);
+        return url;
+    }
+}
+
+$('download').onclick = async () => {
+    if (!state.open) return;
+    const name = state.open.path.split('/').pop();
+    try {
+        const url = await fileAddress({ ...state.open, size: 0 }, true);
+        if (url.startsWith('blob:')) el('a', { href: url, download: name }).click(); else location.href = url;
+    } catch (e) {
+        say(`The file could not be downloaded: ${e.message}`);
+    }
+};
+
+$('copy').onclick = async () => {
+    if (!state.open) return;
+    let url;
+    try {
+        url = (await call('/warehouse/links', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                                body: JSON.stringify({ path: state.open.path, store: state.open.store }) })).url;
+    } catch (e) {
+        return say(`No link could be made: ${e.message}`);
+    }
+    try {
+        await navigator.clipboard.writeText(url);
+        $('copy').textContent = '✓ Copied';
+        setTimeout(() => { $('copy').textContent = 'Copy link'; }, 2000);
+    } catch {
+        prompt('Copy this link. It works for 12 hours:', url);
+    }
+};
+
+function note(text) {
+    return el('p', { className: 'note', textContent: text });
+}
+
+async function showMedia(data, token) {
+    const url = await fileAddress(data);
+    if (token !== viewToken) return;
+    const tag = { image: 'img', video: 'video', audio: 'audio' }[data.kind];
+    const media = el(tag, { src: url, alt: data.name });
+    const fail = note(data.kind === 'image' ? "This browser can't show this picture. Download it instead."
+                                            : "This browser can't play this file. Copy its link and open it in a player such as VLC.");
+    fail.hidden = true;
+    media.onerror = () => { fail.hidden = false; media.hidden = true; };
+    if (tag !== 'img') { media.controls = true; media.preload = 'metadata'; }
+    $('content').replaceChildren(media, fail);
+}
+
+async function showPdf(data, token) {
+    const url = await fileAddress(data);
+    if (token !== viewToken) return;
+    const own = el('a', { href: url, target: '_blank', rel: 'noopener noreferrer', textContent: 'open it on its own' });
+    if (/Android|iPhone|iPad/i.test(navigator.userAgent)) {  // phones show no PDFs in pages
+        own.textContent = 'Open the PDF';
+        own.className = 'button';
+        return $('content').replaceChildren(own, note('It opens in the phone’s PDF viewer, or downloads.'));
+    }
+    $('content').replaceChildren(el('p', { className: 'note' }, "If the PDF doesn't show here, ", own, '.'),
+                                 el('iframe', { src: url, title: data.name }));
+}
+
+function frameOf(markup, title) {
+    // No scripts, and nothing loaded from the internet: mail can tell its sender when and where it was read
+    const frame = el('iframe', { title });
+    frame.setAttribute('sandbox', 'allow-popups allow-popups-to-escape-sandbox');
+    frame.srcdoc = '<!DOCTYPE html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" ' +
+        `content="default-src 'none'; style-src 'unsafe-inline'; img-src data:"><base target="_blank">` +
+        '<style>body{font:15px/1.45 system-ui,sans-serif;color:#1f2328;background:#fff;margin:12px;overflow-wrap:anywhere}</style>' + markup;
+    return frame;
+}
+
+function switcher(labels, views) {
+    const buttons = labels.map((label, i) => el('button', { type: 'button', textContent: label, onclick: () => pick(i) }));
+    const box = el('div');
+    function pick(i) {
+        buttons.forEach((b, j) => b.classList.toggle('on', i === j));
+        box.replaceChildren(views[i]());
+    }
+    pick(0);
+    return [el('div', { className: 'row', style: 'margin-bottom:8px' }, ...buttons), box];
+}
+
+function showMail(data) {
+    const nodes = [];
+    for (const m of data.messages) {
+        const dl = el('dl');
+        for (const [label, value] of [['Subject', m.subject], ['From', m.from], ['To', m.to], ['Cc', m.cc], ['Date', m.date]]) {
+            if (value) dl.append(el('dt', { textContent: label }), el('dd', { textContent: value, className: label === 'Subject' ? 'subject' : '' }));
+        }
+        const plain = () => el('div', {}, el('pre', { className: 'text', textContent: m.text || '(no text)' }),
+                               m.text_cut ? note('The text is long: only its start is shown. Download the file for all of it.') : null);
+        const body = el('div', { className: 'body' });
+        if (m.html) {
+            body.append(...switcher(['Text', 'Formatted'], [plain, () => el('div', {},
+                note('Pictures from the internet are not loaded, and nothing in the mail runs.'), frameOf(m.html, m.subject || 'Mail'))]));
+        } else {
+            body.append(plain());
+        }
+        if (m.attachments.length) {
+            body.append(el('p', { className: 'note', textContent: `Attachments: ${m.attachments.map(a => `${a.name} (${human(a.size)})`).join(', ')}` }));
+        }
+        nodes.push(el('article', { className: 'mail' }, dl, body));
+    }
+    if (data.more_messages) nodes.push(note('This file holds more messages than are shown. Download it for all of them.'));
+    if (data.attachment_files?.length) {
+        const folder = state.open.path.replace(/[^/]*$/, '') + data.attachment_folder;
+        nodes.push(el('h3', { textContent: 'Attachments, as files', style: 'font-size:1rem;margin-top:6px' }),
+                   el('ul', { className: 'files' }, ...data.attachment_files.map(a => el('li', {},
+                       `${ICONS[a.kind] || ICONS.other} `,
+                       el('button', { type: 'button', textContent: a.name, onclick: () => openFile({ path: `${folder}/${a.name}`, store: data.store }, true) }),
+                       ` · ${human(a.size)}`))));
+    }
+    $('content').replaceChildren(...nodes);
+}
+
+function tableOf(rows, header = true) {
+    const width = Math.max(0, ...rows.map(r => r.length));
+    const line = (cells, tag) => el('tr', {}, ...Array.from({ length: width }, (_, i) => el(tag, { textContent: cells[i] ?? '' })));
+    const [first, ...rest] = rows;
+    return el('div', { className: 'table-wrap' }, el('table', {},
+        header && first ? el('thead', {}, line(first, 'th')) : null,
+        el('tbody', {}, ...(header ? rest : rows).map(r => line(r, 'td')))));
+}
+
+function showDocument(data) {
+    if (data.unsupported) return showOther(data);
+    const doc = el('div', { className: 'doc' });
+    for (const b of data.blocks) {
+        if (b.type === 'heading') doc.append(el(`h${Math.min(Math.max(b.level, 1), 4)}`, { textContent: b.text }));
+        else if (b.type === 'paragraph') doc.append(el('p', { textContent: b.text, style: 'white-space:pre-wrap' }));
+        else if (b.type === 'table') doc.append(b.name ? el('h3', { textContent: b.name }) : '', tableOf(b.rows, false));
+        else if (b.type === 'slide') doc.append(el('div', { className: 'slide' }, el('div', { className: 'note', textContent: `Slide ${b.number}` }),
+                                                   ...b.lines.map(t => el('p', { textContent: t }))));
+    }
+    if (!data.blocks.length) doc.append(el('p', { textContent: 'There is no text in this file.' }));
+    $('content').replaceChildren(data.cut ? note('Only the first rows and columns are shown. Download the file for all of it.') : '', doc);
+}
+
+function showArchive(data) {
+    if (data.unsupported) return showOther(data);
+    $('content').replaceChildren(
+        note(`${data.entry_count.toLocaleString()} entries${data.entry_count > data.entries.length ? `; the first ${data.entries.length} are listed` : ''}. Nothing in it is unpacked here.`),
+        tableOf([['Name', 'Size'], ...data.entries.map(e => [e.name, e.folder ? 'folder' : human(e.size)])]));
+}
+
+function showOther(data) {
+    $('content').replaceChildren(note(data.reason || "There is no viewer for this kind of file. Download it to open it."));
+}
+
+// Text in parts: `next` is where the next one starts
+async function textParts(data, token, render) {
+    let text = data.text, next = data.next;
+    const box = el('div');
+    const more = el('button', { type: 'button' });
+    const draw = () => {
+        box.replaceChildren(render(text));
+        more.hidden = next === null;
+        more.textContent = `Show more (${human(data.size - next)} left)`;
+    };
+    more.onclick = async () => {
+        more.disabled = true;
+        try {
+            const part = await call(`/warehouse/view?${new URLSearchParams({ path: data.path, store: data.store, offset: next })}`);
+            if (token !== viewToken) return;
+            text += part.text;
+            next = part.next;
+            draw();
+        } catch (e) {
+            say(`The rest could not be loaded: ${e.message}`);
+        } finally {
+            more.disabled = false;
+        }
+    };
+    draw();
+    return [box, more];
+}
+
+async function showText(data, token) {
+    const pre = t => el('pre', { className: 'text', textContent: t || '(empty file)' });
+    const [box, more] = await textParts(data, token, pre);
+    if (/\.html?$/i.test(data.name) && data.next === null) {
+        $('content').replaceChildren(...switcher(['Text', 'Formatted'], [() => box, () => el('div', {},
+            note('Nothing on the page runs, and nothing is loaded from the internet.'), frameOf(data.text, data.name))]), more);
+    } else {
+        $('content').replaceChildren(box, more);
+    }
+}
+
+async function showMarkdown(data, token) {
+    const [box, more] = await textParts(data, token, t => {
+        const doc = el('div', { className: 'doc' });
+        doc.innerHTML = markdown(t);  // markdown() escapes everything it is given first
+        return doc;
+    });
+    $('content').replaceChildren(...switcher(['Formatted', 'Text'], [() => box, () => el('pre', { className: 'text', textContent: data.text })]), more);
+}
+
+async function showTable(data, token) {
+    const separator = /\.tsv$/i.test(data.name) ? '\t' : ',';
+    const [box, more] = await textParts(data, token, t => {
+        const rows = parseCsv(t, separator);
+        return el('div', {}, rows.length > 2000 ? note(`The first 2,000 of ${rows.length.toLocaleString()} rows are shown.`) : '',
+                  tableOf(rows.slice(0, 2000)));
+    });
+    $('content').replaceChildren(box, more);
+}
+
+const SHOW = { image: showMedia, video: showMedia, audio: showMedia, pdf: showPdf, mail: showMail, document: showDocument,
+               archive: showArchive, text: showText, other: showText, markdown: showMarkdown, table: showTable, binary: showOther };
+
+function parseCsv(text, sep) {
+    const rows = [];
+    let row = [], field = '', quoted = false;
+    for (let i = 0; i < text.length; i++) {
+        const c = text[i];
+        if (quoted) {
+            if (c === '"' && text[i + 1] === '"') { field += '"'; i++; }
+            else if (c === '"') quoted = false;
+            else field += c;
+        } else if (c === '"' && field === '') quoted = true;
+        else if (c === sep) { row.push(field); field = ''; }
+        else if (c === '\n' || c === '\r') {
+            if (c === '\r' && text[i + 1] === '\n') i++;
+            row.push(field); rows.push(row); row = []; field = '';
+        } else field += c;
+    }
+    if (field !== '' || row.length) { row.push(field); rows.push(row); }
+    return rows;
+}
+
+// A small Markdown reader. Everything is escaped first, and links only go to http, https and mailto.
+function markdown(source) {
+    const lines = source.replace(/\r\n?/g, '\n').split('\n');
+    const out = [];
+    const link = (url, text) => /^(https?:|mailto:)/i.test(url.replace(/&amp;/g, '&'))
+        ? `<a href="${url}" target="_blank" rel="noopener noreferrer">${text}</a>` : text;
+    const inline = raw => {
+        const codes = [];
+        let s = escapeHtml(raw).replace(/`([^`]+)`/g, (_, c) => `\u0000${codes.push(c) - 1}\u0000`);
+        s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)[^)]*\)/g, (_, alt, url) => link(url, `🖼️ ${alt || 'picture'}`));
+        s = s.replace(/\[([^\]]+)\]\(([^)\s]+)[^)]*\)/g, (_, text, url) => link(url, text));
+        s = s.replace(/(^|[\s(])(https?:\/\/[^\s<]+[^\s<.,;:!?)])/g, (_, before, url) => before + link(url, url));
+        s = s.replace(/\*\*(.+?)\*\*|__(.+?)__/g, (_, a, b) => `<strong>${a ?? b}</strong>`);
+        s = s.replace(/(^|[^\w*])\*(?!\s)([^*]+?)\*(?!\w)/g, '$1<em>$2</em>').replace(/(^|[^\w])_(?!\s)([^_]+?)_(?!\w)/g, '$1<em>$2</em>');
+        s = s.replace(/~~(.+?)~~/g, '<del>$1</del>');
+        return s.replace(/\u0000(\d+)\u0000/g, (_, n) => `<code>${codes[n]}</code>`);
+    };
+    const cells = line => line.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+    const isList = line => /^\s*([-*+]|\d+[.)])\s+/.test(line);
+    const startsBlock = line => /^(#{1,6}\s|```|~~~|>|\s*([-*_])(\s*\2){2,}\s*$)/.test(line) || isList(line);
+    let i = 0;
+    while (i < lines.length) {
+        const line = lines[i];
+        let m;
+        if (!line.trim()) { i++; continue; }
+        if ((m = line.match(/^(```|~~~)/))) {
+            const body = [];
+            for (i++; i < lines.length && !lines[i].startsWith(m[1]); i++) body.push(lines[i]);
+            i++;
+            out.push(`<pre><code>${escapeHtml(body.join('\n'))}</code></pre>`);
+        } else if ((m = line.match(/^(#{1,6})\s+(.*?)\s*#*\s*$/))) {
+            const level = Math.min(m[1].length, 4);
+            out.push(`<h${level}>${inline(m[2])}</h${level}>`);
+            i++;
+        } else if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) {
+            out.push('<hr>');
+            i++;
+        } else if (line.startsWith('>')) {
+            const quote = [];
+            for (; i < lines.length && lines[i].startsWith('>'); i++) quote.push(lines[i].replace(/^>\s?/, ''));
+            out.push(`<blockquote>${markdown(quote.join('\n'))}</blockquote>`);
+        } else if (isList(line)) {
+            const ordered = /^\s*\d/.test(line);
+            const items = [];
+            for (; i < lines.length && (isList(lines[i]) || (/^\s+\S/.test(lines[i]) && items.length)); i++) {
+                if (isList(lines[i])) items.push(lines[i].replace(/^\s*([-*+]|\d+[.)])\s+/, ''));
+                else items[items.length - 1] += ' ' + lines[i].trim();
+            }
+            const li = items.map(t => `<li>${inline(t.replace(/^\[ \]\s/, '☐ ').replace(/^\[[xX]\]\s/, '☑ '))}</li>`).join('');
+            out.push(ordered ? `<ol>${li}</ol>` : `<ul>${li}</ul>`);
+        } else if (line.includes('|') && /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(lines[i + 1] || '')) {
+            const head = cells(line);
+            const rows = [];
+            for (i += 2; i < lines.length && lines[i].includes('|') && lines[i].trim(); i++) rows.push(cells(lines[i]));
+            out.push(`<div class="table-wrap"><table><thead><tr>${head.map(c => `<th>${inline(c)}</th>`).join('')}</tr></thead><tbody>` +
+                rows.map(r => `<tr>${head.map((_, j) => `<td>${inline(r[j] || '')}</td>`).join('')}</tr>`).join('') + '</tbody></table></div>');
+        } else {
+            const para = [];
+            for (; i < lines.length && lines[i].trim() && !(para.length && startsBlock(lines[i])); i++) para.push(lines[i]);
+            out.push(`<p>${para.map((l, j) => inline(l.trim()) + (j < para.length - 1 && / {2}$/.test(l) ? '<br>' : '')).join(' ')}</p>`);
+        }
+    }
+    return out.join('\n');
+}
+
+// ------------------------------------------------------------------ connecting
+function showSetup(problem) {
+    $('layout').hidden = $('footer').hidden = true;
+    $('setup').hidden = false;
+    say(key && problem ? `The server did not accept the key: ${problem}` : '');
+}
+
+$('setup').onsubmit = e => {
+    e.preventDefault();
+    key = $('key').value.trim();
+    $('key').value = '';
+    localStorage.setItem('warehouseKey', key);
+    start();
+};
+
+$('forget').onclick = e => {
+    e.preventDefault();
+    if (!confirm('Remove the key from this device? You can also revoke it in the console.')) return;
+    localStorage.removeItem('warehouseKey');
+    key = '';
+    location.reload();
+};
+
+async function start() {
+    const file = readAddress();
+    try {
+        await loadProjects();
+    } catch (e) {
+        if (e.status === 401 || e.status === 403) return showSetup(e.message);
+        return say(`The server can't be reached: ${e.message}`);
+    }
+    say('');
+    $('setup').hidden = true;
+    $('layout').hidden = $('footer').hidden = false;
+    $('forget').hidden = !key;
+    document.documentElement.style.setProperty('--top', `${$('top').offsetHeight}px`);
+    showChoices();
+    await browse(false);
+    if (file) openFile(file, false);
+}
+
+// The Android app gives the key in the address. It must not stay there.
+const address = new URLSearchParams(location.hash.slice(1));
+if (address.get('key')) {
+    key = address.get('key');
+    localStorage.setItem('warehouseKey', key);
+    address.delete('key');
+    const rest = address.toString();
+    history.replaceState(null, '', rest ? `/viewer#${rest}` : '/viewer');
+}
+new ResizeObserver(() => document.documentElement.style.setProperty('--top', `${$('top').offsetHeight}px`)).observe($('top'));
+start();
+</script>
+</body>
+</html>

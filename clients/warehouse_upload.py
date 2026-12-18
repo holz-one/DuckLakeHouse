@@ -3,8 +3,10 @@
 Uploads files and folders to a DuckLakeHouse Warehouse. Works on Linux, and in Termux on Android.
 
     warehouse-upload setup                       asks for the server's address and an API key
-    warehouse-upload film.mkv photos/            into default/uploads
-    warehouse-upload --to default/films film.mkv
+    warehouse-upload film.mkv photos/            into the Personal project
+    warehouse-upload --project Films film.mkv    into a project, which is made if it is new
+    warehouse-upload --project Films --to 2026 film.mkv     into a folder of the project
+    warehouse-upload --path default/films film.mkv          into any folder of the Warehouse
 
 Files of any size work. Files that are already there are skipped, and an upload that was cut off goes on
 where it stopped: just run the same command again. Needs only Python 3.8 or newer.
@@ -204,11 +206,24 @@ def setup():
     print(f"Connected. The settings are in {CONFIG}")
 
 
+def project_folder(uploader, name):
+    """The folder of a project, by its name or id. Asking for one that isn't there makes it."""
+    answer = uploader.call("/warehouse/projects", {"name": name})
+    project = answer["project"]
+    if answer.get("created"):
+        uploader.show(f"Made the project {project['name']}", "\n")
+    if not project.get("folder"):
+        raise Failed(f"Files can't be uploaded to the project {project['name']}. Use --path for a folder of your own.")
+    return project["folder"]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="warehouse-upload", description="Uploads files and folders to a DuckLakeHouse Warehouse.",
                                      epilog="First run: warehouse-upload setup")
     parser.add_argument("files", nargs="+", metavar="FILE", help="files and folders, or 'setup'")
-    parser.add_argument("--to", default="default/uploads", metavar="FOLDER", help="folder in the Warehouse (default: %(default)s)")
+    parser.add_argument("--project", default="Personal", help="project, by its name; a new one is made (default: %(default)s)")
+    parser.add_argument("--to", default="", metavar="FOLDER", help="folder in the project")
+    parser.add_argument("--path", metavar="FOLDER", help="any folder in the Warehouse instead, such as default/films")
     parser.add_argument("--store", help="Warehouse store (default: the server chooses)")
     parser.add_argument("--if-exists", choices=["skip", "replace", "rename"], default="skip",
                         help="for a file with the same name but another size or time (default: skip)")
@@ -229,7 +244,13 @@ def main(argv=None):
         if not server:
             raise Failed("Run this first: warehouse-upload setup")
         uploader = Uploader(check_server(server), key, args.store, args.if_exists, args.verify, args.quiet)
-        files = find_files(args.files, args.to.strip("/"))
+        if args.path:
+            folder = args.path.strip("/")
+        else:
+            folder = project_folder(uploader, args.project)
+            inside = "/".join(p for p in args.to.split("/") if p.strip())
+            folder = f"{folder}/{inside}" if inside else folder
+        files = find_files(args.files, folder)
     except (Failed, EOFError) as e:
         print(e or "Stopped", file=sys.stderr)
         return 1
