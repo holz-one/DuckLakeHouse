@@ -46,6 +46,7 @@ from DuckLake import (
     NO_LAKE,
     DuckLakeEngine,
     StoreError,
+    _sanitize_ident as sanitize_ident,
     close_pg_pool,
     create_store_dir,
     get_pg_connection,
@@ -66,6 +67,7 @@ import ownership
 import server_config
 import totp_qr
 import uploads
+import viewer
 from server_config import BASE_DIR, SESSION_COOKIE, ip_in_cidrs, load_dotenv_file, load_server_config, presented_api_key
 
 # ==============================================================================
@@ -424,6 +426,7 @@ WAREHOUSE_ENDPOINTS = {
     "get_status", "warehouse_categories_list", "warehouse_files_list", "warehouse_file_resource", "warehouse_link",
     "warehouse_upload", "warehouse_write", "project_file_endpoint", "project_files_archive",
     "upload_start", "upload_finish", "upload_cancel",
+    "warehouse_projects", "warehouse_browse", "warehouse_view",
 }
 
 # Open even when API keys are required: the sign-in page, and certificate endpoints that
@@ -435,6 +438,7 @@ PUBLIC_ENDPOINTS = {
     "lake_catalog_copy", "lake_file",  # check the key that helpers get with a query
     "upload_part",  # checks the signature in its address
     "upload_page", "upload_manifest", "upload_worker", "upload_shared", "download_upload_client", "download_android_app",
+    "viewer_page",  # only the page: what it shows needs a key or a session
 }
 
 
@@ -1849,6 +1853,121 @@ def download_android_app():
         return jsonify({"status": "error", "error": "The Android app has not been built for this server. See clients/android/README.md."}), 404
     return send_file(apk, mimetype="application/vnd.android.package-archive", as_attachment=True,
                      download_name="warehouse-upload.apk", max_age=0)
+
+# ------------------------------------------------------------------------------
+# The Warehouse viewer: projects, folders, and what is in files
+# ------------------------------------------------------------------------------
+@app.route("/viewer", methods=["GET"])
+def viewer_page():
+    """Browse a project's files, and look at mail, documents, pictures and the rest. See VIEWER.md."""
+    nonce = secrets.token_urlsafe(18)
+    files = file_server_url()
+    origin = "{0.scheme}://{0.netloc}".format(urlsplit(files)) if files else ""
+    response = app.make_response(render_template("viewer.html", nonce=nonce))
+    # Mail is shown in a frame that inherits this, so that it can't load anything from elsewhere either
+    response.headers["Content-Security-Policy"] = (
+        f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; connect-src 'self'; "
+        f"img-src 'self' data: blob: {origin}; media-src blob: {origin}; frame-src blob: {origin}; "
+        "manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    ).replace("  ", " ")
+    response.headers["Cache-Control"] = "no-cache"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+class CatalogueDown(Exception):
+    pass
+
+@app.errorhandler(CatalogueDown)
+def catalogue_down(error):
+    return jsonify({"status": "error", "error": "The list of Warehouse files in PostgreSQL can't be read now. Is PostgreSQL running?"}), 503
+
+def catalogue(read, *args, **kwargs):
+    """Reads the Warehouse's list of files in PostgreSQL."""
+    try:
+        return read(*args, **kwargs)
+    except StoreError:
+        raise
+    except Exception as e:
+        logger.error(f"Reading the Warehouse catalogue failed: {e}")
+        raise CatalogueDown() from e
+
+@app.route("/warehouse/projects", methods=["GET", "POST"])
+def warehouse_projects():
+    """
+    The projects and where their new files go (`folder`). POST {"name": "Holiday 2026"} makes a project, or
+    gives the one of that name. Personal is always there, for files that belong to no project.
+    """
+    projects = catalogue(ducklake_engine.warehouse_projects)
+    if request.method == "GET":
+        return jsonify({"status": "success", "projects": projects})
+    name = (request.get_json(silent=True) or {}).get("name")
+    if not isinstance(name, str) or not 0 < len(name.strip()) <= 64 or any(ord(c) < 32 or ord(c) == 127 for c in name):
+        return jsonify({"status": "error", "error": "Give the project a name of at most 64 characters"}), 400
+    name = name.strip()
+    project_id = sanitize_ident(name, "p")
+    if project_id in ("default", "main"):
+        return jsonify({"status": "error", "error": f"'{name}' is taken by the server. Choose another name."}), 400
+    known = next((p for p in projects if p["project_id"] == project_id), None)
+    if known:
+        return jsonify({"status": "success", "created": False, "project": known})
+    result = ducklake_engine.create_project(project_id, name)
+    if result.get("status") != "success":
+        return jsonify(result), 400
+    logger.info(f"Project '{project_id}' made from the viewer or an upload client, from {get_client_ip()}")
+    project = next((p for p in catalogue(ducklake_engine.warehouse_projects) if p["project_id"] == project_id), None)
+    return jsonify({"status": "success", "created": True, "project": project}), 201
+
+def _number(name: str, default: int = 0) -> int:
+    value = request.args.get(name, "")
+    if not value:
+        return default
+    if not value.isascii() or not value.isdigit():
+        raise StoreError(f"'{name}' must be a number")
+    return int(value)
+
+@app.route("/warehouse/browse", methods=["GET"])
+def warehouse_browse():
+    """
+    A folder of a project: ?project=personal&path=default/personal/photos. With ?q= (part of a name or path)
+    or ?kind= (mail, pdf, image, video, audio, document or text) the matching files anywhere below it.
+    """
+    args = request.args
+    kind = args.get("kind", "").strip()
+    if kind and kind not in viewer.FILTERS:
+        return jsonify({"status": "error", "error": f"'kind' must be one of {', '.join(viewer.FILTERS)}"}), 400
+    result = catalogue(
+        ducklake_engine.browse_warehouse, args.get("project") or "personal", args.get("path", ""), args.get("q", "").strip(),
+        viewer.FILTERS.get(kind), limit=200, offset=_number("offset"),
+    )
+    for f in result["files"]:
+        f["kind"] = viewer.kind_of(f["name"])
+        file_path = f.pop("file_path")
+        if f["kind"] == "mail" and file_path:
+            f["title"] = viewer.mail_title(Path(file_path))
+    response = jsonify({"status": "success", **result})
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+@app.route("/warehouse/view", methods=["GET"])
+def warehouse_view():
+    """
+    What the viewer shows of a file: ?path=...&store=... Text comes in parts: ?offset= is where the next one
+    starts. Pictures, audio, video and PDFs only get their kind: ask POST /warehouse/links for an address.
+    """
+    path, store = request.args.get("path", ""), request.args.get("store") or None
+    file = ducklake_engine.viewer_file(path, store)
+    if not file:
+        return jsonify({"status": "error", "error": ducklake_engine.not_found(path, store)}), 404
+    offset = _number("offset")
+    try:
+        shown = viewer.view(file, offset)
+    except Exception as e:
+        logger.warning(f"The viewer could not read {file}: {e}")
+        shown = {"kind": "binary", "size": file.stat().st_size, "reason": "This file could not be read."}
+    store_id, rel = _store_path(file)
+    response = jsonify({"status": "success", "store": store_id, "path": rel, "name": file.name, **shown})
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 @app.route("/warehouse/categories", methods=["GET"])
 def warehouse_categories_list():

@@ -185,7 +185,7 @@ def test_linux_command(lake, command, tmp_path, monkeypatch, capsys):
 
         monkeypatch.setattr(command, "request", unsteady)
         monkeypatch.setattr(command.time, "sleep", lambda s: None)
-        args = ["--to", "default/box", "--verify", str(folder)]
+        args = ["--path", "default/box", "--verify", str(folder)]
         assert command.main(args) == 0
         assert calls.count("PATCH") == 3  # nothing was sent twice
         assert (lake.root / "default/box/Füße/sub/ق.bin").read_bytes() == DATA

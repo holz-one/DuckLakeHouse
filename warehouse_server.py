@@ -172,9 +172,10 @@ def warehouse_file(filename):
         return _deny(f"File '{filename}' not found.{hint}", 503 if wanted and offline else 404)
 
     kind = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-    # Anything else could carry scripts that would run with this server's address
+    # Anything else could carry scripts that would run with this server's address. PDFs are shown by the
+    # browser's own viewer, whose scripts can't reach the page; this address has no sign-in cookie anyway.
     playable = kind.startswith(("audio/", "video/", "image/")) and "svg" not in kind and "xml" not in kind
-    inline = playable and request.args.get("download") not in ("1", "true")
+    inline = (playable or kind == "application/pdf") and request.args.get("download") not in ("1", "true")
     return send_file(path.resolve(), mimetype=kind, as_attachment=not inline, download_name=path.name, conditional=True, max_age=0)
 
 
