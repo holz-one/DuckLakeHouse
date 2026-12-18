@@ -16,7 +16,7 @@ import threading
 from pathlib import Path
 
 import yaml
-from flask import Flask, jsonify, request, send_file
+from flask import Flask, jsonify, render_template_string, request, send_file
 
 import file_links
 import server_config
@@ -109,10 +109,38 @@ def add_headers(response):
     return response
 
 
+# For a browser that opens this server's address: it only serves files, and the console is elsewhere
+_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DuckLakeHouse Warehouse</title><link rel="icon" href="data:,">
+<style>
+ body { background: #0d1117; color: #c9d1d9; font: 16px/1.5 system-ui, sans-serif; max-width: 560px; margin: 8vh auto; padding: 0 16px; }
+ h1 { color: #f0f6fc; font-size: 1.4rem; } a.button { display: inline-block; margin: 12px 0; padding: 12px 18px; border-radius: 8px;
+ background: #238636; color: #fff; text-decoration: none; font-weight: 600; } ul { padding-left: 1.2em; } .off { color: #f85149; }
+ .note { color: #9da7b3; font-size: .9rem; } code { color: #e6edf3; }
+</style></head><body>
+<h1>📦 DuckLakeHouse Warehouse</h1>
+<p>This is the Warehouse file server. It sends files, plays audio and video, and takes uploads, for the console
+and for apps. It has no pages of its own.</p>
+{% if console %}<a class="button" href="{{ console }}/#warehouse">Browse the Warehouse in the console</a>
+{% else %}<p class="note">To link to the console here, set <code>server.console_url</code> in <code>server.yaml</code>,
+such as <code>https://ducklake.lab.example.com</code>.</p>{% endif %}
+<p>Stores:</p><ul>{% for id, online in stores.items() %}<li>{{ id }}{% if not online %} <span class="off">offline</span>{% endif %}</li>{% endfor %}</ul>
+</body></html>"""
+
+
 @app.route("/", methods=["GET"])
 def health():
-    _, stores = settings()
-    return jsonify({"service": "DuckLakeHouse Warehouse", "status": "online", "stores": {s["id"]: store_online(s) for s in stores}})
+    config, stores = settings()
+    status = {s["id"]: store_online(s) for s in stores}
+    if request.accept_mimetypes.best_match(["application/json", "text/html"]) == "text/html":
+        console = str(config["server"].get("console_url") or "").rstrip("/")
+        response = app.make_response(render_template_string(_PAGE, stores=status,
+                                                            console=console if console.startswith(("https://", "http://")) else ""))
+        response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    return jsonify({"service": "DuckLakeHouse Warehouse", "status": "online", "stores": status})
 
 
 uploads.add_routes(app, settings)

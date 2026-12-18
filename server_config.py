@@ -53,6 +53,8 @@ def load_server_config(filepath: Optional[Path] = None) -> Dict[str, Any]:
             # one than this server's name with that port, such as https://warehouse.lab.example.com
             "warehouse_port": 5001,
             "warehouse_url": "",
+            # The console's address, for the link on the file server's page, such as https://ducklake.lab.example.com
+            "console_url": "",
             "debug": False,
             "cors_enabled": True,
             # Browser origins allowed to call the API cross-site. Empty = same-origin only.

@@ -4527,6 +4527,9 @@ ducklake.${base} {
             fetchAiModels();
             fetchAiChatStatus();
             if (hasLake) runQuery();
+            // Links such as /#warehouse open that tab
+            const tab = document.getElementById(location.hash.slice(1) + '-tab');
+            if (tab?.classList.contains('tab-content')) switchTab(tab.id);
         };
     </script>
 </body>

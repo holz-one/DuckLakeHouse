@@ -167,3 +167,16 @@ def test_file_server_is_noticed(load_app):  # noqa: F811
         assert app.file_server_online()
     app._file_server_seen["at"] = time.monotonic() - 11
     assert not app.file_server_online()
+
+
+def test_browsers_get_a_page(lake, monkeypatch):
+    assert lake.files.get("/").get_json()["status"] == "online"  # scripts and health checks
+    html = {"Accept": "text/html,application/xhtml+xml,*/*;q=0.8"}
+    r = lake.files.get("/", headers=html)
+    assert r.mimetype == "text/html" and "server.console_url" in r.text and "frame-ancestors 'none'" in r.headers["Content-Security-Policy"]
+    import warehouse_server
+    config, stores = warehouse_server.settings()
+    monkeypatch.setitem(config["server"], "console_url", "https://ducklake.lab.example.com/")
+    assert 'href="https://ducklake.lab.example.com/#warehouse"' in lake.files.get("/", headers=html).text
+    monkeypatch.setitem(config["server"], "console_url", "javascript:alert(1)")
+    assert "javascript:" not in lake.files.get("/", headers=html).text
