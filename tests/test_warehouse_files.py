@@ -110,6 +110,10 @@ def test_project_owns_a_top_level_folder(load_app):  # noqa: F811
     app.ducklake_engine.scan_and_sync()
     assert "raw_own" in app.ducklake_engine._raw_views and "raw_sheet" not in app.ducklake_engine._raw_views
 
+    # The projects page shows that folder, and the usual one for other projects
+    assert app.ducklake_engine.create_project("maildata")["warehouse_dir"] == str(root / "MailBoxData")
+    assert app.ducklake_engine.create_project("other")["warehouse_dir"] == str(root / "default/other")
+
     # Not through another project, and not out of the folder
     assert http.put(f"/projects/other/files/{name}", data=b"x").status_code == 400
     assert http.get(f"/projects/other/files/{name}").status_code == 404
