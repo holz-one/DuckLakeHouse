@@ -1376,9 +1376,12 @@ class DuckLakeEngine:
 
     def _shown_project_dir(self, project_id: str) -> str:
         """Where the project's files are, for people to read: its own top-level folders if it has any."""
-        store = self._stores(None, project_id)[0]
-        owned = sorted(folder for folder, owner in project_folders().items() if owner == project_id)
-        return ", ".join(str(store_root(store) / f) for f in owned) or str(self._project_dir(store, project_id))
+        stores = self._stores(None, project_id)
+        shown: List[Path] = []
+        for folder in sorted(f for f, owner in project_folders().items() if owner == project_id):
+            places = [store_root(w) / folder for w in stores]
+            shown += [p for p in places if p.is_dir()] or places[:1]  # the folder can be in any store
+        return ", ".join(map(str, shown)) or str(self._project_dir(stores[0], project_id))
 
     @staticmethod
     def _owned_folder_file(store: Dict[str, Any], project_id: str, filename: str) -> Optional[Path]:

@@ -57,6 +57,21 @@ def test_default_store_and_project_store(server):
     assert server.http.put("/projects/tvshows/files/b.txt?store=default", data=b"x").get_json()["store"] == "default"
 
 
+def test_a_projects_folder_is_shown_in_the_store_that_has_it(server):
+    engine, roots = server.ducklake_engine, server.roots
+    engine.config["storage"]["project_folders"] = {"library": ["Books"]}
+
+    def shown():
+        return engine.create_project("library")["warehouse_dir"]
+
+    assert shown() == str(roots["default"] / "Books")  # nowhere yet: where new files go
+    (roots["usb"] / "Books").mkdir(parents=True)
+    assert shown() == str(roots["usb"] / "Books")
+    (roots["default"] / "Books").mkdir()
+    assert shown() == f"{roots['default'] / 'Books'}, {roots['usb'] / 'Books'}"
+    assert engine.create_project("other")["warehouse_dir"] == str(roots["default"] / "default/other")
+
+
 def test_every_upload_route_takes_a_store(server):
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
