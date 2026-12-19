@@ -269,7 +269,7 @@ $('forget').onclick = () => {
     key = '';
     showSetup();
 };
-// Where files go: the project's folder, such as default/personal, and a folder in it
+// Where files go: the project's folder, such as personal, and a folder in it
 let projectFolders = {};
 
 function cleanFolder(text) {
@@ -277,7 +277,7 @@ function cleanFolder(text) {
 }
 
 function destination() {
-    const base = projectFolders[$('project').value] || localStorage.getItem('uploadProjectFolder') || 'default/personal';
+    const base = projectFolders[$('project').value] || localStorage.getItem('uploadProjectFolder') || 'personal';
     const inside = cleanFolder($('folder').value);
     return inside ? `${base}/${inside}` : base;
 }

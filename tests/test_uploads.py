@@ -30,7 +30,7 @@ def lake(load_app, monkeypatch):  # noqa: F811
 
 
 def start(app, code=200, **body):
-    r = app.app.test_client().post("/warehouse/uploads", json={"path": "default/photos/ق #1.jpg", "size": len(DATA), **body})
+    r = app.app.test_client().post("/warehouse/uploads", json={"path": "photos/ق #1.jpg", "size": len(DATA), **body})
     assert r.status_code == code, r.get_json()
     return r.get_json()
 
@@ -56,14 +56,14 @@ def test_upload_goes_on_after_an_interruption(lake):
     assert send(lake.app.test_client(), again, 100_000, DATA[100_000:]).status_code == 200  # the lake server can do it too
     r = finish(lake, again, sha256=hashlib.sha256(DATA).hexdigest())
     assert r.status_code == 201, r.get_json()
-    file = lake.root / "default/photos/ق #1.jpg"
+    file = lake.root / "photos/ق #1.jpg"
     assert file.read_bytes() == DATA and file.stat().st_mtime == 1_700_000_000.5
     assert list((lake.root / ".uploads").iterdir()) == []
     assert finish(lake, again).status_code == 404
 
 
 def test_files_that_exist(lake):
-    file = lake.root / "default/photos/ق #1.jpg"
+    file = lake.root / "photos/ق #1.jpg"
     file.parent.mkdir(parents=True)
     file.write_bytes(DATA)
     os.utime(file, (1000, 1000))
@@ -72,7 +72,7 @@ def test_files_that_exist(lake):
         assert (job["state"], job["same"]) == ("exists", True)
     assert start(lake, modified=2000)["same"] is False
     job = start(lake, size=3, if_exists="rename")
-    assert job["path"] == "default/photos/ق #1 (2).jpg"
+    assert job["path"] == "photos/ق #1 (2).jpg"
     assert send(lake.files, job, 0, b"new").status_code == 200 and finish(lake, job).status_code == 201
     assert file.read_bytes() == DATA
 
@@ -80,10 +80,10 @@ def test_files_that_exist(lake):
     send(lake.files, job, 0, b"abc")
     assert finish(lake, job).status_code == 201 and file.read_bytes() == b"abc"
 
-    job = start(lake, path="default/a.txt", size=1)
+    job = start(lake, path="a.txt", size=1)
     send(lake.files, job, 0, b"1")
-    (lake.root / "default/a.txt").write_text("someone else")
-    assert finish(lake, job).status_code == 409 and (lake.root / "default/a.txt").read_text() == "someone else"
+    (lake.root / "a.txt").write_text("someone else")
+    assert finish(lake, job).status_code == 409 and (lake.root / "a.txt").read_text() == "someone else"
 
 
 def test_damage_empty_files_and_cancel(lake):
@@ -93,8 +93,8 @@ def test_damage_empty_files_and_cancel(lake):
     assert start(lake)["offset"] == 0  # begins anew
     assert lake.app.test_client().delete(f"/warehouse/uploads/{job['id']}?store=default").status_code == 200
     assert lake.files.get(job["url"]).status_code == 404
-    job = start(lake, path="default/empty", size=0)
-    assert finish(lake, job).status_code == 201 and (lake.root / "default/empty").read_bytes() == b""
+    job = start(lake, path="empty", size=0)
+    assert finish(lake, job).status_code == 201 and (lake.root / "empty").read_bytes() == b""
 
 
 @pytest.mark.parametrize("path", ["", "..", "../x", "a/../x", "a//b", ".env", "a/.uploads/x", "a\\b", "a\nb", "a/ b", "x" * 300, None, 5])
@@ -123,7 +123,7 @@ def test_access(lake):
     assert c.post("/warehouse/uploads", json={}).status_code == 401
     keys = {name: {"Authorization": "Bearer " + lake.auth_store().create_api_key(name, **options)}
             for name, options in {"phone": {"warehouse_only": True}, "reader": {"read_only": True}}.items()}
-    body = {"path": "default/a", "size": 1}
+    body = {"path": "a", "size": 1}
     assert c.post("/warehouse/uploads", json=body, headers=keys["reader"]).status_code == 403
     assert c.post("/warehouse/uploads", json=body, headers=keys["phone"]).status_code == 200
     assert c.get("/warehouse/sources", headers=keys["phone"]).status_code == 200
@@ -185,16 +185,16 @@ def test_linux_command(lake, command, tmp_path, monkeypatch, capsys):
 
         monkeypatch.setattr(command, "request", unsteady)
         monkeypatch.setattr(command.time, "sleep", lambda s: None)
-        args = ["--path", "default/box", "--verify", str(folder)]
+        args = ["--path", "box", "--verify", str(folder)]
         assert command.main(args) == 0
         assert calls.count("PATCH") == 3  # nothing was sent twice
-        assert (lake.root / "default/box/Füße/sub/ق.bin").read_bytes() == DATA
-        assert not (lake.root / "default/box/Füße/.hidden").exists()
+        assert (lake.root / "box/Füße/sub/ق.bin").read_bytes() == DATA
+        assert not (lake.root / "box/Füße/.hidden").exists()
         assert command.main(args) == 0 and "0 uploaded, 2 already there" in capsys.readouterr().err
         (folder / "sub" / "ق.bin").write_bytes(b"other")
         assert command.main(args) == 1 and "another file" in capsys.readouterr().err
         assert command.main([*args, "--if-exists", "rename"]) == 0
-        assert (lake.root / "default/box/Füße/sub/ق (2).bin").read_bytes() == b"other"
+        assert (lake.root / "box/Füße/sub/ق (2).bin").read_bytes() == b"other"
     finally:
         http.shutdown()
         http.server_close()
@@ -215,7 +215,7 @@ def test_old_parts_are_removed(lake):
     old = time.time() - 8 * 86400
     for f in (lake.root / ".uploads").iterdir():
         os.utime(f, (old, old))
-    start(lake, path="default/other.txt")
+    start(lake, path="other.txt")
     assert lake.files.get(job["url"]).status_code == 404
 
 

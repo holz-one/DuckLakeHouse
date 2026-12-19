@@ -17,8 +17,8 @@ def server(load_app, tmp_path, monkeypatch):  # noqa: F811
     engine = app.ducklake_engine
     app.roots = {"default": Path(engine.warehouse_dir), "usb": tmp_path / "mnt/Warehouse", "old": tmp_path / "old"}
     app.roots["old"].mkdir()
-    (app.roots["old"] / "default/app").mkdir(parents=True)
-    (app.roots["old"] / "default/app/kept.txt").write_text("kept")
+    (app.roots["old"] / "app").mkdir(parents=True)
+    (app.roots["old"] / "app/kept.txt").write_text("kept")
     app.mounted = True
     monkeypatch.setattr(DuckLake, "_on_system_drive", lambda path: not app.mounted)
     engine.config["storage"].update(
@@ -41,7 +41,7 @@ def where(server, rel):
 
 
 def test_choosing_a_store(server):
-    for url, rel in (("/warehouse/files/a/b.txt", "a/b.txt"), ("/projects/app/files/x/y.txt", "default/app/x/y.txt")):
+    for url, rel in (("/warehouse/files/a/b.txt", "a/b.txt"), ("/projects/app/files/x/y.txt", "app/x/y.txt")):
         r = server.http.put(f"{url}?store=usb", data=b"on usb")
         assert r.status_code in (200, 201) and r.get_json()["store"] == "usb", r.get_json()
         assert where(server, rel) == ["usb"]
@@ -57,19 +57,34 @@ def test_default_store_and_project_store(server):
     assert server.http.put("/projects/tvshows/files/b.txt?store=default", data=b"x").get_json()["store"] == "default"
 
 
+def test_uploads_by_path_go_to_the_projects_store(server):
+    for path in ("tvshows/s1/a.txt", "default/tvshows/s1/b.txt"):
+        r = server.http.post("/warehouse/uploads", json={"path": path, "size": 1}).get_json()
+        assert r["store"] == "usb", r
+    assert server.http.put("/warehouse/files/tvshows/c.txt", data=b"x").get_json()["store"] == "usb"
+    assert server.http.put("/warehouse/files/other/c.txt", data=b"x").get_json()["store"] == "default"
+    assert server.http.put("/warehouse/files/tvshows/d.txt?store=default", data=b"x").get_json()["store"] == "default"
+
+
 def test_a_projects_folder_is_shown_in_the_store_that_has_it(server):
     engine, roots = server.ducklake_engine, server.roots
     engine.config["storage"]["project_folders"] = {"library": ["Books"]}
 
     def shown():
-        return engine.create_project("library")["warehouse_dir"]
+        return engine._shown_project_dir("library")
 
     assert shown() == str(roots["default"] / "Books")  # nowhere yet: where new files go
     (roots["usb"] / "Books").mkdir(parents=True)
     assert shown() == str(roots["usb"] / "Books")
     (roots["default"] / "Books").mkdir()
     assert shown() == f"{roots['default'] / 'Books'}, {roots['usb'] / 'Books'}"
-    assert engine.create_project("other")["warehouse_dir"] == str(roots["default"] / "default/other")
+    assert engine.create_project("library")["warehouse_dir"] == shown()
+    assert not (roots["default"] / "library").exists()
+
+    (roots["usb"] / "films").mkdir()
+    assert engine.create_project("films")["warehouse_dir"] == str(roots["usb"] / "films")
+    assert not (roots["default"] / "films").exists()  # no empty second folder
+    assert engine.create_project("other")["warehouse_dir"] == str(roots["default"] / "other")
 
 
 def test_every_upload_route_takes_a_store(server):
@@ -106,13 +121,13 @@ def test_read_only_store(server):
     assert server.http.delete(url).status_code == 403
     assert server.http.put(url, data=b"x").status_code == 403  # rather than a second copy elsewhere
     assert server.http.put("/warehouse/files/new.txt?store=old", data=b"x").status_code == 403
-    assert where(server, "default/app/kept.txt") == ["old"]
-    assert (server.roots["old"] / "default/app/kept.txt").read_text() == "kept"
+    assert where(server, "app/kept.txt") == ["old"]
+    assert (server.roots["old"] / "app/kept.txt").read_text() == "kept"
 
 
 def test_unplugged_drive(server):
     server.http.put("/projects/tvshows/files/a.txt", data=b"x")
-    path = str(server.roots["usb"] / "default/tvshows/a.txt")
+    path = str(server.roots["usb"] / "tvshows/a.txt")
     shutil.rmtree(server.roots["usb"])
     server.roots["usb"].mkdir()  # the empty folder the drive was mounted on
     server.mounted = False
@@ -132,7 +147,7 @@ def test_unplugged_drive(server):
     engine = server.ducklake_engine
     stats = engine.scan_and_sync()
     assert any("usb" in e for e in stats["errors"])
-    rows = [(path, "usb"), ("/gone/b.txt", "default"), (str(server.roots["old"] / "default/app/kept.txt"), "removed_store")]
+    rows = [(path, "usb"), ("/gone/b.txt", "default"), (str(server.roots["old"] / "app/kept.txt"), "removed_store")]
     assert engine._gone_files(rows, set(), ["usb"]) == [rows[1][0], rows[2][0]]
 
 
@@ -155,19 +170,21 @@ def test_sources_and_sql(server):
     engine = server.ducklake_engine
     for view in ("raw_nums", "raw_usb_default_nums"):
         assert engine.execute_query(f"SELECT sum(a) FROM {view}")["rows"] == [[3]]
-    r = server.http.post("/ducklake/convert", json={"source_file": "default/app/nums.csv", "store": "usb"}).get_json()
+    r = server.http.post("/ducklake/convert", json={"source_file": "app/nums.csv", "store": "usb"}).get_json()
     assert (r["status"], r["project_id"], r["row_count"]) == ("success", "app", 2), r
 
 
 def test_purging_a_project_clears_its_folder_in_every_store(server):
     for store in ("default", "usb"):
         server.http.put(f"/projects/gone/files/a.txt?store={store}", data=b"x")
+    (server.roots["usb"] / "default/gone").mkdir(parents=True)
+    (server.roots["usb"] / "default/gone/old.txt").write_text("x")
     server.http.put("/projects/app/files/a.txt?store=usb", data=b"x")
     engine = server.ducklake_engine
     engine.config["postgres"] = {}
     engine.get_pg_connection = FakePostgres
     assert engine.delete_project("gone", purge_files=True)[1] == 200
-    assert where(server, "default/gone/a.txt") == [] and where(server, "default/app/a.txt") == ["usb"]
+    assert where(server, "gone/a.txt") == where(server, "default/gone/old.txt") == [] and where(server, "app/a.txt") == ["usb"]
 
     server.http.put("/projects/app/files/b.txt", data=b"x")
     FakePostgres.rows = [("old",)]  # the catalog says the project also has files in the read-only store
@@ -175,7 +192,7 @@ def test_purging_a_project_clears_its_folder_in_every_store(server):
         body, status = engine.delete_project("app", purge_files=True)
     finally:
         FakePostgres.rows = []
-    assert status == 409 and "old" in body["error"] and where(server, "default/app/b.txt") == ["default"]
+    assert status == 409 and "old" in body["error"] and where(server, "app/b.txt") == ["default"]
 
 
 class FakePostgres:

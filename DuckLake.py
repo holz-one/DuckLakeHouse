@@ -6,9 +6,10 @@ Implements strict DuckLake specification conformity using DuckDB's native
 `ducklake` extension attached to PostgreSQL metadata catalogs, alongside a
 multi-drive Bronze raw warehouse layer:
 
-  - Bronze Layer (/srv/Warehouse/<mount>/<project>/<files>):
-      Raw, unformatted source files across local and mounted/symlinked drives
-      (e.g., default/, cluster/, usb3/) tracked in PostgreSQL schema `warehouse`.
+  - Bronze Layer (/srv/Warehouse/<project>/<files>):
+      Raw, unformatted source files in one or more stores (drives), tracked in
+      PostgreSQL schema `warehouse`. A drive linked or mounted inside a store
+      (e.g., usb3/) holds <project>/<files> of its own.
   - Silver Layer (/srv/DuckLakeSilver, META_SCHEMA 'ducklake_silver'):
       Native DuckLake catalog storing immutable Parquet files, deletion vectors,
       snapshots, and inlined small-batch rows per project schema.
@@ -435,7 +436,7 @@ def resolve_safe_path(
 ) -> Optional[Path]:
     """
     Ensures target_relative remains strictly inside base_dir without '..' traversal.
-    When allow_mounted_symlinks=True (used for Bronze /srv/Warehouse/<mount>/<project>),
+    When allow_mounted_symlinks=True (used for Bronze /srv/Warehouse/<project>),
     symlinked drive directories (e.g. /srv/Warehouse/cluster or /srv/Warehouse/usb3) are
     permitted provided the lexical path and symlink node itself reside inside base_dir.
     """
@@ -558,6 +559,30 @@ def project_folders() -> Dict[str, str]:
     return owners
 
 
+def owned_folders(project_id: str) -> List[str]:
+    """The top-level folders that storage.project_folders gives to a project."""
+    pid = _sanitize_ident(project_id, "p")
+    return sorted(folder for folder, owner in project_folders().items() if owner == pid)
+
+
+def is_mount(root: Path, folder: str) -> bool:
+    """Whether a top-level folder of a store is a drive linked or mounted there, with folders of projects in it."""
+    path = os.path.join(root, folder)
+    return os.path.islink(path) or os.path.ismount(path)
+
+
+def place_in_store(root: Path, filename: str) -> Optional[Path]:
+    """
+    Where to write a path within a store. Projects used to be in default/<project>/ and clients may still
+    ask for that: such a file goes to <project>/, unless it is there already, which replaces it.
+    """
+    path = resolve_safe_path(root, filename)
+    if not path or path.is_file():
+        return path
+    parts = path.relative_to(os.path.abspath(root)).parts
+    return Path(os.path.abspath(root), *parts[1:]) if len(parts) >= 3 and parts[0] == "default" else path
+
+
 def raw_view_reader(rel_path: Path) -> Optional[str]:
     """
     The DuckDB function for a data file that gets an automatic raw_* view. Files in a project's own
@@ -567,29 +592,24 @@ def raw_view_reader(rel_path: Path) -> Optional[str]:
     return reader if reader and not (len(rel_path.parts) >= 2 and rel_path.parts[0] in project_folders()) else None
 
 
-def parse_warehouse_rel_path(rel_path: Path) -> Tuple[str, str, str]:
+def parse_warehouse_rel_path(rel_path: Path, root: Optional[Path] = None) -> Tuple[str, str, str]:
     """
-    Parses a Bronze warehouse relative path into (warehouse_mount, project_id, category):
+    Parses a path within a Bronze store into (warehouse_mount, project_id, category):
+      - app/a/file.csv             -> ('default', 'app', 'app')
       - Folder/a/file.csv          -> ('default', 'app', 'Folder/a') if storage.project_folders gives Folder to app
-      - default/app/file.csv       -> ('default', 'app', 'default/app')
-      - cluster/project/file.json  -> ('cluster', 'project', 'cluster/project')
-      - usb3/tvshows/ep.csv        -> ('usb3', 'tvshows', 'usb3/tvshows')
-      - app/file.csv (2 parts)     -> ('default', 'app', 'default/app')
-      - file.csv (1 part)          -> ('default', 'default', 'default/general')
+      - usb3/tvshows/ep.csv        -> ('usb3', 'tvshows', 'usb3/tvshows') if usb3 is a drive linked or mounted in root
+      - default/app/file.csv       -> ('default', 'app', 'default/app'), where projects used to be
+      - file.csv                   -> ('default', 'default', 'default/general')
     """
     parts = rel_path.parts
-    owner = project_folders().get(parts[0]) if len(parts) >= 2 else None
+    if len(parts) < 2:
+        return "default", "default", "default/general"
+    owner = project_folders().get(parts[0])
     if owner:
         return "default", owner, "/".join(parts[:2] if len(parts) >= 3 else parts[:1])
-    if len(parts) >= 3:
-        mount = _sanitize_ident(parts[0], "wh")
-        proj = _sanitize_ident(parts[1], "p")
-        category = f"{parts[0]}/{parts[1]}"
-        return mount, proj, category
-    if len(parts) == 2:
-        proj = _sanitize_ident(parts[0], "p")
-        return "default", proj, f"default/{parts[0]}"
-    return "default", "default", "default/general"
+    if len(parts) >= 3 and (parts[0] == "default" or (root and is_mount(root, parts[0]))):
+        return _sanitize_ident(parts[0], "wh"), _sanitize_ident(parts[1], "p"), f"{parts[0]}/{parts[1]}"
+    return "default", _sanitize_ident(parts[0], "p"), parts[0]
 
 
 def init_postgres_metadata(config: Optional[Dict[str, Any]] = None):
@@ -799,7 +819,7 @@ class DuckLakeEngine:
     Core Native DuckLake Medallion Engine.
     Uses DuckDB's official `ducklake` extension attached to isolated PostgreSQL
     META_SCHEMA catalogs (`ducklake_silver`, `ducklake_gold`) and scans multi-drive
-    Bronze `/srv/Warehouse/<mount>/<project>` storage.
+    Bronze `/srv/Warehouse/<project>` storage.
     """
 
     def __init__(self, config: Dict[str, Any]):
@@ -1216,8 +1236,10 @@ class DuckLakeEngine:
         return path
 
     def warehouse_write_path(self, filename: str, store: Optional[str] = None, project_id: Optional[str] = None) -> Optional[Path]:
-        """Where to write a file given its path within a store."""
-        return self._write_path(lambda w: resolve_safe_path(store_root(w), filename), store, project_id)
+        """Where to write a file given its path within a store. Without a store, its project's own store is used."""
+        if not project_id and filename:
+            project_id = parse_warehouse_rel_path(Path(filename.strip("/")))[1]
+        return self._write_path(lambda w: place_in_store(store_root(w), filename), store, project_id)
 
     def _walk_warehouse_root(self, wh_source: Dict[str, Any]) -> Iterator[Tuple[str, int]]:
         """(path, size) of every file in a Bronze store, including mounted and symlinked folders."""
@@ -1239,7 +1261,7 @@ class DuckLakeEngine:
         str(fpath).encode()  # PostgreSQL cannot store a name that isn't UTF-8; fail for this file only
         # Slicing, because Path.relative_to dominates a scan of many files
         rel = Path(str(fpath)[len(str(base_path)):].lstrip("/"))
-        mount, project_id, category = parse_warehouse_rel_path(rel)
+        mount, project_id, category = parse_warehouse_rel_path(rel, base_path)
         return (
             str(fpath), source_id, mount, project_id, fpath.name, str(rel), category,
             fpath.suffix.lower().lstrip(".")[:32] or "unknown", fpath.stat().st_size, schema_info,
@@ -1356,7 +1378,7 @@ class DuckLakeEngine:
             with self._scan_lock:
                 files = dict(self._raw_files)
                 for wh, path, reader in data_files:
-                    mount = parse_warehouse_rel_path(path.relative_to(store_root(wh)))[0]
+                    mount = parse_warehouse_rel_path(path.relative_to(store_root(wh)), store_root(wh))[0]
                     schema_info, data_file = self._data_file(wh, mount, str(path), reader)
                     entries.append(self._raw_file_entry(wh["id"], store_root(wh), path, schema_info))
                     files.pop(str(path), None)
@@ -1372,16 +1394,22 @@ class DuckLakeEngine:
                 self._set_raw_files({p: f for p, f in self._raw_files.items() if p != path})
 
     def _project_dir(self, store: Dict[str, Any], project_id: str, mount: str = "default") -> Path:
-        return store_root(store) / self.sanitize_table_name(mount) / self.sanitize_table_name(project_id)
+        if mount != "default":
+            return store_root(store) / self.sanitize_table_name(mount) / self.sanitize_table_name(project_id)
+        return store_root(store) / next(iter(owned_folders(project_id)), self.sanitize_table_name(project_id))
+
+    def _old_project_dir(self, store: Dict[str, Any], project_id: str) -> Path:
+        """Where projects used to be. Files that are still there are found."""
+        return store_root(store) / "default" / self.sanitize_table_name(project_id)
 
     def _shown_project_dir(self, project_id: str) -> str:
-        """Where the project's files are, for people to read: its own top-level folders if it has any."""
+        """Where the project's files are, for people to read: each of its folders, in the store that has it."""
         stores = self._stores(None, project_id)
         shown: List[Path] = []
-        for folder in sorted(f for f, owner in project_folders().items() if owner == project_id):
+        for folder in owned_folders(project_id) or [self.sanitize_table_name(project_id)]:
             places = [store_root(w) / folder for w in stores]
-            shown += [p for p in places if p.is_dir()] or places[:1]  # the folder can be in any store
-        return ", ".join(map(str, shown)) or str(self._project_dir(stores[0], project_id))
+            shown += [p for p in places if p.is_dir()] or places[:1]
+        return ", ".join(map(str, shown + [p for w in stores if (p := self._old_project_dir(w, project_id)).is_dir()]))
 
     @staticmethod
     def _owned_folder_file(store: Dict[str, Any], project_id: str, filename: str) -> Optional[Path]:
@@ -1397,25 +1425,32 @@ class DuckLakeEngine:
             path = self._owned_folder_file(store, project_id, filename)
         else:
             path = resolve_safe_path(self._project_dir(store, project_id, mount), filename, allow_mounted_symlinks=True)
+            old = resolve_safe_path(self._old_project_dir(store, project_id), filename) if mount == "default" else None
+            if path and not path.is_file() and old and old.is_file():
+                path = old  # replaced where it is
         if not path or len(os.fsencode(path.name)) > 240 or path.name.endswith((".tmp", ".part")):
             return None
         if any(part.startswith(".") for part in Path(filename).parts):
             return None
         return path
 
+    def _check_mount(self, mount: str, stores: List[Dict[str, Any]]):
+        if mount != "default" and not any(is_mount(store_root(w), self.sanitize_table_name(mount)) for w in stores):
+            raise StoreError(f"No drive is linked or mounted as '{mount}' in the Warehouse")
+
     def _project_write_path(self, project_id: str, filename: str, mount: str, store: Optional[str]) -> Optional[Path]:
+        self._check_mount(mount, self._stores(store, project_id))
         return self._write_path(lambda w: self._project_file_path(w, project_id, filename, mount), store, project_id)
 
     def find_project_file(
         self, project_id: str, filename: str, mount: str = "default", store: Optional[str] = None
     ) -> Optional[Path]:
-        """Finds a project's file, including in the folder used before projects moved under a mount."""
+        """Finds a project's file, including in the folder where projects used to be."""
         for wh in self._stores(store, project_id):
             if not store_online(wh):
                 continue
-            legacy_dir = store_root(wh) / self.sanitize_table_name(project_id)
             candidates = [self._owned_folder_file(wh, project_id, filename)]
-            for base in (self._project_dir(wh, project_id, mount), legacy_dir):
+            for base in (self._project_dir(wh, project_id, mount), self._project_dir(wh, project_id), self._old_project_dir(wh, project_id)):
                 candidates.append(resolve_safe_path(base, filename, allow_mounted_symlinks=True))
             for path in candidates:
                 if path and path.is_file():
@@ -1578,7 +1613,7 @@ class DuckLakeEngine:
                 # Where a file belongs depends only on its first two folders
                 key = tuple(rel.split("/", 2)[:-1])
                 if key not in places:
-                    places[key] = parse_warehouse_rel_path(Path(*key, "file"))
+                    places[key] = parse_warehouse_rel_path(Path(*key, "file"), store_root(wh))
                     discovered_mounts.add(f"{wh['id']}:{places[key][0]}")
                     discovered_projects.add(places[key][1])
                 found[path] = (wh["id"], size, *places[key])
@@ -1905,7 +1940,7 @@ class DuckLakeEngine:
         """Finds a file by its exact path in a store or, for a plain name, anywhere in the Warehouse."""
         stores = [w for w in self._stores(store) if store_online(w)]
         for wh in stores:
-            candidate = resolve_safe_path(store_root(wh), filename, allow_mounted_symlinks=True)
+            candidate = place_in_store(store_root(wh), filename)
             if candidate and candidate.is_file():
                 return candidate
         if "/" not in filename:
@@ -1933,7 +1968,8 @@ class DuckLakeEngine:
 
         dl = self._get_ducklake_source(tier)
         if not project_id:
-            _, project_id, _ = parse_warehouse_rel_path(source_path.relative_to(store_root(self._store_of(source_path))))
+            root = store_root(self._store_of(source_path))
+            _, project_id, _ = parse_warehouse_rel_path(source_path.relative_to(root), root)
 
         pid, schema_name = self._project_to_schema(project_id)
         table_name = self.sanitize_table_name(target_table or source_path.stem)
@@ -2301,18 +2337,22 @@ class DuckLakeEngine:
         warehouse_mount: str = "default",
         store: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Saves a raw Bronze file as <mount>/<project>/<filename> in a Warehouse store."""
+        """Saves a raw Bronze file as <project>/<filename> in a Warehouse store, or in a drive linked or mounted there."""
         sec_filename = secure_filename(filename)
         if not sec_filename:
             return {"status": "error", "error": "Invalid filename"}
 
         clean_sub = subfolder.strip().strip("/\\")
+        self._check_mount(warehouse_mount, self._stores(store, project_id))
         if project_id and project_id != "default":
             clean_proj = self.sanitize_table_name(project_id)
-            if not clean_sub:
+            if not clean_sub and warehouse_mount == "default":
+                clean_sub = self.project_folder(clean_proj)
+            elif not clean_sub:
                 clean_sub = f"{self.sanitize_table_name(warehouse_mount)}/{clean_proj}"
             elif "/" not in clean_sub and clean_sub != clean_proj:
-                clean_sub = f"{clean_sub}/{clean_proj}"
+                is_drive = clean_sub == "default" or any(is_mount(store_root(w), clean_sub) for w in self._stores(store, project_id))
+                clean_sub = f"{clean_sub}/{clean_proj}" if is_drive else f"{clean_proj}/{clean_sub}"
         elif not clean_sub:
             clean_sub = f"{self.sanitize_table_name(warehouse_mount)}/general"
 
@@ -2329,7 +2369,7 @@ class DuckLakeEngine:
 
         wh = self._store_of(safe_path)
         rel = safe_path.relative_to(store_root(wh))
-        mount, pid, _ = parse_warehouse_rel_path(rel)
+        mount, pid, _ = parse_warehouse_rel_path(rel, store_root(wh))
         return {
             "status": "success",
             "file_name": sec_filename,
@@ -2531,7 +2571,7 @@ class DuckLakeEngine:
         }
 
     def get_warehouse_categories(self) -> List[Dict[str, Any]]:
-        """Aggregates Bronze raw files by category (<mount>/<project>)."""
+        """Aggregates Bronze raw files by category (the project's folder)."""
         categories = []
         try:
             with self.get_pg_connection() as conn:
@@ -2648,11 +2688,10 @@ class DuckLakeEngine:
     # Projects and folders, for the viewer and the upload clients
     # ==========================================================================
     def project_folder(self, project_id: str) -> Optional[str]:
-        """Where new files of a project go, such as default/personal, or None for 'default', which has no folder."""
+        """Where new files of a project go, such as personal, or None for 'default', which has no folder."""
         if project_id == "default":
             return None
-        owned = sorted(folder for folder, owner in project_folders().items() if owner == project_id)
-        return owned[0] if owned else f"default/{project_id}"
+        return next(iter(owned_folders(project_id)), project_id)
 
     def warehouse_projects(self) -> List[Dict[str, Any]]:
         """The projects, with their files: Personal first, the rest by name, and 'default' last."""
@@ -2720,7 +2759,7 @@ class DuckLakeEngine:
                     cur.execute(f"SELECT count(*) FROM warehouse.raw_files WHERE {' AND '.join(where)};", params)
                     total = cur.fetchone()[0]
                     if opening and not search and not total and len(folders) == 1 and prefix.count("/") < 2:
-                        path = f"{prefix}{folders[0]['name']}"  # nothing else here, such as default/personal: open it
+                        path = f"{prefix}{folders[0]['name']}"  # the project's only folder: open it
                         continue
                     break
                 cur.execute(
@@ -2742,7 +2781,7 @@ class DuckLakeEngine:
         for wh in self._stores(store):
             if not store_online(wh):
                 continue
-            candidate = resolve_safe_path(store_root(wh), path.strip("/"), allow_mounted_symlinks=True)
+            candidate = place_in_store(store_root(wh), path.strip("/"))
             if candidate and candidate.is_file():
                 return candidate
         return None
@@ -2887,8 +2926,9 @@ class DuckLakeEngine:
             self._ensure_project_schema(conn, dl["id"], schema_name)
 
         if pid != "default":
-            store = self._stores(None, pid)[0]
-            if store_online(store) and not store["read_only"]:
+            stores = self._stores(None, pid)
+            store = stores[0]
+            if store_online(store) and not store["read_only"] and not any(self._project_dir(w, pid).is_dir() for w in stores):
                 self._project_dir(store, pid).mkdir(parents=True, exist_ok=True)
 
         try:
@@ -3032,7 +3072,9 @@ class DuckLakeEngine:
                     duck_conn.execute(f"DROP SCHEMA IF EXISTS {_quote_ident(dl['id'])}.{_quote_ident(schema_name)} CASCADE;")
                 for store in self.warehouse_sources:
                     if store["id"] not in kept:
-                        shutil.rmtree(self._project_dir(store, pid), ignore_errors=True)
+                        for folder in (self._project_dir(store, pid), self._old_project_dir(store, pid)):
+                            if not is_mount(store_root(store), folder.name) or folder.parent != store_root(store):
+                                shutil.rmtree(folder, ignore_errors=True)
                 self.scan_and_sync()
 
             return {"status": "success", "message": f"Project '{pid}' deleted", "purged": purge_files}, 200

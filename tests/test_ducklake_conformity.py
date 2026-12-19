@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 DuckLake Specification Conformity & Medallion Architecture Test Suite.
-Tests Bronze (/srv/Warehouse/<mount>/<project>), Silver (/srv/DuckLakeSilver),
+Tests Bronze (/srv/Warehouse/<project>), Silver (/srv/DuckLakeSilver),
 Gold (/srv/DuckLakeGold), database-persisted DATA_PATH (ATTACH without DATA_PATH),
 symlink/mount handling, path overlap rejection, TLS/mTLS connection validation,
 and multi-threaded DuckDB concurrency.
@@ -96,20 +96,15 @@ def test_parse_warehouse_rel_path():
         "app",
         "default/app",
     )
-    assert DuckLake.parse_warehouse_rel_path(Path("cluster/project/nested/logs.json")) == (
-        "cluster",
-        "project",
-        "cluster/project",
-    )
-    assert DuckLake.parse_warehouse_rel_path(Path("usb3/tvshows/episodes.csv")) == (
-        "usb3",
-        "tvshows",
-        "usb3/tvshows",
+    assert DuckLake.parse_warehouse_rel_path(Path("app/nested/deeper/logs.json")) == (
+        "default",
+        "app",
+        "app",
     )
     assert DuckLake.parse_warehouse_rel_path(Path("app/metrics.csv")) == (
         "default",
         "app",
-        "default/app",
+        "app",
     )
     assert DuckLake.parse_warehouse_rel_path(Path("root_file.csv")) == (
         "default",

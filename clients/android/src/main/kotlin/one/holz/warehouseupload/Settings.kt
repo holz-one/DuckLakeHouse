@@ -10,7 +10,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/** A project of the Warehouse. [folder] is where its files go, such as default/personal. */
+/** A project of the Warehouse. [folder] is where its files go, such as personal. */
 data class Project(val id: String, val name: String, val folder: String)
 
 /** What the app keeps. The API key is encrypted with a key that never leaves the phone's keystore. */
@@ -27,10 +27,10 @@ class Settings(context: Context) {
 
     val connected get() = server != null
 
-    /** The project files go to, and its folder in the Warehouse, such as default/personal. */
+    /** The project files go to, and its folder in the Warehouse, such as personal. */
     val project: Project
         get() = Project(prefs.getString("project", null) ?: "personal", prefs.getString("project_name", null) ?: "Personal",
-                        prefs.getString("project_folder", null) ?: "default/personal")
+                        prefs.getString("project_folder", null) ?: "personal")
 
     fun setProject(project: Project) = prefs.edit().putString("project", project.id).putString("project_name", project.name)
         .putString("project_folder", project.folder).apply()

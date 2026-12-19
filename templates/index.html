@@ -1167,7 +1167,7 @@
                 <button class="modal-close" onclick="closeModal('createProjectModal')">&times;</button>
             </div>
             <p style="font-size:0.85rem; color:#8b949e;">
-                This initializes dedicated project schemas in Silver/Gold DuckLake and Bronze <code>/srv/Warehouse/default/&lt;project_id&gt;</code>, and registers the project in PostgreSQL.
+                This initializes dedicated project schemas in Silver/Gold DuckLake and Bronze <code>/srv/Warehouse/&lt;project_id&gt;</code>, and registers the project in PostgreSQL.
             </p>
             <div class="form-group">
                 <label class="form-label">Project Identifier (Slug)</label>
@@ -1909,7 +1909,7 @@
                         <div class="project-paths-box">
                             <div data-needs-lake ${hasLake ? '' : 'style="display:none"'}><b>Silver:</b> ${escapeHtml(p.silver_dir || ('/srv/DuckLakeSilver/' + (isDefault ? 'main' : p.project_id)))}</div>
                             <div data-needs-lake ${hasLake ? '' : 'style="display:none"'}><b>Gold:</b> ${escapeHtml(p.gold_dir || ('/srv/DuckLakeGold/' + (isDefault ? 'main' : p.project_id)))}</div>
-                            <div><b>Bronze:</b> ${escapeHtml(p.warehouse_dir || ('/srv/Warehouse/default/' + p.project_id))}</div>
+                            <div><b>Bronze:</b> ${escapeHtml(p.warehouse_dir || ('/srv/Warehouse/' + p.project_id))}</div>
                         </div>
                         <div class="btn-group" style="margin-top:auto;">
                             <button class="btn btn-primary" style="font-size:0.8rem; padding:5px 10px;" onclick="openArchiveModal('${p.project_id}', '${escapeHtml(p.display_name)}')">📤 Archive Data</button>

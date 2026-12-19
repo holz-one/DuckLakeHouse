@@ -6,7 +6,7 @@ Uploads files and folders to a DuckLakeHouse Warehouse. Works on Linux, and in T
     warehouse-upload film.mkv photos/            into the Personal project
     warehouse-upload --project Films film.mkv    into a project, which is made if it is new
     warehouse-upload --project Films --to 2026 film.mkv     into a folder of the project
-    warehouse-upload --path default/films film.mkv          into any folder of the Warehouse
+    warehouse-upload --path films/2026 film.mkv            into any folder of the Warehouse
 
 Files of any size work. Files that are already there are skipped, and an upload that was cut off goes on
 where it stopped: just run the same command again. Needs only Python 3.8 or newer.
@@ -223,7 +223,7 @@ def main(argv=None):
     parser.add_argument("files", nargs="+", metavar="FILE", help="files and folders, or 'setup'")
     parser.add_argument("--project", default="Personal", help="project, by its name; a new one is made (default: %(default)s)")
     parser.add_argument("--to", default="", metavar="FOLDER", help="folder in the project")
-    parser.add_argument("--path", metavar="FOLDER", help="any folder in the Warehouse instead, such as default/films")
+    parser.add_argument("--path", metavar="FOLDER", help="any folder in the Warehouse instead, such as films/2026")
     parser.add_argument("--store", help="Warehouse store (default: the server chooses)")
     parser.add_argument("--if-exists", choices=["skip", "replace", "rename"], default="skip",
                         help="for a file with the same name but another size or time (default: skip)")
