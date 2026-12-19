@@ -1374,6 +1374,12 @@ class DuckLakeEngine:
     def _project_dir(self, store: Dict[str, Any], project_id: str, mount: str = "default") -> Path:
         return store_root(store) / self.sanitize_table_name(mount) / self.sanitize_table_name(project_id)
 
+    def _shown_project_dir(self, project_id: str) -> str:
+        """Where the project's files are, for people to read: its own top-level folders if it has any."""
+        store = self._stores(None, project_id)[0]
+        owned = sorted(folder for folder, owner in project_folders().items() if owner == project_id)
+        return ", ".join(str(store_root(store) / f) for f in owned) or str(self._project_dir(store, project_id))
+
     @staticmethod
     def _owned_folder_file(store: Dict[str, Any], project_id: str, filename: str) -> Optional[Path]:
         """The path of 'Folder/...' when that top-level Warehouse folder belongs to this project."""
@@ -2858,7 +2864,7 @@ class DuckLakeEngine:
                             "total_bytes": parquet_b + wh_b,
                             "silver_dir": self._lake_folder(self.silver_dir, schema_dir),
                             "gold_dir": self._lake_folder(self.gold_dir, schema_dir),
-                            "warehouse_dir": str(self._project_dir(self._stores(None, pid)[0], pid)),
+                            "warehouse_dir": self._shown_project_dir(pid),
                         })
         except Exception as e:
             logger.debug(f"Failed to list projects from PG: {e}")
@@ -2908,7 +2914,7 @@ class DuckLakeEngine:
             "description": description,
             "silver_dir": self._lake_folder(self.silver_dir, schema_name),
             "gold_dir": self._lake_folder(self.gold_dir, schema_name),
-            "warehouse_dir": str(self._project_dir(self._stores(None, pid)[0], pid)),
+            "warehouse_dir": self._shown_project_dir(pid),
         }
 
     def get_project(self, project_id: str, files_limit: Optional[int] = None) -> Optional[Dict[str, Any]]:
