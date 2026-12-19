@@ -38,7 +38,7 @@ object Files {
         return n
     }
 
-    /** A folder as the user typed it, in the form default/photos. */
+    /** A folder as the user typed it, in the form photos/2026. */
     fun safeFolder(folder: String) = folder.split('/').map { it.trim() }.filter { it.isNotEmpty() }.joinToString("/") { safeName(it) }
 
     fun describe(context: Context, uri: Uri): Described {

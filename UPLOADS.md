@@ -4,7 +4,7 @@ Two clients for files of any size. If the connection drops, an upload goes on wh
 already there are skipped. Both use the Warehouse file server, so uploads don't slow down the lake.
 
 Files go to a **project**: **Personal** for those that belong to no project, or one you choose from the list or
-make with **New project…**. Each project has its own folder, such as `default/personal`, and you can name a folder
+make with **New project…**. Each project has its own folder, such as `personal`, and you can name a folder
 inside it, such as `documents`. To look at what is there, use the [Warehouse viewer](VIEWER.md).
 
 **First make a key** in the console, under **Settings**, for each device: tick **Warehouse files only**. A lost
@@ -21,7 +21,7 @@ itself. The server offers it once it has been built: see [clients/android/README
 
 To upload, choose **Share > Warehouse** in the gallery or a file manager, or open the app and choose files. They go
 to the project chosen in the app, Personal unless you change it. Switch on **Upload new photos and videos** to keep
-the camera backed up: they go to the folder `phone` in the project, as `default/personal/phone/DCIM/Camera`, only
+the camera backed up: they go to the folder `phone` in the project, as `personal/phone/DCIM/Camera`, only
 on Wi-Fi unless you change it. You can choose whether the photos already on the phone go too.
 **Browse the Warehouse** opens the [viewer](VIEWER.md) in the app.
 
@@ -51,10 +51,10 @@ It needs only Python. `setup` asks for the server and the key, and keeps them in
 which only you can read.
 
 ```bash
-warehouse-upload film.mkv                               # into Personal: default/personal
+warehouse-upload film.mkv                               # into Personal: personal
 warehouse-upload --project Photos ~/Pictures/2026       # a whole folder, into a project; a new one is made
 warehouse-upload --project Photos --to trips scan.jpg   # into the folder trips of the project
-warehouse-upload --path default/films film.mkv          # into any folder of the Warehouse
+warehouse-upload --path films/2026 film.mkv             # into any folder of the Warehouse
 warehouse-upload --verify backup.tar                    # compares checksums, too
 ```
 

@@ -57,7 +57,7 @@ import os, requests
 r = requests.post(
     "https://ducklake.lab.example.com/warehouse/links",
     headers={"Authorization": f"Bearer {os.environ['DUCKLAKE_API_KEY']}"},
-    json={"path": "default/av/talk.mp4", "store": "default", "hours": 12},
+    json={"path": "av/talk.mp4", "store": "default", "hours": 12},
 )
 r.raise_for_status()
 video_url = r.json()["url"]

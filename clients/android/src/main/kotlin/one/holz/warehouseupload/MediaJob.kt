@@ -17,7 +17,7 @@ import kotlin.concurrent.thread
 
 /**
  * Puts new photos and videos in the queue. Android starts it when the media change, and a few times a day in case
- * that was missed. They go to the folder for photos, with the phone's folders kept, as default/personal/phone/DCIM/Camera.
+ * that was missed. They go to the folder for photos, with the phone's folders kept, as personal/phone/DCIM/Camera.
  */
 class MediaJob : JobService() {
 

@@ -203,18 +203,18 @@ def test_viewer_page_is_locked_down(lake):
 
 
 def test_view_route(lake):
-    (lake.root / "default/personal").mkdir(parents=True)
-    (lake.root / "default/personal/a.md").write_text("# Hi")
+    (lake.root / "personal").mkdir(parents=True)
+    (lake.root / "personal/a.md").write_text("# Hi")
     (lake.root / ".uploads").mkdir()
     (lake.root / ".uploads/x").write_text("unfinished")
     c = lake.app.test_client()
-    r = c.get("/warehouse/view?path=default/personal/a.md&store=default")
+    r = c.get("/warehouse/view?path=personal/a.md&store=default")
     assert r.status_code == 200 and r.headers["Cache-Control"] == "no-store"
     assert {k: r.get_json()[k] for k in ("kind", "text", "path", "store", "name", "next")} == {
-        "kind": "markdown", "text": "# Hi", "path": "default/personal/a.md", "store": "default", "name": "a.md", "next": None}
-    for bad in (".uploads/x", "../test_server.yaml", "default/personal", "a.md", "", "default/personal/a.md&store=nope"):
+        "kind": "markdown", "text": "# Hi", "path": "personal/a.md", "store": "default", "name": "a.md", "next": None}
+    for bad in (".uploads/x", "../test_server.yaml", "personal", "a.md", "", "personal/a.md&store=nope"):
         assert c.get(f"/warehouse/view?path={bad}").status_code in (404, 400), bad
-    assert c.get("/warehouse/view?path=default/personal/a.md&offset=x").status_code == 400
+    assert c.get("/warehouse/view?path=personal/a.md&offset=x").status_code == 400
 
 
 def test_without_postgresql_the_viewer_says_so(lake):
@@ -226,11 +226,11 @@ def test_without_postgresql_the_viewer_says_so(lake):
 
 
 def test_keys_and_the_viewer(lake):
-    (lake.root / "default/personal").mkdir(parents=True)
-    (lake.root / "default/personal/a.txt").write_text("x")
+    (lake.root / "personal").mkdir(parents=True)
+    (lake.root / "personal/a.txt").write_text("x")
     lake.CONFIG["auth"]["require_api_key"] = True
     c = lake.app.test_client()
-    url = "/warehouse/view?path=default/personal/a.txt"
+    url = "/warehouse/view?path=personal/a.txt"
     assert c.get(url).status_code == 401
     assert c.get("/viewer").status_code == 200  # the page alone shows nothing
     keys = {name: {"Authorization": "Bearer " + lake.auth_store().create_api_key(name, **options)}
@@ -278,9 +278,9 @@ def catalogue(load_app, monkeypatch):  # noqa: F811
     app = load_app(postgres={**pg, "dbname": name, "port": int(pg["port"])}, storage={"project_folders": {"maildata": ["MailBoxData"]}})
     root = Path(app.ducklake_engine.warehouse_dir)
     files = {
-        "default/personal/top.txt": b"top", "default/personal/notes/a.md": b"# a", "default/personal/photos/p1.jpg": b"jpg",
-        "default/personal/photos/p2.jpg": b"jpg", "MailBoxData/acct/2024/01/02/msg_1.mbox": PLAIN,
-        "MailBoxData/acct/2024/01/02/msg_1/report.pdf": b"%PDF", "default/films/x.mkv": b"mkv", "sample.csv": b"a,b",
+        "personal/top.txt": b"top", "personal/notes/a.md": b"# a", "personal/photos/p1.jpg": b"jpg",
+        "personal/photos/p2.jpg": b"jpg", "MailBoxData/acct/2024/01/02/msg_1.mbox": PLAIN,
+        "MailBoxData/acct/2024/01/02/msg_1/report.pdf": b"%PDF", "films/x.mkv": b"mkv", "sample.csv": b"a,b",
     }
     for rel, data in files.items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -298,15 +298,15 @@ def test_projects(catalogue):
     projects = c.get("/warehouse/projects").get_json()["projects"]
     found = {p["project_id"]: (p["name"], p["file_count"], p["folder"]) for p in projects}
     assert projects[0]["project_id"] == "personal" and projects[-1]["project_id"] == "default"
-    assert found["personal"] == ("Personal", 4, "default/personal")
-    assert found["maildata"][1:] == (2, "MailBoxData") and found["films"][1:] == (1, "default/films")
+    assert found["personal"] == ("Personal", 4, "personal")
+    assert found["maildata"][1:] == (2, "MailBoxData") and found["films"][1:] == (1, "films")
     assert found["default"] == ("Other files", 1, None)
 
     r = c.post("/warehouse/projects", json={"name": "Holiday 2026"})
     assert r.status_code == 201 and r.get_json()["project"] == {
         "project_id": "holiday_2026", "name": "Holiday 2026", "description": "", "file_count": 0, "size_bytes": 0,
-        "folder": "default/holiday_2026"}
-    assert (catalogue.root / "default/holiday_2026").is_dir()
+        "folder": "holiday_2026"}
+    assert (catalogue.root / "holiday_2026").is_dir()
     again = c.post("/warehouse/projects", json={"name": "holiday-2026"}).get_json()
     assert again["created"] is False and again["project"]["name"] == "Holiday 2026"  # not renamed
     assert c.post("/warehouse/projects", json={"name": "Personal"}).get_json()["created"] is False
@@ -323,13 +323,13 @@ def test_browse(catalogue):
         return r.get_json()
 
     top = browse(project="personal")
-    assert top["path"] == "default/personal"  # opened by itself
+    assert top["path"] == "personal"  # opened by itself
     assert [(f["name"], f["file_count"]) for f in top["folders"]] == [("notes", 1), ("photos", 2)]
     assert [(f["name"], f["kind"], f["store"]) for f in top["files"]] == [("top.txt", "text", "default")]
     assert "file_path" not in top["files"][0]
-    photos = browse(project="personal", path="default/personal/photos")
-    assert [f["path"] for f in photos["files"]] == ["default/personal/photos/p1.jpg", "default/personal/photos/p2.jpg"]
-    assert browse(project="personal", path="default")["folders"][0]["name"] == "personal"  # not opened when asked for
+    photos = browse(project="personal", path="personal/photos")
+    assert [f["path"] for f in photos["files"]] == ["personal/photos/p1.jpg", "personal/photos/p2.jpg"]
+    assert browse(project="maildata", path="MailBoxData")["folders"][0]["name"] == "acct"  # not opened when asked for
 
     mail = browse(project="maildata")
     assert mail["path"] == "MailBoxData/acct" and [f["name"] for f in mail["folders"]] == ["2024"]
@@ -338,11 +338,11 @@ def test_browse(catalogue):
     assert found["files"][0]["title"]["subject"] == "Salam سلام"
     assert [f["name"] for f in browse(project="maildata", kind="pdf")["files"]] == ["report.pdf"]
     assert [f["name"] for f in browse(project="personal", q="P2")["files"]] == ["p2.jpg"]
-    assert browse(project="personal", q="P2", path="default/personal/notes")["files"] == []
+    assert browse(project="personal", q="P2", path="personal/notes")["files"] == []
     assert browse(project="personal", q="%")["files"] == []  # not a pattern
     assert browse(project="default")["files"][0]["name"] == "sample.csv"
 
     engine = catalogue.ducklake_engine
-    first = engine.browse_warehouse("personal", "default/personal/photos", limit=1)
-    second = engine.browse_warehouse("personal", "default/personal/photos", limit=1, offset=1)
+    first = engine.browse_warehouse("personal", "personal/photos", limit=1)
+    second = engine.browse_warehouse("personal", "personal/photos", limit=1, offset=1)
     assert (first["total_files"], first["files"][0]["name"], second["files"][0]["name"]) == (2, "p1.jpg", "p2.jpg")

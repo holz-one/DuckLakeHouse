@@ -41,17 +41,16 @@ Combines an embedded **DuckDB** analytical query engine with **PostgreSQL 16** m
              |                     |                     |             ├── ducklake_gold   (Native DuckLake)
       /srv/DuckLakeSilver   /srv/DuckLakeGold    /srv/Warehouse        ├── warehouse (sources, raw_files, projects)
        (Silver Parquet)      (Gold Parquet)       (Bronze Raw)         ├── ai        (models, chat_logs)
-       ├── main/             ├── main/           ├── default/app/      └── ca        (local_ca_*, cert_*)
-       └── <project>/        └── <project>/      ├── cluster/<proj>/
-                                                 └── usb3/tvshows/
+       ├── main/             ├── main/           ├── <project>/        └── ca        (local_ca_*, cert_*)
+       └── <project>/        └── <project>/      └── usb3/<project>/
 ```
 
 ### Core Capabilities (Medallion Architecture):
 1. **Native DuckLake Engine (`DuckDB >= 2.0.0`):** Analytical query processor using official `ducklake` + `postgres` extensions with immutable Parquet, deletion vectors, and native data inlining.
 2. **Metadata Store (`PostgreSQL 16`):** Isolated schemas for Silver (`ducklake_silver`), Gold (`ducklake_gold`), Bronze inventory (`warehouse`), AI registry (`ai`), and Certificate Manager (`ca`).
 3. **Silver & Gold Lakes (`/srv/DuckLakeSilver`, `/srv/DuckLakeGold`):** Managed exclusively via DuckDB SQL (`DATA_PATH` persisted in `ducklake_metadata` so re-`ATTACH` requires only `META_SCHEMA`).
-4. **Multi-Drive Bronze Warehouse (`/srv/Warehouse`):** Raw ingestion zone supporting local folders plus mounted/symlinked SSD and USB drives (`/srv/Warehouse/default/<app>`, `/srv/Warehouse/cluster/<project>`, `/srv/Warehouse/usb3/tvshows`).
-5. **Dedicated Project Schemas (`/projects`):** Projects map to DuckLake schemas (`silver.<project>`, `gold.<project>`) and Bronze folders (`/srv/Warehouse/default/<project>`).
+4. **Multi-Drive Bronze Warehouse (`/srv/Warehouse`):** Raw ingestion zone with a folder per project (`/srv/Warehouse/<project>`), on one or more drives. A drive linked or mounted in it has project folders of its own (`/srv/Warehouse/usb3/<project>`).
+5. **Dedicated Project Schemas (`/projects`):** Projects map to DuckLake schemas (`silver.<project>`, `gold.<project>`) and Bronze folders (`/srv/Warehouse/<project>`).
 6. **Local AI Engine (`onnxruntime-genai`):** OpenAI-compatible chat completions (`/v1/chat/completions`) and model registry for quantized local models (Qwen2, Llama, MiniCPM). Gated to `10.0.2.0/24`.
 7. **Web Management Console:** Unified web interface for managing projects, executing SQL queries, inspecting tables/files, testing AI models, toggling AI/Adminer memory, and configuring server parameters.
 8. **Self-Discovery Manifest (`/manifest`):** Real-time service manifest and OpenAI-compatible tool schemas for local LLMs and agent frameworks.
@@ -248,11 +247,11 @@ It starts and stops together with `aisrv`, and only reads. Upload and delete fil
 
 ```bash
 # With a key. Parts of a file (Range) work, so players can seek
-curl -H "Authorization: Bearer $DUCKLAKE_API_KEY" -O "http://10.0.2.1:5001/warehouse/files/default/av/talk.mp4?store=default"
+curl -H "Authorization: Bearer $DUCKLAKE_API_KEY" -O "http://10.0.2.1:5001/warehouse/files/av/talk.mp4?store=default"
 
 # A link for a player or web page that can't send a key. It works for 12 hours unless you give "hours" (at most 168)
 curl -X POST http://10.0.2.1:5000/warehouse/links -H "Authorization: Bearer $DUCKLAKE_API_KEY" \
-  -H 'Content-Type: application/json' -d '{"path": "default/av/talk.mp4", "store": "default", "hours": 24}'
+  -H 'Content-Type: application/json' -d '{"path": "av/talk.mp4", "store": "default", "hours": 24}'
 ```
 
 - The **Warehouse** tab has **Play** and **Link** buttons for this.
@@ -501,14 +500,16 @@ Apps should send values separately, and can work inside one project's tables:
 most `ducklake.max_query_rows_limit`), and `"truncated": true` in the answer says that rows were left out.
 
 #### Giving a project its own Warehouse folder
-Files normally live in `/srv/Warehouse/<mount>/<project>/`. To keep a project's files in a top-level folder instead, list it in `server.yaml`:
+A project's files live in `/srv/Warehouse/<project>/`. To give it a folder with another name, or several, list them in `server.yaml`:
 ```yaml
 storage:
   project_folders:
     maildata: [MailBoxData]
 ```
 Everything in `/srv/Warehouse/MailBoxData/` then belongs to `maildata`, and the project's file API reads and writes it as `MailBoxData/...`.
-CSV, JSON and Parquet files in such a folder get no automatic `raw_*` views, because it may hold files from outside, such as mail attachments.
+Projects used to be in `/srv/Warehouse/default/<project>/`. Files there are still found, and new files sent to that path go to `<project>/`.
+
+CSV, JSON and Parquet files in a folder listed in `project_folders` get no automatic `raw_*` views, because it may hold files from outside, such as mail attachments.
 
 #### Several drives (Warehouse stores)
 The Warehouse can be spread over several drives. List each as a store in `server.yaml`; the first one is the default:

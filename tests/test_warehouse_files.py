@@ -41,7 +41,7 @@ def test_upload_keeps_folders_and_bytes(server, kwargs):
     r = server.http.put(f"/projects/maildata/files/{NAME}", **kwargs)
     assert r.status_code == 200, r.get_json()
     assert r.get_json()["sha256"] == hashlib.sha256(BODY).hexdigest()
-    assert (server.root / "default/maildata" / NAME).read_bytes() == BODY
+    assert (server.root / "maildata" / NAME).read_bytes() == BODY
     assert server.http.get(f"/projects/maildata/files/{NAME}").data == BODY
     assert server.http.delete(f"/projects/maildata/files/{NAME}").status_code == 200
     assert server.http.get(f"/projects/maildata/files/{NAME}").status_code == 404
@@ -49,14 +49,40 @@ def test_upload_keeps_folders_and_bytes(server, kwargs):
 
 def test_form_without_a_file_is_refused(server):
     r = server.http.put("/projects/maildata/files/a.txt", data={"other": "x"}, content_type="multipart/form-data")
-    assert r.status_code == 400 and not (server.root / "default/maildata/a.txt").exists()
+    assert r.status_code == 400 and not (server.root / "maildata/a.txt").exists()
 
 
-def test_files_from_before_mounts_are_still_found(server):
-    old = server.root / "maildata/a/b.mbox"
+def test_projects_used_to_be_in_a_folder_called_default(server):
+    http, root = server.http, server.root
+    old = root / "default/maildata/a/b.mbox"
     old.parent.mkdir(parents=True)
     old.write_bytes(BODY)
-    assert server.http.get("/projects/maildata/files/a/b.mbox").data == BODY
+    assert DuckLake.parse_warehouse_rel_path(Path("default/maildata/a/b.mbox")) == ("default", "maildata", "default/maildata")
+    assert http.get("/projects/maildata/files/a/b.mbox").data == BODY
+    assert http.put("/projects/maildata/files/a/b.mbox", data=b"new").status_code == 200
+    assert old.read_bytes() == b"new" and not (root / "maildata/a/b.mbox").exists()  # no second copy
+
+    # Clients that still ask for the old folder get the new one
+    for url, rel in (("/warehouse/files/default/app/x/c.txt", "app/x/c.txt"), ("/projects/app/files/d.txt", "app/d.txt")):
+        assert http.put(url, data=b"x").status_code in (200, 201)
+        assert (root / rel).read_bytes() == b"x" and http.get(url).data == b"x"
+    r = http.post("/projects/app/upload", data={"target": "warehouse", "file": (io.BytesIO(b"x"), "e.txt")}).get_json()
+    assert (r["relative_path"], r["project_id"]) == ("app/e.txt", "app")
+    r = http.post("/warehouse/upload", data={"project_id": "app", "destination_path": "in", "file": (io.BytesIO(b"x"), "f.txt")})
+    assert r.get_json()["relative_path"] == "app/in/f.txt"
+    assert not (root / "default/app").exists()
+
+
+def test_linked_drive_in_the_warehouse(server, tmp_path):
+    (tmp_path / "drive/shows/s1").mkdir(parents=True)
+    (server.root / "usb3").symlink_to(tmp_path / "drive")
+    r = server.http.put("/projects/shows/files/s1/a.txt?mount=usb3", data=b"x")
+    assert r.status_code == 200 and (tmp_path / "drive/shows/s1/a.txt").is_file()
+    path = Path("usb3/shows/s1/a.txt")
+    assert DuckLake.parse_warehouse_rel_path(path, server.root) == ("usb3", "shows", "usb3/shows")
+    assert DuckLake.parse_warehouse_rel_path(Path("plain/shows/a.txt"), server.root) == ("default", "plain", "plain")
+    r = server.http.put("/projects/shows/files/a.txt?mount=usb4", data=b"x")
+    assert r.status_code == 400 and not (server.root / "usb4").exists()
 
 
 def test_archive(server):
@@ -71,7 +97,7 @@ def test_archive(server):
     assert set(res["files"]) == {NAME, "a/photo.jpg"}
     assert set(res["errors"]) == {"../../escape.txt", "a/.hidden", "a/link"}
     stored = {str(p.relative_to(server.root)) for p in server.root.rglob("*") if p.is_file()}
-    assert stored == {f"default/maildata/{NAME}", "default/maildata/a/photo.jpg"}
+    assert stored == {f"maildata/{NAME}", "maildata/a/photo.jpg"}
 
 
 def test_truncated_archive_reports_what_was_stored(server):
@@ -79,7 +105,7 @@ def test_truncated_archive_reports_what_was_stored(server):
     r = server.http.post("/projects/maildata/files", data=good[:2500])
     assert r.status_code == 400
     assert list(r.get_json()["files"]) == [NAME]
-    assert not (server.root / "default/maildata/b.bin").exists()
+    assert not (server.root / "maildata/b.bin").exists()
 
 
 @pytest.mark.parametrize("project", ["..", "%2e%2e"])
@@ -98,7 +124,7 @@ def test_project_owns_a_top_level_folder(load_app):  # noqa: F811
     r = http.post("/projects/maildata/files", data=_tar((name, BODY, tarfile.REGTYPE), ("other/a.txt", b"x", tarfile.REGTYPE)))
     assert r.get_json()["status"] == "success"
     assert (root / name).read_bytes() == BODY
-    assert (root / "default/maildata/other/a.txt").is_file()
+    assert (root / "MailBoxData/other/a.txt").is_file() and not (root / "maildata").exists()
     assert http.get(f"/projects/maildata/files/{name}").data == BODY
     assert DuckLake.parse_warehouse_rel_path(Path(name)) == ("default", "maildata", "MailBoxData/me@example.com")
 
@@ -106,13 +132,13 @@ def test_project_owns_a_top_level_folder(load_app):  # noqa: F811
     r = http.post("/projects/maildata/files", data=_tar(
         ("MailBoxData/a/x/sheet.csv", b"a,b\n1,2\n", tarfile.REGTYPE)))
     assert r.get_json()["status"] == "success"
-    http.put("/projects/maildata/files/own.csv", data=b"a,b\n1,2\n")
+    http.put("/projects/other/files/own.csv", data=b"a,b\n1,2\n")
     app.ducklake_engine.scan_and_sync()
     assert "raw_own" in app.ducklake_engine._raw_views and "raw_sheet" not in app.ducklake_engine._raw_views
 
     # The projects page shows that folder, and the usual one for other projects
     assert app.ducklake_engine.create_project("maildata")["warehouse_dir"] == str(root / "MailBoxData")
-    assert app.ducklake_engine.create_project("other")["warehouse_dir"] == str(root / "default/other")
+    assert app.ducklake_engine.create_project("other")["warehouse_dir"] == str(root / "other")
 
     # Not through another project, and not out of the folder
     assert http.put(f"/projects/other/files/{name}", data=b"x").status_code == 400

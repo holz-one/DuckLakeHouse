@@ -12,8 +12,8 @@ enough, and the page shares it with the upload page. A read-only key can look, b
 
 The list at the top holds the projects:
 
-- **Personal** is for files that belong to no project. It is always there, in `default/personal`.
-- **New project…** makes one. Its files go to `default/<name>`, such as `default/holiday_2026` for "Holiday 2026".
+- **Personal** is for files that belong to no project. It is always there, in `personal`.
+- **New project…** makes one. Its files go to `<name>`, such as `holiday_2026` for "Holiday 2026".
   A project of that name that exists already is chosen instead.
 - **Other files** are those outside any project's folder, such as files at the top of a store.
 - A project that owns a top-level folder through `storage.project_folders`, such as MailData with `MailBoxData`,

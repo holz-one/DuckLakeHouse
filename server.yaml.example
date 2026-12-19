@@ -53,7 +53,7 @@ storage:
     # - {id: "usb", path: "/mnt/usb/Warehouse", require_mount: true}
   project_stores: {}        # Where a project's new files go, if not to the default store, e.g. {tvshows: usb}
   # Top-level warehouse folders that belong to one project, so /srv/Warehouse/MailBoxData/... is maildata's.
-  # Without this, the first folder is read as a mount and the second as the project.
+  # Without this, a top-level folder belongs to the project of the same name.
   project_folders: {}       # e.g. {maildata: [MailBoxData]}
   ducklake_sources:
     - id: "silver"

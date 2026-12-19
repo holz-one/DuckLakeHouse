@@ -1188,7 +1188,6 @@ def project_upload(project_id):
         res = ducklake_engine.save_warehouse_file(
             file_storage,
             file_storage.filename,
-            subfolder=f"{warehouse_mount}/{project_id}",
             overwrite=True,
             project_id=project_id,
             warehouse_mount=warehouse_mount,
@@ -1928,7 +1927,7 @@ def _number(name: str, default: int = 0) -> int:
 @app.route("/warehouse/browse", methods=["GET"])
 def warehouse_browse():
     """
-    A folder of a project: ?project=personal&path=default/personal/photos. With ?q= (part of a name or path)
+    A folder of a project: ?project=personal&path=personal/photos. With ?q= (part of a name or path)
     or ?kind= (mail, pdf, image, video, audio, document or text) the matching files anywhere below it.
     """
     args = request.args
@@ -2371,7 +2370,7 @@ def generate_service_manifest(client_ip: str) -> Dict[str, Any]:
 
     system_prompt = (
         "You are an intelligent data assistant connected to a DuckLakeHouse server (Medallion Architecture).\n"
-        "- Bronze (/srv/Warehouse/<mount>/<project>) contains raw unstructured and semi-structured files (CSV, JSON, SQLite, text).\n"
+        "- Bronze (/srv/Warehouse/<project>) contains raw unstructured and semi-structured files (CSV, JSON, SQLite, text).\n"
         "- Silver (/srv/DuckLakeSilver) and Gold (/srv/DuckLakeGold) are native DuckLake catalogs queried via DuckDB.\n"
         "- Dedicated project schemas isolate tables under silver.<project>.<table> and gold.<project>.<table>.\n"
         "- Metadata is partitioned in PostgreSQL schemas (`ducklake_silver`, `ducklake_gold`, `warehouse`, `ai`, `ca`).\n\n"

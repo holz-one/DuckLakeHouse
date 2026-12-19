@@ -150,7 +150,7 @@ class Uploads:
         # The same file must get the same name on every system, and hidden files are the server's own
         if not name or any(not p or p.startswith(".") or p != p.strip() or len(p.encode("utf-8", "replace")) > 240 for p in parts) \
                 or re.search(r"[\x00-\x1f\x7f\\\ud800-\udfff]", name) or len(name) > 1000:
-            raise StoreError("'path' must be a path such as default/photos/a.jpg, without hidden files, '..' or backslashes")
+            raise StoreError("'path' must be a path such as photos/a.jpg, without hidden files, '..' or backslashes")
         if isinstance(size, bool) or not isinstance(size, int) or size < 0:
             raise StoreError("'size' must be the number of bytes")
         if modified is not None and (isinstance(modified, bool) or not isinstance(modified, (int, float)) or not 0 <= modified < 2 ** 33):

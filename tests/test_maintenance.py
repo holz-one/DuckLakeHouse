@@ -55,11 +55,11 @@ def finished(engine):
 
 def test_scan_only_handles_what_changed(server):
     engine = server.ducklake_engine
-    a, b, _ = put(server, "a.txt"), put(server, "app/b.txt"), put(server, "default/app/sub/c.txt")
+    a, b, _ = put(server, "a.txt"), put(server, "app/b.txt"), put(server, "app/sub/c.txt")
     for hidden in (".secret/d.txt", "e.tmp", "f.part", ".g"):
         put(server, hidden)
     assert counts(engine.scan_and_sync()) == (3, 0, 0)
-    assert server.rows[b][1:7] == ("default", "default", "app", "b.txt", "app/b.txt", "default/app")
+    assert server.rows[b][1:7] == ("default", "default", "app", "b.txt", "app/b.txt", "app")
 
     assert counts(engine.scan_and_sync()) == (0, 0, 0) and server.saved == []
     put(server, "a.txt", "longer")
@@ -72,7 +72,7 @@ def test_scan_only_handles_what_changed(server):
 def test_scan_notices_a_folder_that_got_another_owner(server):
     path = put(server, "Mail/me/x.txt")
     server.ducklake_engine.scan_and_sync()
-    assert server.rows[path][3] == "me"
+    assert server.rows[path][3] == "mail"
     server.ducklake_engine.config["storage"]["project_folders"] = {"maildata": ["Mail"]}
     assert counts(server.ducklake_engine.scan_and_sync()) == (0, 1, 0)
     assert server.rows[path][3] == "maildata"
