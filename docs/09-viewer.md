@@ -3,7 +3,7 @@
 A page to browse the Warehouse by project and look at what is in its files: mail, PDFs, pictures, video, audio,
 office documents, Markdown and text. Open `/viewer` on the lake server, such as
 `https://ducklake.lab.example.com/viewer`, or the **🗂 Viewer** button in the console's Warehouse tab. On a phone,
-use **Browse the Warehouse** in the [Android app](clients/android/README.md).
+use **Browse the Warehouse** in the [Android app](10-android-app.md).
 
 It needs an admin session (sign in to the console first) or an API key. A key with **Warehouse files only** is
 enough, and the page shares it with the upload page. A read-only key can look, but can't make projects.
@@ -20,7 +20,7 @@ The list at the top holds the projects:
   opens at that folder.
 
 The upload page, the Android app and `warehouse-upload --project` upload into the same projects. See
-[UPLOADS.md](UPLOADS.md).
+[Uploads](08-uploads.md).
 
 ## Finding files
 

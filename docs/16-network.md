@@ -2,7 +2,7 @@
 
 This document details the network architecture, dual-Ethernet bridging, IP forwarding, NAT masquerading, firewall security rules, and AdGuard Home DNS deployment on the Orange Pi RV2 (`riscv64`, 4 GB RAM).
 
-For PostgreSQL database administration, storage, and `pgvector` usage, refer to [POSTGRES.md](POSTGRES.md).
+For PostgreSQL database administration, storage, and `pgvector` usage, refer to [PostgreSQL](15-postgresql.md).
 
 ---
 
@@ -184,7 +184,7 @@ AdGuard Home is **optional** (not installed by default in `install.sh`). To inst
 # Standalone installation (generates a random admin password on fresh setup):
 sudo ./setup_adguard.sh
 
-# Or include local wildcard DNS rewrites for your home lab domain (see CA.md):
+# Or include local wildcard DNS rewrites for your home lab domain (see 17-https-certificates.md):
 sudo ./setup_adguard.sh --user admin --domain lab.<your-domain> --rewrite-ip <server-ip>
 
 # Or install during initial DuckLake server setup:
