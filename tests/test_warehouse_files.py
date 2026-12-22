@@ -2,7 +2,9 @@
 
 import hashlib
 import io
+import os
 import tarfile
+import time
 from pathlib import Path
 
 import DuckLake
@@ -161,3 +163,39 @@ def test_project_folder_must_be_top_level(monkeypatch, folder):
 def test_missing_exact_path_does_not_search_the_warehouse(server, monkeypatch):
     monkeypatch.setattr(server.ducklake_engine, "_walk_warehouse_root", lambda _: pytest.fail("searched"))
     assert server.http.get("/warehouse/files/MailBoxData/none.mbox").status_code == 404
+
+
+def test_uploads_keep_the_name_and_description_of_a_project(load_app, monkeypatch):  # noqa: F811
+    psycopg = pytest.importorskip("psycopg")
+    info = os.environ.get("TEST_POSTGRES")
+    if not info:
+        pytest.skip("TEST_POSTGRES is not set")
+    pg = dict(part.split("=", 1) for part in info.split())
+    name = f"projects_{time.time_ns()}"
+    monkeypatch.setattr(DuckLake, "psycopg", psycopg)
+    with psycopg.connect(info, autocommit=True) as conn:
+        conn.execute(f"CREATE DATABASE {name}")
+    try:
+        for key, value in {**pg, "dbname": name}.items():
+            monkeypatch.setenv(f"PG_{key.upper()}", value)  # else a .env here would name another server
+        app = load_app()
+        http = app.app.test_client()
+
+        def shown():
+            project = next(p for p in http.get("/projects").get_json()["projects"] if p["project_id"] == "library")
+            return project["display_name"], project["description"]
+
+        http.post("/projects", json={"project_id": "library", "display_name": "My Library", "description": "Books"})
+        assert shown() == ("My Library", "Books")
+        assert http.put("/projects/library/files/a.txt", data=BODY, content_type="application/octet-stream").status_code == 200
+        assert http.post("/projects/library/files", data=_tar(("b.txt", BODY, tarfile.REGTYPE)), content_type="application/x-tar").status_code == 200
+        assert http.put("/projects/library/tables/t", json=[{"a": 1}]).status_code == 200
+        assert shown() == ("My Library", "Books")
+        answer = http.post("/projects", json={"project_id": "library", "display_name": "Library"}).get_json()
+        assert (answer["display_name"], answer["description"]) == shown() == ("Library", "Books")
+        http.post("/projects", json={"project_id": "library", "description": ""})
+        assert shown() == ("Library", "")
+    finally:
+        DuckLake.close_pg_pool()
+        with psycopg.connect(info, autocommit=True) as conn:
+            conn.execute(f"DROP DATABASE {name} WITH (FORCE)")

@@ -1142,8 +1142,8 @@ def projects_collection():
     elif request.method == "POST":
         body = request.get_json(silent=True) or {}
         project_id = body.get("project_id", "").strip()
-        display_name = body.get("display_name", "").strip() or project_id
-        description = body.get("description", "").strip()
+        display_name = (body.get("display_name") or "").strip() or None  # one that isn't given stays as it is
+        description = body["description"].strip() if isinstance(body.get("description"), str) else None
         
         if not project_id:
             return jsonify({"status": "error", "error": "'project_id' is required"}), 400
