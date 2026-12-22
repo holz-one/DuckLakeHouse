@@ -17,7 +17,7 @@ For network topology, dual-Ethernet bridge (`br0`), NAT masquerading, firewall r
 | **Storage Location** | **`/srv/postgresql/16/main`** | Located on 476 GB NVMe drive (`nvme0n1p1`, >450 GB free) |
 | **Database Port** | **`5432`** | Standard PostgreSQL TCP port |
 | **Web Admin Interface** | **Adminer 4.8.1** (Port `8080`) | Powered by PHP 8.3 CLI with Dracula dark theme |
-| **Primary User / DB** | **`orangepi` / `orangepi`** | Superuser / owner role for local applications |
+| **Primary User / DB** | **`orangepi` / `orangepi`** | Superuser, for the lake's catalog and administration. Apps get [accounts of their own](#4-a-database-and-account-for-an-app) |
 
 ---
 
@@ -57,6 +57,9 @@ local   all             postgres                                peer
 local   all             orangepi                                peer
 host    all             orangepi        127.0.0.1/32            scram-sha-256
 host    all             orangepi        ::1/128                 scram-sha-256
+host    all             orangepi        10.0.2.0/24             scram-sha-256   # not with --local-only
+# One line for each app with a database of its own:
+host    basedknowledge  basedknowledge  10.0.2.0/24             scram-sha-256
 ```
 
 ### Authentication Policy Matrix
@@ -65,14 +68,56 @@ host    all             orangepi        ::1/128                 scram-sha-256
 | :--- | :--- | :--- | :--- |
 | **DuckLake Server (`aisrv`)** | `/var/run/postgresql` (Unix Socket) | **`peer`** | Zero-password local socket access for `orangepi` / `postgres` only |
 | **Local TCP Loopback** | `127.0.0.1:5432` | **`scram-sha-256`** | Password-authenticated loopback access for local Adminer UI |
-| **External / LAN Networks** | `br0` (`10.0.2.x`), `wlan0` | **DISABLED** | `listen_addresses = 'localhost'` + `iptables` DROP on non-loopback port 5432 |
+| **Wired network** | `br0` (`10.0.2.0/24`) | **`scram-sha-256`** | Apps with an account of their own, each for one database. Disabled with `--local-only` |
+| **Wi-Fi and routed networks** | `wlan0` | **DISABLED** | `iptables` drops port 5432, and `pg_hba.conf` has no line for other addresses |
 
 > [!NOTE]
-> Network connections to port 5432 are disabled both in PostgreSQL (`listen_addresses = 'localhost'`) and at the kernel firewall level (`iptables` dropping port 5432 on all non-loopback interfaces). External applications interact with the metadata catalog and data lake via the DuckLake REST API / Python SDK on port `5000`. See [Network](16-network.md) for firewall details.
+> Only devices connected directly to the wired network reach port 5432. With `--local-only`, nothing outside the server does (`listen_addresses = 'localhost'`, and `iptables` drops the port on every other interface). Apps use the lake through the REST API or Python client on port `5000`, and never need the catalog database. See [Network](16-network.md) for firewall details.
 
 ---
 
-## 4. Adminer Web Interface
+## 4. A Database and Account for an App
+
+An app that needs PostgreSQL itself, for example to search embeddings with `pgvector`, gets its own database and its own account. Don't give apps the `orangepi` account, and don't use `trust` for it: it is a superuser, so whoever connects with it can read and delete every database, including the lake's catalog, and run commands on the server.
+
+This example is the `basedknowledge` database of [BasedKnowledge](https://github.com/holz-one/BasedKnowledge). Run it on the server:
+
+```bash
+# 1. The database, closed to other accounts, with pgvector (only a superuser can add it)
+createdb basedknowledge
+psql -d basedknowledge -c 'CREATE EXTENSION IF NOT EXISTS vector'
+psql -d basedknowledge -c 'REVOKE ALL ON DATABASE basedknowledge FROM PUBLIC'
+
+# 2. The account, without special rights. \password asks for the password, so it isn't kept in the shell's history
+createuser --no-superuser --no-createdb --no-createrole basedknowledge
+psql -d basedknowledge -c 'GRANT CONNECT, TEMPORARY ON DATABASE basedknowledge TO basedknowledge'
+psql -d basedknowledge -c 'GRANT CREATE ON SCHEMA public TO basedknowledge'
+psql -c '\password basedknowledge'
+
+# 3. Let it in from the wired network, to this database only
+sudo cp -p /etc/postgresql/16/main/pg_hba.conf{,.$(date +%Y%m%d-%H%M%S).bak}
+echo 'host    basedknowledge  basedknowledge  10.0.2.0/24             scram-sha-256' | sudo tee -a /etc/postgresql/16/main/pg_hba.conf
+sudo -u postgres psql -c 'SELECT line_number, error FROM pg_hba_file_rules WHERE error IS NOT NULL'   # must be empty
+sudo systemctl reload postgresql
+```
+
+If the tables were made with another account, give them to the new one: `ALTER TABLE document_embeddings OWNER TO basedknowledge;`
+
+From another machine on the wired network:
+
+```bash
+psql -h 10.0.2.1 -U basedknowledge -d basedknowledge
+```
+
+* **Use the address `10.0.2.1`.** A name such as `ducklake.lab.<your-domain>` may lead to the Wi-Fi address, where the port is closed.
+* **`setup_postgres_server.sh` and `install.sh` write `pg_hba.conf` anew.** After running one of them, add the lines of your apps again (step 3).
+* **To change a password,** run `psql -c '\password basedknowledge'` and update the app's `.env`.
+* **To remove an app,** delete its line, reload, and run `dropdb basedknowledge` and `dropuser basedknowledge`. This deletes its data.
+* The connection is not encrypted unless `ssl` is on (`--mtls`), but the password itself is never sent.
+
+---
+
+## 5. Adminer Web Interface
 
 Adminer provides a lightweight, responsive web management interface for PostgreSQL, running as a systemd service (`adminer.service`) via the PHP 8.3 CLI built-in web server:
 
@@ -89,7 +134,7 @@ PHP applications default `localhost` to UNIX sockets, which triggers PostgreSQL 
 
 ---
 
-## 5. Working with PostgreSQL & `pgvector`
+## 6. Working with PostgreSQL & `pgvector`
 
 ### A. Terminal Access (on the board)
 Connect directly without a password using Linux peer authentication:
@@ -100,7 +145,7 @@ psql
 ### B. Setting or Changing the User Password
 To change the password for `orangepi` (used for Adminer and TCP logins):
 ```bash
-psql -c "ALTER USER orangepi WITH PASSWORD 'new_password_here';"
+psql -c '\password orangepi'
 ```
 
 ### C. Local Python Client Example (`psycopg` + `pgvector` on RV2)
@@ -156,8 +201,8 @@ CREATE INDEX ON sample_vectors USING hnsw (embedding vector_cosine_ops);
 import psycopg
 from pgvector.psycopg import register_vector
 
-# Connect over TCP:
-conn = psycopg.connect("host=10.0.2.1 dbname=orangepi user=orangepi")
+# From the wired network, with the app's own account (see section 4):
+conn = psycopg.connect("host=10.0.2.1 dbname=basedknowledge user=basedknowledge password=...")
 register_vector(conn)
 
 with conn.cursor() as cur:
@@ -168,7 +213,7 @@ with conn.cursor() as cur:
 
 ---
 
-## 6. Automated Setup Script (`setup_postgres_server.sh`)
+## 7. Automated Setup Script (`setup_postgres_server.sh`)
 
 An automated, idempotent installer script is located at `/cluster/setup_postgres_server.sh`.
 
@@ -188,7 +233,7 @@ sudo PG_PASSWORD="my_secure_password" /cluster/setup_postgres_server.sh
 
 ---
 
-## 7. Service Management & Maintenance
+## 8. Service Management & Maintenance
 
 ### Check Service Status
 ```bash
@@ -222,7 +267,7 @@ psql -U orangepi -d orangepi -c "SELECT pg_size_pretty(pg_database_size('orangep
 
 ---
 
-## 8. Universal Dataset Importer (`pg_import.py`)
+## 9. Universal Dataset Importer (`pg_import.py`)
 
 A high-performance CLI utility is available at `/cluster/pg_import.py` to import tabular datasets directly into PostgreSQL.
 

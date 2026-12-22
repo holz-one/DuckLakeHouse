@@ -133,17 +133,17 @@ To maintain security while allowing open development on the wired subnet, incomi
 | **`53`** | AdGuard DNS Resolver | **Allowed** (LAN DNS) | **Allowed** (Cluster DNS) | **Allowed** |
 | **`3000`** | AdGuard Home Web UI | **Allowed** | **Allowed** | **Allowed** |
 | **`5000`** | DuckLakeHouse | **Allowed** (AI gated to CIDRs unless `allow_remote_ai` is ON) | **Allowed** (Full API & Chat) | **Allowed** |
-| **`5432`** | PostgreSQL Database | **BLOCKED (DROP)** | **BLOCKED (DROP)** | **Loopback / Unix Socket Only** |
+| **`5432`** | PostgreSQL Database | **BLOCKED (DROP)** | **Allowed** (password; blocked with `--local-only`) | **Allowed** |
 | **`8080`** | Adminer Database UI | **Allowed** (Auth required) | **Allowed** (Auth required) | **Allowed** |
 
 ### Database Protection Rule
 
-PostgreSQL is bound strictly to `localhost` (`listen_addresses = 'localhost'`) with no remote `pg_hba.conf` entries, and TCP port `5432` is dropped on all non-loopback interfaces at the packet filter level:
+Only devices connected directly to the wired network can reach PostgreSQL. TCP port `5432` is dropped on the Wi-Fi interface, and `pg_hba.conf` accepts only `10.0.2.0/24`, with a password:
 ```bash
-sudo iptables -I INPUT ! -i lo -p tcp --dport 5432 -j DROP
+sudo iptables -I INPUT -i wlan0 -p tcp --dport 5432 -j DROP
 ```
 
-This ensures PostgreSQL is accessed exclusively by the local DuckLake engine (via Unix domain socket `peer` auth) with zero external or LAN network exposure.
+With `setup_postgres_server.sh --local-only`, PostgreSQL listens on `localhost` only and the port is dropped on every other interface (`! -i lo`). The lake itself always uses the local Unix socket. To give an app a database, see [PostgreSQL](15-postgresql.md#4-a-database-and-account-for-an-app).
 
 ---
 
