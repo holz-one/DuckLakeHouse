@@ -2912,14 +2912,18 @@ class DuckLakeEngine:
             logger.debug(f"Failed to list projects from PG: {e}")
         return projects
 
-    def create_project(self, project_id: str, display_name: Optional[str] = None, description: str = "") -> Dict[str, Any]:
-        """Registers a project partition and creates its DuckLake schemas in Silver & Gold."""
+    def create_project(self, project_id: str, display_name: Optional[str] = None, description: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Registers a project partition and creates its DuckLake schemas in Silver & Gold. Every upload does this,
+        so a project that is there already keeps its name and description where none is given.
+        """
         sanitized_id = self.sanitize_table_name(project_id)
         if not sanitized_id:
             return {"status": "error", "error": "Invalid project_id"}
 
         pid, schema_name = self._project_to_schema(sanitized_id)
-        display = display_name.strip() if display_name else pid
+        name = (display_name or "").strip() or None
+        display, about = name or pid, description or ""
 
         conn = self._get_conn()
         for dl in self.ducklake_sources:
@@ -2936,15 +2940,17 @@ class DuckLakeEngine:
                 with pg_conn.cursor() as cur:
                     cur.execute(
                         """
-                        INSERT INTO warehouse.projects (project_id, display_name, description, updated_at)
+                        INSERT INTO warehouse.projects AS p (project_id, display_name, description, updated_at)
                         VALUES (%s, %s, %s, CURRENT_TIMESTAMP)
                         ON CONFLICT (project_id) DO UPDATE SET
-                            display_name = EXCLUDED.display_name,
-                            description = EXCLUDED.description,
-                            updated_at = CURRENT_TIMESTAMP;
+                            display_name = COALESCE(%s, p.display_name),
+                            description = COALESCE(%s, p.description),
+                            updated_at = CURRENT_TIMESTAMP
+                        RETURNING display_name, description;
                         """,
-                        (pid, display, description),
+                        (pid, display, about, name, description),
                     )
+                    display, about = cur.fetchone()
                     pg_conn.commit()
         except Exception as e:
             logger.debug(f"PG project insert deferred: {e}")
@@ -2954,7 +2960,7 @@ class DuckLakeEngine:
             "project_id": pid,
             "schema_name": schema_name,
             "display_name": display,
-            "description": description,
+            "description": about,
             "silver_dir": self._lake_folder(self.silver_dir, schema_name),
             "gold_dir": self._lake_folder(self.gold_dir, schema_name),
             "warehouse_dir": self._shown_project_dir(pid),
