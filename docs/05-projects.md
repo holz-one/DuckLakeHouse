@@ -27,6 +27,44 @@ curl -X POST http://192.168.18.15:5000/projects \
   }'
 ```
 
+### Set Up a Project for an App (`POST /projects/setup`)
+Creates the project and, if you ask for them, a PostgreSQL database and an API key. The answer has the lines for the app's `.env` file. In the console, use **Projects → New Project**.
+
+This is for administrators, so [sign in](04-sign-in-and-api-keys.md#admin-sign-in) first (`-b jar` sends the session). API keys can't use it.
+```bash
+curl -b jar -X POST http://10.0.2.1:5000/projects/setup \
+  -H "Content-Type: application/json" \
+  -d '{"project_id": "recipes", "display_name": "Recipes",
+       "ducklake": true, "warehouse": true, "postgres": {"pgvector": true}, "api_key": true}'
+```
+
+| Option | If left out | What it makes |
+| :--- | :--- | :--- |
+| `ducklake` | `true`, if the server has a lake | The project's Silver and Gold schemas |
+| `warehouse` | `true` | Its Warehouse folder |
+| `postgres` | `false` | A database and an account, both named after the project. `true` includes `pgvector`; `{"pgvector": false}` leaves it out |
+| `api_key` | `false` | A key named after the project. Without `ducklake` it is a **Warehouse files only** key |
+
+`env` in the answer uses the same names for every project:
+```bash
+# Tuesday, December 22, 2026 at 05:10 PM EST: project recipes on DuckLakeHouse
+DUCKLAKE_BASE_URL="https://ducklake.lab.<your-domain>"
+DUCKLAKE_PROJECT="recipes"
+DUCKLAKE_API_KEY="dlh_..."
+PG_HOST="10.0.2.1"
+PG_PORT="5432"
+PG_DB="recipes"
+PG_USER="recipes"
+PG_PASSWORD="..."
+```
+
+* **The password and key are shown once.** The server keeps only hashes of them.
+* **`notes`** says what is still missing, such as the line in `pg_hba.conf` that lets project accounts in. See [PostgreSQL](15-postgresql.md#4-a-database-and-account-for-an-app).
+* **The API key isn't limited to its project.** Like every key, it can use the data of all projects.
+* **Nothing existing is taken over.** If the database, account or key is there already, the answer is `409` and nothing changes. If a step fails, a new database, account and key are removed again.
+* **Turning `ducklake` or `warehouse` off** only means it isn't made now. An upload to the project makes it later.
+* `DUCKLAKE_BASE_URL` is `server.console_url` from `server.yaml`, or else the address you used. `PG_HOST` is `postgres.apps_host`, or else the server's address in `postgres.allowed_cidrs`.
+
 ### Inspect Project Details & Assets (`GET /projects/<project_id>`)
 Returns metadata, table catalog, raw file list, and copyable integration snippets for that project:
 ```bash
@@ -38,6 +76,7 @@ Unassigns project tables/files to default, or purges them from disk if `?purge=t
 ```bash
 curl -X DELETE "http://192.168.18.15:5000/projects/iot_sensors?purge=false"
 ```
+The project's PostgreSQL database and API key stay, even with `purge=true`. Revoke the key in **Settings**, and remove the database [on the server](15-postgresql.md#4-a-database-and-account-for-an-app).
 
 ## Archiving Data to a Project (For External Applications)
 

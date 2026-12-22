@@ -1,7 +1,7 @@
 # Web console
 
 Open `http://<server-ip>:5000/` (or `https://ducklake.lab.<your-domain>` when HTTPS is configured via [HTTPS certificates](17-https-certificates.md)) in any web browser to access the unified dashboard:
-- **📁 Projects Tab:** View all project partitions, create new projects, inspect project assets, and copy Python SDK / REST snippets.
+- **📁 Projects Tab:** View all project partitions, create new projects (with a PostgreSQL database, API key and `.env` lines if you like), inspect project assets, and copy Python SDK / REST snippets.
 - **🦆 Analytics Tab:** Filter DuckLake Parquet tables by project/search, download Parquet files, manage snapshots/compaction/inlined flush, and open the interactive DuckDB SQL Console modal.
 - **📦 Warehouse Tab:** Browse recursive `/srv/Warehouse` categories and raw files, filter by category/project/format, preview text/log files, convert to Parquet, download, or delete.
 - **📥 Import Tab:** Global data ingestion into DuckLake Parquet tables, JSON record streams, and raw `/srv/Warehouse` files.

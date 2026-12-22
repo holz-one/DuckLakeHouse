@@ -1181,9 +1181,39 @@
                 <label class="form-label">Description</label>
                 <textarea id="newProjDesc" class="form-input" style="height: 60px;" placeholder="Dataset partition purpose, apps writing to this project..."></textarea>
             </div>
+            <div class="form-group">
+                <label class="form-label">What the app needs</label>
+                <div style="display:grid; gap:6px; font-size:0.85rem;">
+                    <label data-needs-lake><input type="checkbox" id="newProjLake"> DuckLake tables</label>
+                    <label><input type="checkbox" id="newProjWarehouse"> Warehouse files</label>
+                    <label><input type="checkbox" id="newProjPg" onchange="document.getElementById('newProjVector').disabled = !this.checked"> PostgreSQL database with an account of its own</label>
+                    <label style="margin-left:22px;"><input type="checkbox" id="newProjVector"> pgvector, for searching embeddings</label>
+                    <label><input type="checkbox" id="newProjKey"> API key</label>
+                </div>
+            </div>
+            <div id="newProjMsg" style="font-size:0.85rem; color:var(--accent-red, #f85149);"></div>
             <div class="btn-group" style="justify-content: flex-end;">
                 <button class="btn" onclick="closeModal('createProjectModal')">Cancel</button>
-                <button class="btn btn-primary" onclick="submitCreateProject()">Create Project</button>
+                <button class="btn btn-primary" id="newProjSubmit" onclick="submitCreateProject()">Create Project</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 1b. The new project's .env lines, shown once -->
+    <div id="projectEnvModal" class="modal-backdrop">
+        <div class="modal-box">
+            <div class="modal-header">
+                <h3>✅ Project <span id="projectEnvName" style="color:var(--accent-blue)"></span> is ready</h3>
+                <button class="modal-close" onclick="closeProjectEnv()">&times;</button>
+            </div>
+            <p style="font-size:0.85rem; color:#8b949e;">
+                Add these lines to the app's <code>.env</code> file. <b>Copy them now:</b> the password and key can't be shown again.
+            </p>
+            <pre id="projectEnvValue" class="code-block" style="max-height:260px; font-size:0.8rem;"></pre>
+            <ul id="projectEnvNotes" style="font-size:0.82rem; color:#8b949e; padding-left:18px; overflow-wrap:anywhere;"></ul>
+            <div class="btn-group" style="justify-content: flex-end;">
+                <button class="btn" onclick="copyCodeBlock('projectEnvValue')">📋 Copy</button>
+                <button class="btn btn-primary" onclick="closeProjectEnv()">Done</button>
             </div>
         </div>
     </div>
@@ -1928,6 +1958,11 @@
             document.getElementById('newProjId').value = '';
             document.getElementById('newProjDisplay').value = '';
             document.getElementById('newProjDesc').value = '';
+            document.getElementById('newProjMsg').textContent = '';
+            document.getElementById('newProjLake').checked = hasLake;
+            for (const [id, on] of [['newProjWarehouse', true], ['newProjPg', false], ['newProjVector', true], ['newProjKey', false]])
+                document.getElementById(id).checked = on;
+            document.getElementById('newProjVector').disabled = true;
             document.getElementById('createProjectModal').classList.add('open');
         }
 
@@ -1936,33 +1971,51 @@
             const display = document.getElementById('newProjDisplay').value.trim();
             const desc = document.getElementById('newProjDesc').value.trim();
 
-            if (!pid) {
-                alert("Project identifier (slug) is required.");
-                return;
-            }
+            const on = id => document.getElementById(id).checked;
+            const msg = document.getElementById('newProjMsg');
+            msg.textContent = pid ? '' : 'Enter a project identifier.';
+            if (!pid) return;
 
+            // Without a new account or key this is an ordinary project, which needs no sign-in
+            const plain = !on('newProjPg') && !on('newProjKey') && on('newProjWarehouse') && on('newProjLake') === hasLake;
+            const body = { project_id: pid, display_name: display || pid, description: desc };
+            if (!plain) Object.assign(body, {
+                ducklake: on('newProjLake'), warehouse: on('newProjWarehouse'), api_key: on('newProjKey'),
+                postgres: on('newProjPg') && { pgvector: on('newProjVector') }
+            });
+            const button = document.getElementById('newProjSubmit');
+            button.disabled = true;
             try {
-                const res = await fetch('/projects', {
+                const res = await fetch(plain ? '/projects' : '/projects/setup', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        project_id: pid,
-                        display_name: display || pid,
-                        description: desc
-                    })
+                    body: JSON.stringify(body)
                 });
                 const data = await res.json();
-                if (data.status === 'success') {
-                    closeModal('createProjectModal');
-                    fetchProjects();
-                    fetchCatalog();
-                    fetchStatus();
-                } else {
-                    alert("Error: " + data.error);
+                if (data.status !== 'success') {
+                    msg.textContent = data.error;
+                    return;
                 }
+                closeModal('createProjectModal');
+                if (data.env) {
+                    document.getElementById('projectEnvName').textContent = data.project_id;
+                    document.getElementById('projectEnvValue').textContent = data.env;
+                    document.getElementById('projectEnvNotes').innerHTML = data.notes.map(n => `<li>${escapeHtml(n)}</li>`).join('');
+                    openModal('projectEnvModal');
+                }
+                fetchProjects();
+                fetchCatalog();
+                fetchStatus();
             } catch (err) {
-                alert("Failed to create project: " + err.message);
+                msg.textContent = 'Could not create the project: ' + err.message;
+            } finally {
+                button.disabled = false;
             }
+        }
+
+        function closeProjectEnv() {
+            document.getElementById('projectEnvValue').textContent = '';
+            closeModal('projectEnvModal');
         }
 
         async function deleteProject(pid) {

@@ -69,6 +69,7 @@ def load_server_config(filepath: Optional[Path] = None) -> Dict[str, Any]:
             "password": "",
             "network_mode": "trusted_network",
             "allowed_cidrs": ["127.0.0.1/32", "::1/128", "10.0.2.0/24"],
+            "apps_host": "",  # empty = this server's address in allowed_cidrs
             "sslmode": "prefer",
             "sslrootcert": "",
             "sslcert": "",

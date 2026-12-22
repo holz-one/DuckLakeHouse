@@ -64,6 +64,7 @@ import file_links
 import helpers
 import nodes
 import ownership
+import project_setup
 import server_config
 import totp_qr
 import uploads
@@ -399,7 +400,7 @@ ADMIN_ENDPOINTS = {
     "certs_create_token_endpoint", "certs_revoke_token_endpoint",
     "local_ca_init_endpoint", "local_ca_certs_collection", "local_ca_cert_revoke",
     "local_ca_cert_delete", "local_ca_cert_install_token",
-    "api_keys_collection", "api_key_item",
+    "api_keys_collection", "api_key_item", "project_setup_endpoint",
     "nodes_collection", "node_item", "node_helper", "node_status", "node_tables", "node_copy",
     "node_warehouse", "node_warehouse_files", "node_warehouse_preview", "node_warehouse_link",
 }
@@ -1151,6 +1152,101 @@ def projects_collection():
         res = ducklake_engine.create_project(project_id, display_name, description)
         status_code = 200 if res.get("status") == "success" else 400
         return jsonify(res), status_code
+
+@app.route("/projects/setup", methods=["POST"])
+def project_setup_endpoint():
+    """
+    Makes a project with what its app needs, and returns the lines for the app's .env file once. For admins
+    only, unlike POST /projects, which every upload uses: this creates accounts and keys.
+    """
+    body = request.get_json(silent=True)
+    try:
+        if not isinstance(body, dict):
+            raise project_setup.SetupError("Send a JSON object")
+        return _setup_project(body)
+    except project_setup.SetupError as e:
+        return jsonify({"status": "error", "error": str(e)}), e.status
+
+
+def _setup_project(body: Dict[str, Any]):
+    def option(name: str, default: bool) -> bool:
+        value = body.get(name, default)
+        if not isinstance(value, bool):
+            raise project_setup.SetupError(f"'{name}' must be true or false")
+        return value
+
+    def text(name: str) -> Optional[str]:
+        value = body.get(name)
+        if value is not None and not isinstance(value, str):
+            raise project_setup.SetupError(f"'{name}' must be text")
+        return value.strip() if value is not None else None
+
+    if not text("project_id"):
+        raise project_setup.SetupError("'project_id' is required")
+    name = sanitize_ident(text("project_id"), "p")
+    project_setup.check_name(name)
+    display_name, description = text("display_name"), text("description")
+    has_lake = bool(ducklake_engine.ducklake_sources)
+    lake, warehouse, api_key = option("ducklake", has_lake), option("warehouse", True), option("api_key", False)
+    postgres = body.get("postgres", False)
+    if isinstance(postgres, dict) and set(postgres) <= {"pgvector"} and isinstance(postgres.get("pgvector", True), bool):
+        pgvector, postgres = postgres.get("pgvector", True), True
+    elif isinstance(postgres, bool):
+        pgvector = True
+    else:
+        raise project_setup.SetupError("'postgres' must be true, false or {\"pgvector\": true or false}")
+
+    # Everything that can be refused is refused here, before anything is made
+    if lake and not has_lake:
+        raise project_setup.SetupError(NO_LAKE, 409)
+    if api_key and not (lake or warehouse):
+        raise project_setup.SetupError("An API key needs 'ducklake' or 'warehouse'")
+    if api_key and any(k["app_name"].lower() == name for k in auth_store().list_api_keys()):
+        raise project_setup.SetupError(f"'{name}' already has an API key. Revoke it first to make a new one.", 409)
+    if postgres:
+        project_setup.check_database(CONFIG, name, pgvector)
+
+    database = key = None
+    try:
+        if postgres:
+            password = project_setup.create_database(CONFIG, name, pgvector)
+            database = {"host": project_setup.postgres_host(CONFIG), "port": int(CONFIG["postgres"].get("port") or 5432),
+                        "database": name, "user": name, "password": password}
+        if api_key:
+            try:
+                key = auth_store().create_api_key(name, warehouse_only=not lake)
+            except ValueError as e:
+                raise project_setup.SetupError(str(e), 409)
+        project = ducklake_engine.create_project(name, display_name or None, description, lake=lake, warehouse=warehouse)
+        if project.get("status") != "success":
+            raise project_setup.SetupError(project.get("error") or "Could not make the project", 500)
+    except Exception:
+        if key:
+            for made in auth_store().list_api_keys():
+                if made["app_name"] == name:
+                    auth_store().revoke_api_key(made["id"])
+        if database:
+            try:
+                project_setup.drop_new_database(CONFIG, name)
+            except Exception as e:
+                logger.error(f"Could not remove the new database '{name}' after a failed setup: {e}")
+        raise
+
+    notes = project_setup.access_notes(CONFIG, database["host"]) if database else []
+    if key:
+        notes.append("The API key isn't limited to this project: it can use " +
+                     ("the tables and files of every project." if lake else "the Warehouse files of every project."))
+    base_url = str(CONFIG["server"].get("console_url") or "").strip() or request.host_url
+    made = {"ducklake": lake, "warehouse": warehouse, "postgres": bool(database), "pgvector": bool(database) and pgvector,
+            "api_key": bool(key)}
+    logger.info(f"Project '{name}' set up from {get_client_ip()}: {', '.join(k for k, v in made.items() if v) or 'name only'}")
+    response = jsonify({
+        "status": "success", "project_id": name, "display_name": project["display_name"], "description": project["description"],
+        "options": made, "env": project_setup.env_block(name, base_url, key, database, lake=lake or warehouse), "notes": notes,
+    })
+    response.headers["Cache-Control"] = "no-store"
+    return response, 201
+
 
 @app.route("/projects/<project_id>", methods=["GET", "DELETE"])
 def project_item(project_id):
@@ -2475,6 +2571,17 @@ def generate_service_manifest(client_ip: str) -> Dict[str, Any]:
                 "curl_example": "curl -X POST http://<host>:5000/projects -H 'Content-Type: application/json' -d '{\"project_id\":\"my_app\"}'"
             },
             {
+                "path": "/projects/setup",
+                "method": "POST",
+                "content_type": "application/json",
+                "description": "For administrators: create a project with an optional PostgreSQL database (pgvector) and API key. "
+                               "Returns the lines for the app's .env file once.",
+                "body_example": {"project_id": "my_app", "ducklake": True, "warehouse": True,
+                                 "postgres": {"pgvector": True}, "api_key": True},
+                "curl_example": "curl -b jar -X POST http://<host>:5000/projects/setup -H 'Content-Type: application/json' "
+                                "-d '{\"project_id\":\"my_app\",\"postgres\":true,\"api_key\":true}'"
+            },
+            {
                 "path": "/projects/<project_id>",
                 "method": "GET",
                 "description": "Get details, table list, and file list for a specific project partition.",
@@ -2888,6 +2995,34 @@ def generate_openapi_spec() -> Dict[str, Any]:
                         }
                     },
                     "responses": {"201": {"description": "Project created"}}
+                }
+            },
+            "/projects/setup": {
+                "post": {
+                    "summary": "Create a project with a database, API key and .env lines (administrators)",
+                    "requestBody": {
+                        "required": True,
+                        "content": {"application/json": {"schema": {
+                            "type": "object",
+                            "properties": {
+                                "project_id": {"type": "string"},
+                                "display_name": {"type": "string"},
+                                "description": {"type": "string"},
+                                "ducklake": {"type": "boolean"},
+                                "warehouse": {"type": "boolean"},
+                                "postgres": {"oneOf": [
+                                    {"type": "boolean"},
+                                    {"type": "object", "properties": {"pgvector": {"type": "boolean"}}},
+                                ]},
+                                "api_key": {"type": "boolean"}
+                            },
+                            "required": ["project_id"]
+                        }}}
+                    },
+                    "responses": {
+                        "201": {"description": "Project created. 'env' holds its secrets, which are not shown again"},
+                        "409": {"description": "The database, account or API key exists already. Nothing was changed"}
+                    }
                 }
             },
             "/projects/{project_id}": {

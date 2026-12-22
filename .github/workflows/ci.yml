@@ -18,7 +18,7 @@ jobs:
         python-version: ["3.11", "3.12"]  # oldest supported; Orange Pi RV2
     services:
       postgres:
-        image: postgres:16-alpine
+        image: pgvector/pgvector:0.6.0-pg16  # the version on the Orange Pi RV2
         env:
           POSTGRES_PASSWORD: test
         ports: ["5432:5432"]
