@@ -1,10 +1,10 @@
-# Home Lab HTTPS, Wildcard Certificates & CA Architecture (`CA.md`)
+# Home Lab HTTPS, Wildcard Certificates & CA Architecture
 
 This guide explains how **two complementary certificate layers** work together in DuckLake:
 1. **Publicly Trusted Wildcard HTTPS (Let's Encrypt + Caddy)** for `*.lab.<your-domain>` browser access without self-signed warnings.
 2. **Private Local Internal CA (`CertManager` Local Root CA)** for issuing **PostgreSQL server/client certs**, **service-to-service App mTLS keys**, **browser `.p12` client authentication bundles**, and **internal LAN IP certs**.
 
-For LAN routing, bridge networking, firewall hardening, and AdGuard Home DNS setup, refer to [NETWORK.md](NETWORK.md).
+For LAN routing, bridge networking, firewall hardening, and AdGuard Home DNS setup, refer to [Network](16-network.md).
 
 ---
 

@@ -1849,7 +1849,7 @@ def download_android_app():
     """The Android app, if it has been built for this server: clients/android/build.sh puts it here."""
     apk = BASE_DIR / "clients" / "android" / "warehouse-upload.apk"
     if not apk.is_file():
-        return jsonify({"status": "error", "error": "The Android app has not been built for this server. See clients/android/README.md."}), 404
+        return jsonify({"status": "error", "error": "The Android app has not been built for this server. See docs/10-android-app.md."}), 404
     return send_file(apk, mimetype="application/vnd.android.package-archive", as_attachment=True,
                      download_name="warehouse-upload.apk", max_age=0)
 
@@ -1858,7 +1858,7 @@ def download_android_app():
 # ------------------------------------------------------------------------------
 @app.route("/viewer", methods=["GET"])
 def viewer_page():
-    """Browse a project's files, and look at mail, documents, pictures and the rest. See VIEWER.md."""
+    """Browse a project's files, and look at mail, documents, pictures and the rest. See docs/09-viewer.md."""
     nonce = secrets.token_urlsafe(18)
     files = file_server_url()
     origin = "{0.scheme}://{0.netloc}".format(urlsplit(files)) if files else ""

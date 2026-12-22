@@ -2,7 +2,7 @@
 
 This document details the configuration, architecture, storage placement, client authentication, and administration of the PostgreSQL 16 database and Adminer Web UI deployment on the Orange Pi RV2 (`riscv64`, 4 GB RAM).
 
-For network topology, dual-Ethernet bridge (`br0`), NAT masquerading, firewall rules, and AdGuard Home, refer to [NETWORK.md](NETWORK.md).
+For network topology, dual-Ethernet bridge (`br0`), NAT masquerading, firewall rules, and AdGuard Home, refer to [Network](16-network.md).
 
 ---
 
@@ -68,7 +68,7 @@ host    all             orangepi        ::1/128                 scram-sha-256
 | **External / LAN Networks** | `br0` (`10.0.2.x`), `wlan0` | **DISABLED** | `listen_addresses = 'localhost'` + `iptables` DROP on non-loopback port 5432 |
 
 > [!NOTE]
-> Network connections to port 5432 are disabled both in PostgreSQL (`listen_addresses = 'localhost'`) and at the kernel firewall level (`iptables` dropping port 5432 on all non-loopback interfaces). External applications interact with the metadata catalog and data lake via the DuckLake REST API / Python SDK on port `5000`. See [NETWORK.md](NETWORK.md) for firewall details.
+> Network connections to port 5432 are disabled both in PostgreSQL (`listen_addresses = 'localhost'`) and at the kernel firewall level (`iptables` dropping port 5432 on all non-loopback interfaces). External applications interact with the metadata catalog and data lake via the DuckLake REST API / Python SDK on port `5000`. See [Network](16-network.md) for firewall details.
 
 ---
 

@@ -1,8 +1,8 @@
 # Warehouse Upload for Android
 
 An app that uploads files of any size to the Warehouse, in the background, and shows the server's
-[viewer](../../VIEWER.md). How to use it is in
-[UPLOADS.md](../../UPLOADS.md). It uses only Android itself, no other libraries, and works on Android 8 and newer.
+[viewer](09-viewer.md). How to use it is in
+[Uploads](08-uploads.md). It uses only Android itself, no other libraries, and works on Android 8 and newer.
 
 ## Building
 

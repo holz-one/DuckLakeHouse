@@ -172,7 +172,7 @@ def claim(config: Dict[str, Any]):
         raise NotOwner(f"The lake was released by {row[1]}. To use it on this machine, run: python ownership.py take")
     if row[0] != me:
         raise NotOwner(f"The lake in this PostgreSQL database belongs to the server {row[1]}. Use another database "
-                       "(postgres.dbname), or move the lake here as described in TWO_MACHINES.md.")
+                       "(postgres.dbname), or move the lake here as described in docs/13-two-machines.md.")
 
 
 def release(config: Dict[str, Any]) -> str:

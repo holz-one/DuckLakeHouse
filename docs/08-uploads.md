@@ -5,7 +5,7 @@ already there are skipped. Both use the Warehouse file server, so uploads don't 
 
 Files go to a **project**: **Personal** for those that belong to no project, or one you choose from the list or
 make with **New project…**. Each project has its own folder, such as `personal`, and you can name a folder
-inside it, such as `documents`. To look at what is there, use the [Warehouse viewer](VIEWER.md).
+inside it, such as `documents`. To look at what is there, use the [Warehouse viewer](09-viewer.md).
 
 **First make a key** in the console, under **Settings**, for each device: tick **Warehouse files only**. A lost
 phone then can't reach your tables, and you can revoke its key alone. It can still read and change Warehouse files.
@@ -13,7 +13,7 @@ phone then can't reach your tables, and you can revoke its key alone. It can sti
 ## Android
 
 The Android app uploads in the background, also with the screen off, and can upload new photos and videos by
-itself. The server offers it once it has been built: see [clients/android/README.md](clients/android/README.md).
+itself. The server offers it once it has been built: see [Android app](10-android-app.md).
 
 1. Make the key on your computer. A code appears with it. Scan it with the phone's camera and open the link in Chrome.
 2. Tap **Open in the Android app**. Without the app, this downloads it: allow Chrome to install apps when Android
@@ -23,7 +23,7 @@ To upload, choose **Share > Warehouse** in the gallery or a file manager, or ope
 to the project chosen in the app, Personal unless you change it. Switch on **Upload new photos and videos** to keep
 the camera backed up: they go to the folder `phone` in the project, as `personal/phone/DCIM/Camera`, only
 on Wi-Fi unless you change it. You can choose whether the photos already on the phone go too.
-**Browse the Warehouse** opens the [viewer](VIEWER.md) in the app.
+**Browse the Warehouse** opens the [viewer](09-viewer.md) in the app.
 
 - The phone must reach the server: your home network, or a VPN to it.
 - A file with the same name as another one is kept as `name (2).jpg`. Nothing is replaced. A file that is there
