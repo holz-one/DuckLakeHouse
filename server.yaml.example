@@ -26,6 +26,7 @@ postgres:
     - "127.0.0.1/32"
     - "::1/128"
     - "10.0.2.0/24"
+  apps_host: ""             # PG_HOST in the .env lines of new projects. Empty = this server's address in allowed_cidrs
   sslmode: "prefer"         # Trusted network default; enforced verify-full/verify-ca in mtls mode
   sslrootcert: ""           # e.g. ~/.postgresql/root.crt
   sslcert: ""               # e.g. ~/.postgresql/postgresql.crt

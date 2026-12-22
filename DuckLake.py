@@ -2912,10 +2912,12 @@ class DuckLakeEngine:
             logger.debug(f"Failed to list projects from PG: {e}")
         return projects
 
-    def create_project(self, project_id: str, display_name: Optional[str] = None, description: Optional[str] = None) -> Dict[str, Any]:
+    def create_project(self, project_id: str, display_name: Optional[str] = None, description: Optional[str] = None,
+                       lake: bool = True, warehouse: bool = True) -> Dict[str, Any]:
         """
         Registers a project partition and creates its DuckLake schemas in Silver & Gold. Every upload does this,
         so a project that is there already keeps its name and description where none is given.
+        Without lake or warehouse that part isn't made yet; the first upload to it does so.
         """
         sanitized_id = self.sanitize_table_name(project_id)
         if not sanitized_id:
@@ -2926,10 +2928,10 @@ class DuckLakeEngine:
         display, about = name or pid, description or ""
 
         conn = self._get_conn()
-        for dl in self.ducklake_sources:
+        for dl in self.ducklake_sources if lake else []:
             self._ensure_project_schema(conn, dl["id"], schema_name)
 
-        if pid != "default":
+        if pid != "default" and warehouse:
             stores = self._stores(None, pid)
             store = stores[0]
             if store_online(store) and not store["read_only"] and not any(self._project_dir(w, pid).is_dir() for w in stores):

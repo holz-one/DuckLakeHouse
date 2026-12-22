@@ -185,6 +185,8 @@ local   all             ${DB_USER}                              peer
 hostssl all             ${DB_USER}      127.0.0.1/32            cert
 hostssl all             ${DB_USER}      ::1/128                 cert
 hostssl all             ${DB_USER}      ${PG_ALLOWED_CIDR}      cert
+# Accounts of projects (POST /projects/setup), each only to the database of the same name
+hostssl sameuser        +project_apps   ${PG_ALLOWED_CIDR}      scram-sha-256 clientcert=verify-ca
 EOF
 elif [ "$PG_NETWORK_MODE" = "trusted_network" ]; then
 cat << EOF > "$PG_HBA"
@@ -196,6 +198,9 @@ local   all             ${DB_USER}                              peer
 host    all             ${DB_USER}      127.0.0.1/32            scram-sha-256
 host    all             ${DB_USER}      ::1/128                 scram-sha-256
 host    all             ${DB_USER}      ${PG_ALLOWED_CIDR}      scram-sha-256
+# Accounts of projects (POST /projects/setup), each only to the database of the same name
+host    sameuser        +project_apps   127.0.0.1/32            scram-sha-256
+host    sameuser        +project_apps   ${PG_ALLOWED_CIDR}      scram-sha-256
 EOF
 else
 cat << EOF > "$PG_HBA"
@@ -205,6 +210,8 @@ local   all             postgres                                peer
 local   all             ${DB_USER}                              peer
 host    all             ${DB_USER}      127.0.0.1/32            scram-sha-256
 host    all             ${DB_USER}      ::1/128                 scram-sha-256
+# Accounts of projects (POST /projects/setup), each only to the database of the same name
+host    sameuser        +project_apps   127.0.0.1/32            scram-sha-256
 EOF
 fi
 chmod 640 "$PG_HBA"

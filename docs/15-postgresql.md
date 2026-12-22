@@ -58,8 +58,9 @@ local   all             orangepi                                peer
 host    all             orangepi        127.0.0.1/32            scram-sha-256
 host    all             orangepi        ::1/128                 scram-sha-256
 host    all             orangepi        10.0.2.0/24             scram-sha-256   # not with --local-only
-# One line for each app with a database of its own:
-host    basedknowledge  basedknowledge  10.0.2.0/24             scram-sha-256
+# Accounts of projects, each only to the database of the same name
+host    sameuser        +project_apps   127.0.0.1/32            scram-sha-256
+host    sameuser        +project_apps   10.0.2.0/24             scram-sha-256   # not with --local-only
 ```
 
 ### Authentication Policy Matrix
@@ -80,7 +81,20 @@ host    basedknowledge  basedknowledge  10.0.2.0/24             scram-sha-256
 
 An app that needs PostgreSQL itself, for example to search embeddings with `pgvector`, gets its own database and its own account. Don't give apps the `orangepi` account, and don't use `trust` for it: it is a superuser, so whoever connects with it can read and delete every database, including the lake's catalog, and run commands on the server.
 
-This example is the `basedknowledge` database of [BasedKnowledge](https://github.com/holz-one/BasedKnowledge). Run it on the server:
+**New projects:** tick **PostgreSQL database** under **Projects → New Project**, or use [`POST /projects/setup`](05-projects.md#set-up-a-project-for-an-app-post-projectssetup). It makes the database and account and returns the app's `.env` lines.
+
+One line in `pg_hba.conf` lets in the accounts of all projects, each only to the database of the same name (`sameuser`). `setup_postgres_server.sh` and `install.sh` write it. On a server set up before this, add it once:
+
+```bash
+sudo cp -p /etc/postgresql/16/main/pg_hba.conf{,.$(date +%Y%m%d-%H%M%S).bak}
+echo 'host    sameuser        +project_apps   10.0.2.0/24             scram-sha-256' | sudo tee -a /etc/postgresql/16/main/pg_hba.conf
+sudo -u postgres psql -c 'SELECT line_number, error FROM pg_hba_file_rules WHERE error IS NOT NULL'   # must be empty
+sudo systemctl reload postgresql
+```
+
+`project_apps` is a group without a login of its own. With `--mtls`, project accounts need their password and a client certificate from the Local CA.
+
+**By hand,** or for a database that exists already, such as `basedknowledge` of [BasedKnowledge](https://github.com/holz-one/BasedKnowledge):
 
 ```bash
 # 1. The database, closed to other accounts, with pgvector (only a superuser can add it)
@@ -94,11 +108,9 @@ psql -d basedknowledge -c 'GRANT CONNECT, TEMPORARY ON DATABASE basedknowledge T
 psql -d basedknowledge -c 'GRANT CREATE ON SCHEMA public TO basedknowledge'
 psql -c '\password basedknowledge'
 
-# 3. Let it in from the wired network, to this database only
-sudo cp -p /etc/postgresql/16/main/pg_hba.conf{,.$(date +%Y%m%d-%H%M%S).bak}
-echo 'host    basedknowledge  basedknowledge  10.0.2.0/24             scram-sha-256' | sudo tee -a /etc/postgresql/16/main/pg_hba.conf
-sudo -u postgres psql -c 'SELECT line_number, error FROM pg_hba_file_rules WHERE error IS NOT NULL'   # must be empty
-sudo systemctl reload postgresql
+# 3. Into the group that pg_hba.conf lets in. The first setup of a project makes the group; if there was none yet:
+#    createuser --no-login project_apps
+psql -c 'GRANT project_apps TO basedknowledge'
 ```
 
 If the tables were made with another account, give them to the new one: `ALTER TABLE document_embeddings OWNER TO basedknowledge;`
@@ -110,9 +122,9 @@ psql -h 10.0.2.1 -U basedknowledge -d basedknowledge
 ```
 
 * **Use the address `10.0.2.1`.** A name such as `ducklake.lab.<your-domain>` may lead to the Wi-Fi address, where the port is closed.
-* **`setup_postgres_server.sh` and `install.sh` write `pg_hba.conf` anew.** After running one of them, add the lines of your apps again (step 3).
+* **`setup_postgres_server.sh` and `install.sh` write `pg_hba.conf` anew.** The line for `+project_apps` is included; lines you added yourself are lost.
 * **To change a password,** run `psql -c '\password basedknowledge'` and update the app's `.env`.
-* **To remove an app,** delete its line, reload, and run `dropdb basedknowledge` and `dropuser basedknowledge`. This deletes its data.
+* **To remove an app's database,** run `dropdb basedknowledge` and `dropuser basedknowledge`. This deletes its data.
 * The connection is not encrypted unless `ssl` is on (`--mtls`), but the password itself is never sent.
 
 ---
