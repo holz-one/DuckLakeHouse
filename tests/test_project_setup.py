@@ -29,7 +29,9 @@ def test_key_and_env_lines(server):  # noqa: F811
     assert env["DUCKLAKE_PROJECT"] == "my_app" and env["DUCKLAKE_BASE_URL"] == "http://localhost"
     assert r.get_json()["env"].startswith("# ")
     assert server("GET", "/projects", key=env["DUCKLAKE_API_KEY"]).status_code == 200
-    assert "isn't limited to this project" in " ".join(r.get_json()["notes"])
+    # The key is only for this project
+    assert [k["projects"] for k in server("GET", "/api-keys").get_json()["keys"]] == [["my_app"]]
+    assert server("GET", "/projects/other", key=env["DUCKLAKE_API_KEY"]).get_json()["type"] == "project_key"
 
 
 def test_console_url_is_used(load_app):  # noqa: F811

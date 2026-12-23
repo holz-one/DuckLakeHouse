@@ -18,6 +18,7 @@ import base64
 import hashlib
 import hmac
 import ipaddress
+import json
 import logging
 import os
 import re
@@ -84,7 +85,8 @@ CREATE TABLE IF NOT EXISTS api_keys (
     last_used_ip TEXT,
     read_only INTEGER NOT NULL DEFAULT 0,
     network TEXT,
-    warehouse_only INTEGER NOT NULL DEFAULT 0
+    warehouse_only INTEGER NOT NULL DEFAULT 0,
+    projects TEXT
 );
 """
 
@@ -94,12 +96,23 @@ _NEW_KEY_COLUMNS = {
     "read_only": "INTEGER NOT NULL DEFAULT 0",
     "network": "TEXT",
     "warehouse_only": "INTEGER NOT NULL DEFAULT 0",
+    "projects": "TEXT",  # JSON list of project IDs; NULL = all projects
 }
 
 
 
 def _hash(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _projects(row) -> Optional[List[str]]:
+    """The projects a key is limited to, or None for all. A value that can't be read allows none."""
+    if row["projects"] is None:
+        return None
+    try:
+        return [str(p) for p in json.loads(row["projects"])]
+    except (TypeError, ValueError):
+        return []
 
 
 def _in_network(ip: str, network: str) -> bool:
@@ -223,10 +236,12 @@ class AuthStore:
 
     # -- Application API keys ----------------------------------------------
     def create_api_key(self, app_name: str, can_pull_certs: bool = False, read_only: bool = False,
-                       network: Optional[str] = None, warehouse_only: bool = False) -> str:
+                       network: Optional[str] = None, warehouse_only: bool = False,
+                       projects: Optional[List[str]] = None) -> str:
         """
         Creates an application's key and returns it. Only a hash is stored, so it cannot be shown again.
         With network, the key is only accepted from there. With warehouse_only, it can't reach the lake's tables.
+        With projects, it only has access to those.
         """
         network = str(network or "").strip() or None
         if network:
@@ -242,18 +257,25 @@ class AuthStore:
             if db.execute("SELECT 1 FROM api_keys WHERE app_name = ?", (app_name,)).fetchone():
                 raise ValueError(f"'{app_name}' already has a key. Revoke it first to make a new one.")
             db.execute(
-                "INSERT INTO api_keys (app_name, key_hash, key_hint, can_pull_certs, created_at, read_only, network, warehouse_only)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO api_keys (app_name, key_hash, key_hint, can_pull_certs, created_at, read_only, network, warehouse_only, projects)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (app_name, _hash(key), f"{key[:8]}...{key[-4:]}", int(can_pull_certs), time.time(),
-                 int(read_only), network, int(warehouse_only)),
+                 int(read_only), network, int(warehouse_only), None if projects is None else json.dumps(projects)),
             )
         return key
 
     def list_api_keys(self) -> List[Dict[str, Any]]:
         with self._db() as db:
-            return [{**dict(r), **{flag: bool(r[flag]) for flag in ("can_pull_certs", "read_only", "warehouse_only")}} for r in db.execute(
-                "SELECT id, app_name, key_hint, can_pull_certs, created_at, last_used_at, last_used_ip, read_only, network, warehouse_only"
+            return [{**dict(r), "projects": _projects(r), **{flag: bool(r[flag]) for flag in ("can_pull_certs", "read_only", "warehouse_only")}}
+                    for r in db.execute(
+                "SELECT id, app_name, key_hint, can_pull_certs, created_at, last_used_at, last_used_ip, read_only, network, warehouse_only, projects"
                 " FROM api_keys ORDER BY app_name")]
+
+    def limit_api_key(self, key_id: int, projects: Optional[List[str]]) -> bool:
+        """Limits a key to projects, or with None gives it all of them. The key itself stays the same."""
+        with self._db() as db:
+            return db.execute("UPDATE api_keys SET projects = ? WHERE id = ?",
+                              (None if projects is None else json.dumps(projects), key_id)).rowcount > 0
 
     def revoke_api_key(self, key_id: int) -> bool:
         with self._db() as db:
@@ -271,7 +293,8 @@ class AuthStore:
             now = time.time()
             if row["last_used_ip"] != client_ip or now - (row["last_used_at"] or 0) > 60:  # avoid a write per request
                 db.execute("UPDATE api_keys SET last_used_at = ?, last_used_ip = ? WHERE id = ?", (now, client_ip, row["id"]))
-            return {"app_name": row["app_name"], **{flag: bool(row[flag]) for flag in ("can_pull_certs", "read_only", "warehouse_only")}}
+            projects = _projects(row)
+            return {"app_name": row["app_name"], "projects": None if projects is None else frozenset(projects), **{flag: bool(row[flag]) for flag in ("can_pull_certs", "read_only", "warehouse_only")}}
 
     # -- Sign-in -----------------------------------------------------------
     def _start_session(self, db, email: str) -> str:

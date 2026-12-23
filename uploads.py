@@ -21,7 +21,7 @@ import shutil
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 from urllib.parse import urlencode
 
 from flask import jsonify, request
@@ -30,6 +30,7 @@ import file_links
 from DuckLake import StoreError, resolve_safe_path, store_online, store_root
 
 FOLDER = ".uploads"
+NOT_YOURS = "This API key has no access to the project of that file."
 MAX_PART = 64 * 1024 * 1024
 PART = 8 * 1024 * 1024  # what clients are told to send
 KEEP_DAYS = 7
@@ -136,8 +137,10 @@ class Uploads:
             except OSError:
                 pass
 
-    def start(self, config: Dict[str, Any], body: Dict[str, Any]) -> Dict[str, Any]:
+    def start(self, config: Dict[str, Any], body: Dict[str, Any], allowed: Callable[[Path], bool] = lambda path: True) -> Dict[str, Any]:
         """
+        allowed(path) says whether this client may write there.
+
         Body: `path` and `size`, and optionally `store`, `modified` (Unix time), and `if_exists`: skip (default),
         replace, or rename, which keeps both. `state` in the answer is exists, or upload with where to go on.
         """
@@ -162,6 +165,8 @@ class Uploads:
             path = self.engine.warehouse_write_path(name, store_id)
             if not path:
                 raise StoreError("'path' is not valid")
+            if not allowed(path):
+                raise StoreError(NOT_YOURS, 403)
             store = self.engine._store_of(path)
             if path.is_dir():
                 raise StoreError(f"'{name}' is a folder", 409)
@@ -197,11 +202,13 @@ class Uploads:
             raise StoreError("There is no such upload. Start it again.", 404)
         return store, file, info
 
-    def finish(self, upload_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+    def finish(self, upload_id: str, body: Dict[str, Any], allowed: Callable[[Path], bool] = lambda path: True) -> Dict[str, Any]:
         """Optional in the body: `sha256`, which the whole file is checked against."""
         with self._lock:
             store, file, info_file = self._find(upload_id, body.get("store"))
             info = json.loads(info_file.read_text(encoding="utf-8"))
+            if not allowed(store_root(store) / info["path"]):
+                raise StoreError(NOT_YOURS, 403)
             if file.stat().st_size != info["size"]:
                 raise StoreError(f"Only {file.stat().st_size} of {info['size']} bytes have arrived", 409)
             if body.get("sha256") is not None:
@@ -238,6 +245,9 @@ class Uploads:
         for f in files:
             f.unlink(missing_ok=True)
 
-    def cancel(self, upload_id: str, store_id: Any):
+    def cancel(self, upload_id: str, store_id: Any, allowed: Callable[[Path], bool] = lambda path: True):
         with self._lock:
-            self._remove(*self._find(upload_id, store_id)[1:])
+            store, file, info_file = self._find(upload_id, store_id)
+            if not allowed(store_root(store) / json.loads(info_file.read_text(encoding="utf-8"))["path"]):
+                raise StoreError(NOT_YOURS, 403)
+            self._remove(file, info_file)

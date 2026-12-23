@@ -806,6 +806,7 @@
                     <label style="font-size:0.82rem; display:flex; align-items:center; gap:6px;" title="Can use raw files, such as audio and video, but no tables and no SQL">
                         <input type="checkbox" id="apiKeyWarehouseOnly"> Warehouse files only
                     </label>
+                    <input type="text" id="apiKeyProjects" class="form-input" style="width:260px;" placeholder="All projects, or e.g. recipes, photos" aria-label="Only give access to these projects (optional)">
                     <input type="text" id="apiKeyNetwork" class="form-input" style="width:210px;" maxlength="43" placeholder="Any network, or 10.0.2.0/24" aria-label="Only accept the key from this network (optional)">
                     <button type="submit" class="btn btn-primary">Generate key</button>
                 </form>
@@ -824,8 +825,8 @@
                 <p id="apiKeyMsg" role="status" style="font-size:0.85rem; color:#f85149; margin-top:8px;"></p>
                 <div class="table-responsive">
                     <table class="data-table">
-                        <thead><tr><th>App</th><th>Key</th><th>Access</th><th>SSL certificate</th><th>Created</th><th>Last used</th><th></th></tr></thead>
-                        <tbody id="apiKeysBody"><tr><td colspan="7" style="color:#8b949e;">Loading...</td></tr></tbody>
+                        <thead><tr><th>App</th><th>Key</th><th>Access</th><th>Projects</th><th>SSL certificate</th><th>Created</th><th>Last used</th><th></th></tr></thead>
+                        <tbody id="apiKeysBody"><tr><td colspan="8" style="color:#8b949e;">Loading...</td></tr></tbody>
                     </table>
                 </div>
                 <label style="font-size:0.85rem; display:flex; align-items:center; gap:8px; margin-top:14px;">
@@ -1195,6 +1196,27 @@
             <div class="btn-group" style="justify-content: flex-end;">
                 <button class="btn" onclick="closeModal('createProjectModal')">Cancel</button>
                 <button class="btn btn-primary" id="newProjSubmit" onclick="submitCreateProject()">Create Project</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 1a. The projects an API key has access to -->
+    <div id="keyProjectsModal" class="modal-backdrop">
+        <div class="modal-box">
+            <div class="modal-header">
+                <h3>🔑 Projects of the key <span id="keyProjectsName" style="color:var(--accent-blue)"></span></h3>
+                <button class="modal-close" onclick="closeModal('keyProjectsModal')">&times;</button>
+            </div>
+            <p style="font-size:0.85rem; color:#8b949e;">This works at once. The key stays the same, so the app's <code>.env</code> file doesn't change.</p>
+            <div style="display:grid; gap:8px; font-size:0.88rem;">
+                <label><input type="radio" name="keyProjects" id="keyProjectsAll"> All projects</label>
+                <label><input type="radio" name="keyProjects" id="keyProjectsSome"> Only these:</label>
+                <div id="keyProjectsList" style="display:grid; gap:6px; margin-left:22px; max-height:240px; overflow:auto;"></div>
+            </div>
+            <div id="keyProjectsMsg" style="font-size:0.85rem; color:var(--accent-red, #f85149);"></div>
+            <div class="btn-group" style="justify-content: flex-end;">
+                <button class="btn" onclick="closeModal('keyProjectsModal')">Cancel</button>
+                <button class="btn btn-primary" id="keyProjectsSave">Save</button>
             </div>
         </div>
     </div>
@@ -2797,9 +2819,51 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
             return null;
         }
 
+        let cachedApiKeys = [];
+
+        function openKeyProjects(id) {
+            const key = cachedApiKeys.find(k => k.id === id);
+            if (!key) return;
+            const names = new Set([...cachedProjects.map(p => p.project_id), ...(key.projects || [])]);
+            names.delete('default');
+            document.getElementById('keyProjectsName').textContent = key.app_name;
+            document.getElementById('keyProjectsMsg').textContent = '';
+            document.getElementById(key.projects ? 'keyProjectsSome' : 'keyProjectsAll').checked = true;
+            document.getElementById('keyProjectsList').innerHTML = [...names].sort().map(n => `
+                <label><input type="checkbox" value="${escapeHtml(n)}" ${key.projects?.includes(n) ? 'checked' : ''}
+                    onchange="document.getElementById('keyProjectsSome').checked = true"> ${escapeHtml(n)}</label>`).join('');
+            document.getElementById('keyProjectsSave').onclick = () => saveKeyProjects(id);
+            openModal('keyProjectsModal');
+        }
+
+        async function saveKeyProjects(id) {
+            const msg = document.getElementById('keyProjectsMsg');
+            const all = document.getElementById('keyProjectsAll').checked;
+            const chosen = [...document.querySelectorAll('#keyProjectsList input:checked')].map(b => b.value);
+            if (!all && !chosen.length) {
+                msg.textContent = 'Choose at least one project.';
+                return;
+            }
+            try {
+                const res = await fetch(`/api-keys/${id}`, {
+                    method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ projects: all ? null : chosen })
+                });
+                const data = await res.json();
+                if (data.status !== 'success') {
+                    msg.textContent = data.error;
+                    return;
+                }
+                closeModal('keyProjectsModal');
+                fetchApiKeys();
+            } catch (err) {
+                msg.textContent = 'Could not reach the server: ' + err.message;
+            }
+        }
+
         async function fetchApiKeys() {
             const data = await apiKeyRequest('/api-keys', 'GET');
             if (!data) return;
+            cachedApiKeys = data.keys;
             document.getElementById('apiKeyRequired').checked = data.required;
             const when = t => t ? new Date(t * 1000).toLocaleString() : 'Never';
             document.getElementById('apiKeysBody').innerHTML = data.keys.map(k => `
@@ -2807,11 +2871,13 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                     <td>${escapeHtml(k.app_name)}</td>
                     <td><code>${escapeHtml(k.key_hint)}</code></td>
                     <td>${k.read_only ? 'Read-only' : 'Read and write'}${k.warehouse_only ? ', Warehouse files only' : ''}${k.network ? `, from ${escapeHtml(k.network)}` : ''}</td>
+                    <td>${k.projects ? escapeHtml(k.projects.join(', ')) || 'None' : 'All'}
+                        <button class="btn" style="padding:2px 8px; font-size:0.75rem;" onclick="openKeyProjects(${k.id})">Change</button></td>
                     <td>${k.can_pull_certs ? 'Allowed' : 'No'}</td>
                     <td>${when(k.created_at)}</td>
                     <td>${when(k.last_used_at)}${k.last_used_ip ? ` from ${escapeHtml(k.last_used_ip)}` : ''}</td>
                     <td><button class="btn" data-name="${escapeHtml(k.app_name)}" onclick="revokeApiKey(${k.id}, this.dataset.name)">Revoke</button></td>
-                </tr>`).join('') || '<tr><td colspan="7" style="color:#8b949e;">No keys yet</td></tr>';
+                </tr>`).join('') || '<tr><td colspan="8" style="color:#8b949e;">No keys yet</td></tr>';
         }
 
         async function createApiKey() {
@@ -2820,16 +2886,19 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
             const readOnly = document.getElementById('apiKeyReadOnly');
             const warehouseOnly = document.getElementById('apiKeyWarehouseOnly');
             const network = document.getElementById('apiKeyNetwork');
+            const projects = document.getElementById('apiKeyProjects');
+            const chosen = projects.value.split(',').map(p => p.trim()).filter(Boolean);
             const data = await apiKeyRequest('/api-keys', 'POST', {
                 app_name: name.value.trim(), can_pull_certs: certs.checked,
-                read_only: readOnly.checked, warehouse_only: warehouseOnly.checked, network: network.value.trim()
+                read_only: readOnly.checked, warehouse_only: warehouseOnly.checked, network: network.value.trim(),
+                projects: chosen.length ? chosen : null
             });
             if (!data) return;
             document.getElementById('apiKeyResultName').textContent = data.app_name;
             document.getElementById('apiKeyValue').textContent = data.api_key;
             showUploadQr(readOnly.checked ? null : data.upload_qr);
             document.getElementById('apiKeyResult').style.display = '';
-            name.value = network.value = '';
+            name.value = network.value = projects.value = '';
             certs.checked = readOnly.checked = warehouseOnly.checked = false;
             fetchApiKeys();
         }

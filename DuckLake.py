@@ -1241,6 +1241,11 @@ class DuckLakeEngine:
             project_id = parse_warehouse_rel_path(Path(filename.strip("/")))[1]
         return self._write_path(lambda w: place_in_store(store_root(w), filename), store, project_id)
 
+    def project_of(self, path: Path) -> str:
+        """The project that a file in the Warehouse belongs to, by where it is."""
+        root = store_root(self._store_of(path))
+        return parse_warehouse_rel_path(path.relative_to(root), root)[1]
+
     def _walk_warehouse_root(self, wh_source: Dict[str, Any]) -> Iterator[Tuple[str, int]]:
         """(path, size) of every file in a Bronze store, including mounted and symlinked folders."""
         if not store_online(wh_source):
@@ -1862,9 +1867,11 @@ class DuckLakeEngine:
         project_id: Optional[str] = None,
         tier: Optional[str] = None,
         max_rows: Optional[int] = None,
+        lake_only: bool = False,
     ) -> Dict[str, Any]:
         """
-        Executes SQL on DuckDB across DuckLake catalogs and Bronze raw views.
+        Executes SQL on DuckDB across DuckLake catalogs and Bronze raw views. With lake_only it gets a connection
+        of its own, without the raw views, whose names could stand in for a table's.
 
         params are bound to the query's ? placeholders, and are never written to the query history.
         With project_id, unqualified table names refer to that project's tables.
@@ -1877,7 +1884,7 @@ class DuckLakeEngine:
         if violation:
             return {"status": "error", "error": violation, "execution_time_ms": 0.0}
 
-        conn = self._get_conn()
+        conn = self._ensure_root_conn().cursor() if lake_only else self._get_conn()
         home = _quote_ident(self._get_ducklake_source(None)["id"])
         try:
             if project_id:
@@ -1927,7 +1934,9 @@ class DuckLakeEngine:
                 pass
             return {"status": "error", "error": err_text, "execution_time_ms": duration_ms}
         finally:
-            if project_id:
+            if lake_only:
+                conn.close()
+            elif project_id:
                 try:
                     conn.execute(f"USE {home};")
                 except Exception:
@@ -2612,10 +2621,14 @@ class DuckLakeEngine:
         limit: int = 200,
         offset: int = 0,
         store: Optional[str] = None,
+        projects: Optional[Iterable[str]] = None,
     ) -> Dict[str, Any]:
-        """Performs recursive search across all Bronze raw warehouse files."""
+        """Performs recursive search across all Bronze raw warehouse files, or those of some projects."""
         conditions = []
         params: List[Any] = []
+        if projects is not None:
+            conditions.append("project_id = ANY(%s)")
+            params.append(sorted(projects))
 
         if query:
             clean_q = f"%{query.strip()}%"

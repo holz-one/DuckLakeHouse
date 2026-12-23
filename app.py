@@ -64,6 +64,7 @@ import file_links
 import helpers
 import nodes
 import ownership
+import project_keys
 import project_setup
 import server_config
 import totp_qr
@@ -358,6 +359,26 @@ def warehouse_store_error(error):
     return jsonify({"status": "error", "error": str(error)}), error.status
 
 
+def own_file(path: Optional[Path]) -> Optional[Path]:
+    """The path, or None if the request's API key is limited to other projects than the file's."""
+    return path if path is None or g.projects is None or ducklake_engine.project_of(path) in g.projects else None
+
+
+def check_own_file(path: Optional[Path]):
+    """Raises an error if the request's API key has no access to the project of this file."""
+    if path and not own_file(path):
+        raise StoreError(uploads.NOT_YOURS, 403)
+
+
+def shown_sources() -> Dict[str, Any]:
+    """The stores and lakes. A key limited to some projects doesn't get the names of all folders."""
+    sources = ducklake_engine.list_sources()
+    if g.projects is not None:
+        for store in sources["warehouse_sources"]:
+            store["mounts"] = []
+    return sources
+
+
 def lake_dir(path: Optional[Path]) -> Optional[str]:
     return str(path) if path else None
 
@@ -484,7 +505,7 @@ def enforce_admin_access():
 @app.before_request
 def enforce_api_key():
     """Checks application API keys, and requires one (or an admin session) when configured to."""
-    g.api_client = None
+    g.api_client = g.projects = None  # projects: what the key is limited to, or None
     if request.method == "OPTIONS" or request.endpoint is None:
         return None
     key = presented_api_key()
@@ -506,6 +527,11 @@ def enforce_api_key():
             request.method not in ("GET", "HEAD") or request.endpoint in CHANGING_GET_ENDPOINTS
         ):
             return _deny("read_only_key", "This API key is read-only: it can view and download data, but not change it or run SQL.", 403)
+        g.projects = g.api_client["projects"]
+        if g.projects is not None and request.endpoint not in PUBLIC_ENDPOINTS:
+            refused = project_keys.check_request(g.projects, request)
+            if refused:
+                return _deny("project_key", refused, 403)
         return None
 
     if not CONFIG.get("auth", {}).get("require_api_key", False) or request.endpoint in PUBLIC_ENDPOINTS:
@@ -540,7 +566,7 @@ def api_keys_collection():
     try:
         key = auth_store().create_api_key(body.get("app_name"), body.get("can_pull_certs") is True,
                                           body.get("read_only") is True, body.get("network"),
-                                          body.get("warehouse_only") is True)
+                                          body.get("warehouse_only") is True, project_keys.clean_projects(body.get("projects")))
     except ValueError as e:
         return jsonify({"status": "error", "error": str(e)}), 400
     logger.info(f"API key created for '{body['app_name']}' from {get_client_ip()}")
@@ -554,9 +580,21 @@ def api_keys_collection():
     response.headers["Cache-Control"] = "no-store"
     return response, 201
 
-@app.route("/api-keys/<int:key_id>", methods=["DELETE"])
+@app.route("/api-keys/<int:key_id>", methods=["PATCH", "DELETE"])
 def api_key_item(key_id):
-    """Revokes an application API key. It stops working immediately."""
+    """Revokes an application API key (DELETE), or changes its `projects` (PATCH; null = all). Both work immediately."""
+    if request.method == "PATCH":
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or set(body) != {"projects"}:
+            return jsonify({"status": "error", "error": "Send {\"projects\": [...]}, or null for all projects"}), 400
+        try:
+            projects = project_keys.clean_projects(body["projects"])
+        except ValueError as e:
+            return jsonify({"status": "error", "error": str(e)}), 400
+        if not auth_store().limit_api_key(key_id, projects):
+            return jsonify({"status": "error", "error": "API key not found"}), 404
+        logger.info(f"API key {key_id} now has access to {', '.join(projects) if projects else 'all projects'}, set from {get_client_ip()}")
+        return jsonify({"status": "success", "projects": projects})
     if not auth_store().revoke_api_key(key_id):
         return jsonify({"status": "error", "error": "API key not found"}), 404
     logger.info(f"API key {key_id} revoked from {get_client_ip()}")
@@ -571,6 +609,7 @@ table_copier = nodes.TableCopier(ducklake_engine, node_store)
 lake_share = helpers.LakeShare(ducklake_engine)
 helper_pool = helpers.HelperPool(ducklake_engine, node_store, lake_share, lambda: CONFIG["server"].get("port", 5000))
 helper_runner = helpers.HelperRunner(ducklake_engine)
+query_guard = project_keys.QueryGuard(ducklake_engine)
 
 @app.errorhandler(nodes.NodeError)
 def node_error(error):
@@ -806,7 +845,8 @@ def get_status():
             "ai_inference_allowed": ai_allowed,
             "allow_remote_ai": bool(CONFIG["security"].get("allow_remote_ai", False)),
             "required_ai_network": CONFIG["security"]["ai_allowed_cidrs"],
-            "api_key": {"read_only": g.api_client["read_only"]} if g.api_client else None,
+            "api_key": {"read_only": g.api_client["read_only"],
+                        "projects": None if g.projects is None else sorted(g.projects)} if g.api_client else None,
         },
         "storage": {
             "max_upload_size_mb": CONFIG["storage"].get("max_upload_size_mb", 250),
@@ -1137,7 +1177,7 @@ def local_ca_install_script():
 def projects_collection():
     """List all projects with stats, or register a new project partition."""
     if request.method == "GET":
-        projects = ducklake_engine.list_projects()
+        projects = [p for p in ducklake_engine.list_projects() if project_keys.allowed(g.projects, p["project_id"])]
         return jsonify({"status": "success", "projects": projects})
     
     elif request.method == "POST":
@@ -1148,7 +1188,9 @@ def projects_collection():
         
         if not project_id:
             return jsonify({"status": "error", "error": "'project_id' is required"}), 400
-            
+        if not project_keys.allowed(g.projects, project_id):
+            return _deny("project_key", "This API key has no access to that project.", 403)
+
         res = ducklake_engine.create_project(project_id, display_name, description)
         status_code = 200 if res.get("status") == "success" else 400
         return jsonify(res), status_code
@@ -1214,7 +1256,7 @@ def _setup_project(body: Dict[str, Any]):
                         "database": name, "user": name, "password": password}
         if api_key:
             try:
-                key = auth_store().create_api_key(name, warehouse_only=not lake)
+                key = auth_store().create_api_key(name, warehouse_only=not lake, projects=[name])
             except ValueError as e:
                 raise project_setup.SetupError(str(e), 409)
         project = ducklake_engine.create_project(name, display_name or None, description, lake=lake, warehouse=warehouse)
@@ -1233,9 +1275,6 @@ def _setup_project(body: Dict[str, Any]):
         raise
 
     notes = project_setup.access_notes(CONFIG, database["host"]) if database else []
-    if key:
-        notes.append("The API key isn't limited to this project: it can use " +
-                     ("the tables and files of every project." if lake else "the Warehouse files of every project."))
     base_url = str(CONFIG["server"].get("console_url") or "").strip() or request.host_url
     made = {"ducklake": lake, "warehouse": warehouse, "postgres": bool(database), "pgvector": bool(database) and pgvector,
             "api_key": bool(key)}
@@ -1372,7 +1411,7 @@ def project_file_endpoint(project_id, filename):
     mount = (request.args.get("mount") or "default").strip() or "default"
     store = request.args.get("store") or None
     if request.method in {"GET", "HEAD"}:
-        path = ducklake_engine.find_project_file(project_id, filename, mount, store)
+        path = own_file(ducklake_engine.find_project_file(project_id, filename, mount, store))
         if not path:
             return jsonify({"status": "error", "error": f"Project '{project_id}': {ducklake_engine.not_found(filename, store)}"}), 404
         if request.args.get("preview", "false").lower() in {"true", "1", "yes"}:
@@ -1381,6 +1420,7 @@ def project_file_endpoint(project_id, filename):
         return send_warehouse_file(path)
 
     if request.method == "DELETE":
+        check_own_file(ducklake_engine.find_project_file(project_id, filename, mount, store))
         res, code = ducklake_engine.delete_project_file(project_id, filename, mount, store)
         return jsonify(res), code
 
@@ -1490,11 +1530,14 @@ def ducklake_catalog():
     """Lists registered native DuckLake Silver/Gold tables, Bronze files, and categories. ?files=false leaves out the last two."""
     tier = (request.args.get("tier") or "").strip().lower() or None
     project_id = (request.args.get("project_id") or "").strip() or None
-    tables = ducklake_engine.list_ducklake_tables(tier=tier, project_id=project_id)
+    if project_id and not project_keys.allowed(g.projects, project_id):
+        return _deny("project_key", "This API key has no access to that project.", 403)
+    tables = [t for t in ducklake_engine.list_ducklake_tables(tier=tier, project_id=project_id)
+              if project_keys.allowed(g.projects, t["project_id"])]
     if (request.args.get("files") or "").strip().lower() in {"false", "0", "no"}:
         return jsonify({"status": "success", "tables": tables})
     raw_files = []
-    categories = ducklake_engine.get_warehouse_categories()
+    categories = ducklake_engine.get_warehouse_categories() if g.projects is None else []
     try:
         with get_pg_connection() as conn:
             with conn.cursor() as cur:
@@ -1503,10 +1546,10 @@ def ducklake_catalog():
                            last_scanned, relative_path, category, project_id, warehouse_mount, source_id
                     FROM (
                         SELECT *, row_number() OVER (PARTITION BY source_id ORDER BY category, relative_path, file_name) AS n
-                        FROM warehouse.raw_files
+                        FROM warehouse.raw_files WHERE %(projects)s::text[] IS NULL OR project_id = ANY(%(projects)s)
                     ) files
                     WHERE n <= 5000 ORDER BY category ASC, relative_path ASC, file_name ASC;
-                """)  # up to 5000 per store, so that a small store isn't crowded out by a large one
+                """, {"projects": None if g.projects is None else sorted(g.projects)})  # up to 5000 per store, so that a small store isn't crowded out by a large one
                 for r in cur.fetchall():
                     raw_files.append({
                         "file_name": r[0],
@@ -1531,7 +1574,7 @@ def ducklake_catalog():
         "ducklake_silver_directory": lake_dir(ducklake_engine.silver_dir),
         "ducklake_gold_directory": lake_dir(ducklake_engine.gold_dir),
         "warehouse_directory": str(ducklake_engine.warehouse_dir),
-        "sources": ducklake_engine.list_sources(),
+        "sources": shown_sources(),
         "tables": tables,
         "raw_files": raw_files,
         "categories": categories
@@ -1541,7 +1584,7 @@ def ducklake_catalog():
 @app.route("/warehouse/sources", methods=["GET"])
 def medallion_sources():
     """Lists configured Bronze warehouse sources (with mounts/symlinks) and Silver/Gold DuckLake sources."""
-    return jsonify({"status": "success", **ducklake_engine.list_sources()})
+    return jsonify({"status": "success", **shown_sources()})
 
 @app.route("/ducklake/query", methods=["POST"])
 def ducklake_query():
@@ -1566,14 +1609,31 @@ def ducklake_query():
     if run_on not in ("auto", "local", "helper"):
         return jsonify({"status": "error", "error": "'run_on' must be auto, local or helper"}), 400
 
+    project_id, limited = body.get("project_id"), g.projects is not None
+    if limited:
+        project_id = project_id or min(g.projects, default=None)
+        if not project_keys.allowed(g.projects, project_id):
+            return _deny("project_key", "This API key has no access to that project.", 403)
+        refused = ducklake_engine._validate_sql_storage_isolation(sql)
+        if not refused:
+            try:
+                answer = query_guard.check(sql, params, g.projects, project_id, body.get("tier"), ducklake_engine.row_limit(max_rows))
+            except project_keys.NotAllowed as e:
+                refused = str(e)
+            else:
+                if answer:
+                    return jsonify(answer)
+        if refused:
+            return jsonify({"status": "error", "error": refused, "type": "project_key"}), 400
+
     if run_on != "local":
-        answer = helper_pool.run(sql, params, body.get("project_id"), body.get("tier"), max_rows, only_heavy=run_on == "auto")
+        answer = helper_pool.run(sql, params, project_id, body.get("tier"), max_rows, only_heavy=run_on == "auto")
         if answer:
             ducklake_engine.log_query(sql, get_client_ip(), answer["execution_time_ms"], answer["row_count"])
             return jsonify(answer)
 
     result = ducklake_engine.execute_query(
-        sql, get_client_ip(), params=params, project_id=body.get("project_id"), tier=body.get("tier"), max_rows=max_rows,
+        sql, get_client_ip(), params=params, project_id=project_id, tier=body.get("tier"), max_rows=max_rows, lake_only=limited,
     )
     status_code = 200 if result.get("status") == "success" else 400
     return jsonify(result), status_code
@@ -1870,7 +1930,7 @@ def warehouse_link():
         return jsonify({"status": "error", "error": "'path' is required"}), 400
     if isinstance(hours, bool) or not isinstance(hours, (int, float)) or not 0 < hours <= file_links.MAX_HOURS:
         return jsonify({"status": "error", "error": f"'hours' must be more than 0 and at most {file_links.MAX_HOURS}"}), 400
-    path = ducklake_engine._find_warehouse_file(filename, store)
+    path = own_file(ducklake_engine._find_warehouse_file(filename, store))
     if not path:
         return jsonify({"status": "error", "error": ducklake_engine.not_found(filename, store)}), 404
     base = file_server_url()
@@ -1887,7 +1947,7 @@ uploads.add_routes(app, lambda: (CONFIG, ducklake_engine.warehouse_sources))  # 
 @app.route("/warehouse/uploads", methods=["POST"])
 def upload_start():
     """Starts an upload of any size, or goes on with it. See uploads.py."""
-    result = warehouse_uploads.start(CONFIG, request.get_json(silent=True) or {})
+    result = warehouse_uploads.start(CONFIG, request.get_json(silent=True) or {}, lambda path: own_file(path) is not None)
     if "address" in result:
         result["url"] = (file_server_url() or "") + result.pop("address")  # else on this server
     return jsonify({"status": "success", **result})
@@ -1895,12 +1955,13 @@ def upload_start():
 @app.route("/warehouse/uploads/<upload_id>/finish", methods=["POST"])
 def upload_finish(upload_id):
     """Puts an upload that has arrived in its place."""
-    return jsonify({"status": "success", **warehouse_uploads.finish(upload_id, request.get_json(silent=True) or {})}), 201
+    return jsonify({"status": "success", **warehouse_uploads.finish(
+        upload_id, request.get_json(silent=True) or {}, lambda path: own_file(path) is not None)}), 201
 
 @app.route("/warehouse/uploads/<upload_id>", methods=["DELETE"])
 def upload_cancel(upload_id):
     """Gives up an unfinished upload and deletes what has arrived."""
-    warehouse_uploads.cancel(upload_id, request.args.get("store"))
+    warehouse_uploads.cancel(upload_id, request.args.get("store"), lambda path: own_file(path) is not None)
     return jsonify({"status": "success"})
 
 # The upload app for phones, and the command for Linux
@@ -1992,7 +2053,7 @@ def warehouse_projects():
     The projects and where their new files go (`folder`). POST {"name": "Holiday 2026"} makes a project, or
     gives the one of that name. Personal is always there, for files that belong to no project.
     """
-    projects = catalogue(ducklake_engine.warehouse_projects)
+    projects = [p for p in catalogue(ducklake_engine.warehouse_projects) if project_keys.allowed(g.projects, p["project_id"])]
     if request.method == "GET":
         return jsonify({"status": "success", "projects": projects})
     name = (request.get_json(silent=True) or {}).get("name")
@@ -2005,6 +2066,8 @@ def warehouse_projects():
     known = next((p for p in projects if p["project_id"] == project_id), None)
     if known:
         return jsonify({"status": "success", "created": False, "project": known})
+    if not project_keys.allowed(g.projects, project_id):
+        return _deny("project_key", "This API key has no access to that project.", 403)
     result = ducklake_engine.create_project(project_id, name)
     if result.get("status") != "success":
         return jsonify(result), 400
@@ -2030,6 +2093,8 @@ def warehouse_browse():
     kind = args.get("kind", "").strip()
     if kind and kind not in viewer.FILTERS:
         return jsonify({"status": "error", "error": f"'kind' must be one of {', '.join(viewer.FILTERS)}"}), 400
+    if not project_keys.allowed(g.projects, args.get("project") or "personal"):
+        return _deny("project_key", "This API key has no access to that project.", 403)
     result = catalogue(
         ducklake_engine.browse_warehouse, args.get("project") or "personal", args.get("path", ""), args.get("q", "").strip(),
         viewer.FILTERS.get(kind), limit=200, offset=_number("offset"),
@@ -2050,7 +2115,7 @@ def warehouse_view():
     starts. Pictures, audio, video and PDFs only get their kind: ask POST /warehouse/links for an address.
     """
     path, store = request.args.get("path", ""), request.args.get("store") or None
-    file = ducklake_engine.viewer_file(path, store)
+    file = own_file(ducklake_engine.viewer_file(path, store))
     if not file:
         return jsonify({"status": "error", "error": ducklake_engine.not_found(path, store)}), 404
     offset = _number("offset")
@@ -2087,8 +2152,9 @@ def warehouse_files_list():
         limit, offset = 500, 0
 
     store = requested_store()
-    if q or cat or fmt or store or "limit" in request.args or "offset" in request.args:
-        res = ducklake_engine.search_warehouse_files(query=q, category=cat, format_filter=fmt, limit=limit, offset=offset, store=store)
+    if q or cat or fmt or store or g.projects is not None or "limit" in request.args or "offset" in request.args:
+        res = ducklake_engine.search_warehouse_files(query=q, category=cat, format_filter=fmt, limit=limit, offset=offset, store=store,
+                                                     projects=g.projects)
         res["warehouse_directory"] = str(ducklake_engine.warehouse_dir)
         return jsonify(res)
 
@@ -2139,6 +2205,8 @@ def warehouse_file_resource(filename):
     store = request.args.get("store") or None
     if request.method in {"GET", "HEAD"}:
         preview_mode = request.args.get("preview", "false").lower() in {"true", "1", "yes"}
+        if g.projects is not None and not own_file(ducklake_engine._find_warehouse_file(filename, store)):
+            return jsonify({"status": "error", "error": ducklake_engine.not_found(filename, store)}), 404
         if preview_mode:
             max_lines = int(request.args.get("max_lines", 100))
             res = ducklake_engine.read_warehouse_preview(filename, max_lines, store)
@@ -2154,6 +2222,7 @@ def warehouse_file_resource(filename):
         safe_path = ducklake_engine.warehouse_write_path(filename, store)
         if not safe_path:
             return jsonify({"status": "error", "error": "Invalid filename or path traversal detected"}), 400
+        check_own_file(safe_path)
 
         is_new = not safe_path.exists()
         os.makedirs(safe_path.parent, exist_ok=True)
@@ -2187,6 +2256,7 @@ def warehouse_file_resource(filename):
         }), status_code
 
     elif request.method == "DELETE":
+        check_own_file(ducklake_engine._find_warehouse_file(filename, store))
         result, status_code = ducklake_engine.delete_warehouse_file(filename, store)
         return jsonify(result), status_code
 
@@ -2270,6 +2340,8 @@ def warehouse_write():
     if mode not in {"overwrite", "append"}:
         mode = "overwrite"
 
+    if g.projects is not None:
+        check_own_file(ducklake_engine.warehouse_write_path(str(filename), body.get("store") or None))
     result = ducklake_engine.write_warehouse_text(filename, str(content), mode, body.get("store") or None)
     status_code = 200 if result.get("status") == "success" else 400
     return jsonify(result), status_code

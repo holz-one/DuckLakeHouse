@@ -29,7 +29,8 @@ Give each app its own key instead of relying on the network it connects from:
    Other clients send `Authorization: Bearer dlh_...` or `X-API-Key: dlh_...`.
 3. When every app has a key (check **Last used**), turn on **Require a key or admin sign-in for all data access** (`auth.require_api_key`). This needs an enrolled admin, so you can't lock yourself out of the console.
 
-- Keys can read and write all data and use AI chat from allowed networks. They can't change settings, certificates or other keys.
+- Keys can read and write all data and use AI chat from allowed networks, unless you limit them. They can't change settings, certificates or other keys.
+- **Limit a key to one or more projects** to keep an app away from the others. See [Keys for some projects](#keys-for-some-projects).
 - A **Read-only** key can view and download tables and files. It can't change data or run SQL, because some DuckDB functions change data even inside a `SELECT`.
 - A key can be limited to one network, such as `10.0.2.0/24`.
 - A **Warehouse files only** key can't reach tables or run SQL. Use it for media players and similar apps.
@@ -38,3 +39,27 @@ Give each app its own key instead of relying on the network it connects from:
   ```bash
   curl -H "Authorization: Bearer $DUCKLAKE_API_KEY" https://ducklake.lab.<your-domain>/certs/pull -o ssl-bundle.tar.gz
   ```
+
+### Keys for some projects
+Keys made with [a new project](05-projects.md#set-up-a-project-for-an-app-post-projectssetup) only work for that project. Other keys work for all projects until you limit them:
+
+- **In the console:** **Settings → Application API Keys → Change**, in the **Projects** column. For a new key, enter the project IDs, separated by commas.
+- **From a script,** signed in as an administrator:
+  ```bash
+  curl -b jar http://10.0.2.1:5000/api-keys                       # the keys and their ids
+  curl -b jar -X PATCH -H 'Content-Type: application/json' -d '{"projects": ["mailboxdata", "maildata_db"]}' http://10.0.2.1:5000/api-keys/2
+  curl -b jar -X PATCH -H 'Content-Type: application/json' -d '{"projects": null}' http://10.0.2.1:5000/api-keys/2   # all projects again
+  ```
+
+A change works at once. The key itself stays the same, so the app's `.env` file doesn't change. For an app that works with files of every project, such as the Android app, leave the key at **All**.
+
+| With a limited key | |
+| :--- | :--- |
+| **Works, for its projects** | Tables, SQL, files, uploads of any size, file lists, and the lists of projects and tables, which leave out the others |
+| **SQL** | `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, transactions, `CREATE TABLE`, `ALTER TABLE`, and `DROP TABLE` or `DROP VIEW`. `duckdb_tables()` and similar only show its own tables |
+| **Refused in SQL** | Other projects and the shared `default` project, reading files directly (`read_parquet(...)`), automatic `raw_*` views, `CREATE VIEW`, older versions of a table (`AT`), settings, and everything else |
+| **Refused** | Deleting projects, and what concerns the whole server: `/manifest`, query history, scans, snapshots, `/ducklake/promote` and `/ducklake/convert` |
+
+- **Turn on "Require a key or admin sign-in for all data access".** Otherwise an app can leave out its key and reach everything.
+- **To share a table with another project,** make a view of it there as an administrator: `CREATE VIEW silver.recipes.cities AS SELECT * FROM silver.maps.cities`. Limited keys can read such a view.
+- **How SQL is checked:** DuckDB first plans each statement on an empty copy of the lake that only has the tables of the key's projects. Anything else doesn't exist there. This takes about a millisecond.
