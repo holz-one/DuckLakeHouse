@@ -101,7 +101,7 @@ ai:
 # Network Security & Access Control
 security:
   allow_remote_ai: false    # Toggle in Settings tab to allow AI requests from outside ai_allowed_cidrs
-  # AI features (/v1/chat/completions, /v1/models) are restricted to these CIDR networks when allow_remote_ai is false:
+  # AI features (/v1/chat/completions, /v1/embeddings, /api/embed, /v1/models) are restricted to these CIDR networks when allow_remote_ai is false:
   ai_allowed_cidrs:
     - "10.0.2.0/24"         # Dual Gigabit Ethernet Bridge (br0)
     - "127.0.0.1/32"        # Localhost IPv4

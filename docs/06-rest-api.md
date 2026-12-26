@@ -3,7 +3,7 @@
 For the requests of projects, see [Projects](05-projects.md). The server also describes itself at `/openapi.json` and `/manifest`.
 
 ## URL Prefix Convention
-- **`/v1/` is reserved strictly for OpenAI-compatible AI functions:** `GET /v1/models` and `POST /v1/chat/completions`.
+- **`/v1/` is reserved strictly for OpenAI-compatible AI functions:** `GET /v1/models`, `POST /v1/chat/completions` and `POST /v1/embeddings`. `POST /api/embed` is the one address in Ollama's format.
 - **Analytical & storage endpoints reside at clean root paths:**
   - DuckLake: `/ducklake/query`, `/ducklake/catalog`, `/ducklake/tables/*`, `/ducklake/sync`, `/ducklake/scan`, `/ducklake/convert`
   - Warehouse: `/warehouse/files`, `/warehouse/files/*`
@@ -16,7 +16,7 @@ The server strictly follows RESTful principles:
 - `PATCH` appends or partially updates an existing resource.
 - `GET` reads resources, schemas, or downloads files.
 - `DELETE` drops resources.
-- `POST` is reserved strictly for operational commands (`/ducklake/query`, `/ducklake/convert`, `/ducklake/sync`, `/v1/chat/completions`, `/services/*`).
+- `POST` is reserved strictly for operational commands (`/ducklake/query`, `/ducklake/convert`, `/ducklake/sync`, `/v1/chat/completions`, `/v1/embeddings`, `/api/embed`, `/services/*`).
 
 ## DuckLake Table Resources (`/ducklake/tables/<table_name>`)
 
@@ -136,6 +136,15 @@ curl -X POST http://10.0.2.1:5000/v1/chat/completions \
   }'
 ```
 
+### Embeddings (`POST /v1/embeddings`, `POST /api/embed`)
+Turns texts into vectors for search, with the same access rules as chat. The texts are not logged. `/v1/embeddings` answers like OpenAI and `/api/embed` like Ollama:
+```bash
+curl -X POST http://10.0.2.1:5000/v1/embeddings \
+  -H "Content-Type: application/json" \
+  -d '{"model": "embeddinggemma-2", "input": ["task: search result | query: How do I bridge network ports?"]}'
+```
+`input` is a text or a list of texts, and `dimensions` shortens the vectors. See [AI models](11-ai-models.md#embedding-models) for the models and limits.
+
 ### AI Chat Runtime Toggle (`POST /services/ai`)
 Toggle the AI inference service on or off. When disabled, all loaded local models are immediately unloaded from RAM (`gc.collect()`), freeing 800 MB to 2.4 GB of RAM on the 4 GB RISC-V SBC for analytical DuckDB workloads:
 ```bash
@@ -150,7 +159,7 @@ curl -X POST http://192.168.18.15:5000/services/ai -H "Content-Type: application
 ```
 
 ### Remote AI Access Toggle (`POST /services/remote-ai`)
-Toggle whether AI inference endpoints (`/v1/chat/completions`, `/v1/models`) allow clients outside `ai_allowed_cidrs` (also accessible as a switch in the Web Console **Settings** tab):
+Toggle whether AI inference endpoints (`/v1/chat/completions`, `/v1/embeddings`, `/api/embed`, `/v1/models`) allow clients outside `ai_allowed_cidrs` (also accessible as a switch in the Web Console **Settings** tab):
 ```bash
 # Check status:
 curl http://192.168.18.15:5000/services/remote-ai

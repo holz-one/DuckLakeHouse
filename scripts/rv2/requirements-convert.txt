@@ -1,0 +1,11 @@
+# For convert_model.py, on Linux x86_64 with Python 3.10 to 3.12. Not for the RV2 itself.
+# onnxruntime-genai is the version that matches Orange Pi's library, and the others are of its time.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.4.1+cpu
+transformers==4.46.3
+onnx==1.16.2
+onnxruntime==1.19.2
+onnxruntime-genai==0.4.0
+numpy<2
+sentencepiece
+protobuf

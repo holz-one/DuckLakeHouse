@@ -11,7 +11,8 @@ Features:
       * Raw Bronze data files hosted in /srv/Warehouse (CSV, TSV, JSON, SQLite, Excel, etc.).
   - AI Inference (via aisrv.py module):
       * ONNX Runtime GenAI local LLM inference engine.
-      * OpenAI-compatible /v1/models and /v1/chat/completions (streaming & standard).
+      * OpenAI-compatible /v1/models, /v1/chat/completions (streaming & standard) and /v1/embeddings.
+      * Ollama-compatible /api/embed.
   - Network Security:
       * AI inference endpoints gated strictly to 10.0.2.0/24 (br0 wired network).
       * DuckLake analytical services and console accessible to all clients.
@@ -21,6 +22,7 @@ Features:
 """
 
 import argparse
+import base64
 import io
 import json
 import logging
@@ -29,6 +31,7 @@ import platform
 import secrets
 import shutil
 import socket
+import struct
 import subprocess
 import tempfile
 import time
@@ -1481,16 +1484,22 @@ def list_models():
     ]
     return jsonify({"object": "list", "data": data})
 
+def _ai_off():
+    """Why no model can run right now, as an OpenAI error, or None."""
+    if not CONFIG["ai"].get("enabled", True):
+        return {"message": "AI inference service is currently disabled to free memory. Enable it via /services/ai or the web console.", "type": "service_unavailable"}
+    if not ai_engine.is_available:
+        reasons = "; ".join(f"{b['label']}: {b['reason']}" for b in ai_engine.backend_status())
+        return {"message": f"No AI backend is available. {reasons}".strip(), "type": "system_error"}
+    return None
+
 @app.route("/v1/chat/completions", methods=["POST"])
 @require_ai_network
 def chat_completions():
     """OpenAI-compatible chat completions endpoint (supports SSE streaming)."""
-    if not CONFIG["ai"].get("enabled", True):
-        return jsonify({"error": {"message": "AI inference service is currently disabled to free memory. Enable it via /services/ai or the web console.", "type": "service_unavailable"}}), 503
-
-    if not ai_engine.is_available:
-        reasons = "; ".join(f"{b['label']}: {b['reason']}" for b in ai_engine.backend_status())
-        return jsonify({"error": {"message": f"No AI backend is available. {reasons}".strip(), "type": "system_error"}}), 503
+    off = _ai_off()
+    if off:
+        return jsonify({"error": off}), 503
 
     body = request.get_json(silent=True) or {}
     model_id = body.get("model")
@@ -1520,6 +1529,58 @@ def chat_completions():
     if stream:
         return Response(stream_with_context(result), content_type="text/event-stream")
     return jsonify(result)
+
+def _embed(body):
+    """Answers the embedding routes: (vectors, tokens read, None), or (None, 0, (OpenAI error, status))."""
+    def refuse(message, error_type="invalid_request_error", code=400):
+        return None, 0, ({"message": message, "type": error_type}, code)
+
+    off = _ai_off()
+    if off:
+        return None, 0, (off, 503)
+    if not isinstance(body, dict) or not isinstance(body.get("model"), str) or not body["model"]:
+        return refuse("Model ID is required")
+    texts, dimensions = body.get("input"), body.get("dimensions")
+    texts = [texts] if isinstance(texts, str) else texts
+    if not isinstance(texts, list) or not texts or not all(isinstance(t, str) for t in texts):
+        return refuse("'input' must be a text or a list of texts")
+    if dimensions is not None and (type(dimensions) is not int or dimensions < 1):
+        return refuse("'dimensions' must be a whole number above 0")
+    try:
+        return *ai_engine.embeddings(body["model"], texts, dimensions), None
+    except ValueError as e:
+        return refuse(str(e), code=404)
+    except RuntimeError as e:
+        return refuse(str(e), "system_error", 503)
+
+@app.route("/v1/embeddings", methods=["POST"])
+@require_ai_network
+def openai_embeddings():
+    """OpenAI-compatible embeddings: a vector for each text in `input`."""
+    body = request.get_json(silent=True)
+    vectors, tokens, error = _embed(body)
+    if error:
+        return jsonify({"error": error[0]}), error[1]
+    if body.get("encoding_format") == "base64":  # what OpenAI's own Python library asks for
+        vectors = [base64.b64encode(struct.pack(f"<{len(v)}f", *v)).decode("ascii") for v in vectors]
+    return jsonify({
+        "object": "list",
+        "model": body["model"],
+        "data": [{"object": "embedding", "index": i, "embedding": v} for i, v in enumerate(vectors)],
+        "usage": {"prompt_tokens": tokens, "total_tokens": tokens},
+    })
+
+@app.route("/api/embed", methods=["POST"])
+@require_ai_network
+def ollama_embed():
+    """The same as /v1/embeddings, for apps that expect Ollama."""
+    started = time.perf_counter_ns()
+    body = request.get_json(force=True, silent=True)  # Ollama's own examples send no content type
+    vectors, tokens, error = _embed(body)
+    if error:
+        return jsonify({"error": error[0]["message"]}), error[1]
+    return jsonify({"model": body["model"], "embeddings": vectors, "prompt_eval_count": tokens,
+                    "total_duration": time.perf_counter_ns() - started})
 
 # ------------------------------------------------------------------------------
 # 3. DuckLake Analytics Endpoints (Cluster-Wide Access)
@@ -2543,7 +2604,7 @@ def generate_service_manifest(client_ip: str) -> Dict[str, Any]:
         "- Dedicated project schemas isolate tables under silver.<project>.<table> and gold.<project>.<table>.\n"
         "- Metadata is partitioned in PostgreSQL schemas (`ducklake_silver`, `ducklake_gold`, `warehouse`, `ai`, `ca`).\n\n"
         "URL Prefix Convention:\n"
-        "- The '/v1/' prefix is strictly reserved for OpenAI-compatible AI endpoints (/v1/models, /v1/chat/completions).\n"
+        "- The '/v1/' prefix is strictly reserved for OpenAI-compatible AI endpoints (/v1/models, /v1/chat/completions, /v1/embeddings).\n"
         "- Analytical DuckLake, raw Warehouse, Projects, and Management endpoints reside at clean root paths (/ducklake/*, /warehouse/*, /projects/*, /config, /status, /manifest).\n\n"
         "RESTful HTTP Conventions:\n"
         "1. PUT is used to idempotently create or replace resources at a specific URI (tables or files).\n"
@@ -2731,6 +2792,13 @@ def generate_service_manifest(client_ip: str) -> Dict[str, Any]:
                 "content_type": "application/json",
                 "description": "Command: Generate chat completions from local ONNX LLM (restricted to 10.0.2.0/24).",
                 "curl_example": "curl -X POST http://10.0.2.1:5000/v1/chat/completions -H 'Content-Type: application/json' -d '{\"model\":\"qwen2-int4-0.5b\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}'"
+            },
+            {
+                "path": "/v1/embeddings",
+                "method": "POST",
+                "content_type": "application/json",
+                "description": "Command: Turn texts into vectors for search with a local embedding model (restricted to 10.0.2.0/24). /api/embed does the same in Ollama's format.",
+                "curl_example": "curl -X POST http://10.0.2.1:5000/v1/embeddings -H 'Content-Type: application/json' -d '{\"model\":\"embeddinggemma-2\",\"input\":[\"Hi\"]}'"
             }
         ],
         "ducklake_guide_operations": [
@@ -3032,6 +3100,28 @@ def generate_openapi_spec() -> Dict[str, Any]:
                     "responses": {"200": {"description": "Chat completion response"}}
                 }
             },
+            **{path: {
+                "post": {
+                    "summary": f"Command: {style}-compatible text embeddings (Restricted to 10.0.2.0/24)",
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "model": {"type": "string"},
+                                        "input": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
+                                        "dimensions": {"type": "integer"}
+                                    },
+                                    "required": ["model", "input"]
+                                }
+                            }
+                        }
+                    },
+                    "responses": {"200": {"description": "A vector for each text"}}
+                }
+            } for path, style in (("/v1/embeddings", "OpenAI"), ("/api/embed", "Ollama"))},
             "/status": {
                 "get": {
                     "summary": "Service status, health, and network authorization",
