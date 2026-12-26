@@ -14,40 +14,51 @@ from ai_backends import BACKENDS, backend_names, rv2
 from test_security import ADMIN_IP, OUTSIDE_IP, load_app  # noqa: F401  (fixture)
 
 
-class _Tokenizer:
+# Stands in for onnxruntime_genai in the process of a chat model
+GENAI = """
+import os, time
+
+print("a message of the library itself")
+
+class Model:
+    def __init__(self, path):
+        if os.path.exists(path + "/broken"):
+            raise RuntimeError("broken model")
+
+class Tokenizer:
     def __init__(self, model):
         pass
-
     def encode(self, text):
         return [ord(c) for c in text]
-
     def create_stream(self):
-        return types.SimpleNamespace(decode=lambda token: chr(token) if token > 1 else "\ufffd")
+        return self
+    def decode(self, token):
+        return chr(token) if token > 1 else "\\ufffd"
 
-
-class _Params:
+class GeneratorParams:
     def __init__(self, model):
         pass
-
     def set_search_options(self, **options):
         pass
 
-
-class _Generator:
+class Generator:
     def __init__(self, model, params):
+        text = "".join(map(chr, params.input_ids))
+        if "crash" in text:
+            os._exit(1)
+        self.slow = "slow" in text
         self.pending = [ord(c) for c in "hello"]
-
     def is_done(self):
         return not self.pending
-
     def compute_logits(self):
-        pass
-
+        if self.slow and len(self.pending) < 5:
+            time.sleep(30)
     def generate_next_token(self):
         self.token = self.pending.pop(0)
-
     def get_next_tokens(self):
         return [self.token]
+"""
+
 
 class _EmbeddingTokenizer:
     @staticmethod
@@ -77,8 +88,10 @@ class _Session:
 
 @pytest.fixture
 def chat(load_app, monkeypatch, tmp_path):  # noqa: F811
-    monkeypatch.setattr(rv2, "og", types.SimpleNamespace(
-        Model=lambda path: path, Tokenizer=_Tokenizer, GeneratorParams=_Params, Generator=_Generator))
+    (tmp_path / "genai").mkdir()
+    (tmp_path / "genai" / "onnxruntime_genai.py").write_text(GENAI)
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "genai"))
+    monkeypatch.setattr(rv2, "og", types.SimpleNamespace())
     monkeypatch.setattr(rv2, "ort", types.SimpleNamespace(InferenceSession=_Session))
     monkeypatch.setattr(rv2, "tokenizers", types.SimpleNamespace(Tokenizer=_EmbeddingTokenizer))
     model_dir = tmp_path / "models" / "rv2" / "Org" / "tiny"
@@ -91,7 +104,8 @@ def chat(load_app, monkeypatch, tmp_path):  # noqa: F811
         return app.app.test_client().post("/v1/chat/completions", json=body, environ_base={"REMOTE_ADDR": ip})
 
     _post.app = app
-    return _post
+    yield _post
+    app.ai_engine.unload_all()
 
 
 def test_chat_completion(chat):
@@ -109,6 +123,53 @@ def test_end_token_is_not_part_of_the_reply(chat, tmp_path):
     for end in (ord("o"), [1, ord("o")]):
         config.write_text(json.dumps({"model": {"eos_token_id": end}}))
         assert chat(model="tiny").get_json()["choices"][0]["message"]["content"] == "hell"
+
+
+def _say(text):
+    return [{"role": "user", "content": text}]
+
+
+def test_chat_model_that_stops_is_loaded_again(chat):
+    r = chat(model="tiny", messages=_say("crash"))
+    assert r.status_code == 503 and "stopped" in r.text
+    assert chat.app.ai_engine.get_loaded_models() == []
+    assert chat(model="tiny").status_code == 200
+
+
+def test_chat_model_that_cannot_load(chat, tmp_path):
+    (tmp_path / "models" / "rv2" / "Org" / "tiny" / "broken").touch()
+    r = chat(model="tiny")
+    assert r.status_code == 503 and "broken model" in r.text
+
+
+def test_chat_stops_when_nobody_reads_it(chat, monkeypatch):
+    backend, engine = chat.app.ai_engine._backends["rv2"], chat.app.ai_engine
+    options = {"max_tokens": 9, "context_length": 900, "temperature": 0, "repetition_penalty": 1}
+    reply = backend.chat(engine.find_model("tiny"), _say("slow"), options, {})
+    assert next(reply) == "h"
+    monkeypatch.setattr(rv2, "CHAT_WAIT_SECONDS", 0.1)
+    r = chat(model="tiny")  # meanwhile, another chat isn't kept waiting for ever
+    assert r.status_code == 503 and "busy" in r.text
+    assert engine.get_loaded_models() == ["Org/tiny"]
+    reply.close()
+    assert engine.get_loaded_models() == []
+    assert chat(model="tiny").status_code == 200
+
+
+def test_unloading_ends_a_chat(chat):
+    engine = chat.app.ai_engine
+    options = {"max_tokens": 9, "context_length": 900, "temperature": 0, "repetition_penalty": 1}
+    reply = engine._backends["rv2"].chat(engine.find_model("tiny"), _say("slow"), options, {})
+    next(reply)
+    assert engine.unload_all() == 1
+    with pytest.raises(RuntimeError, match="unloaded"):
+        next(reply)
+
+
+def test_chat_that_is_too_long(chat):
+    r = chat(model="tiny", messages=_say("x" * 3000))
+    assert r.status_code == 503 and "default_context_length" in r.text
+    assert chat(model="tiny").status_code == 200
 
 
 def test_chat_completion_streams(chat):

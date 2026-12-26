@@ -13,8 +13,18 @@ Each AI runtime is a separate module in `ai_backends/` with its own model folder
 
 Download models with `bin/hf-dl.sh <org/model> [rv2|rkllm|huggingface]`. Scripts for trying ONNX models directly are in `scripts/rv2/`.
 
+## Chat models on the RV2
+Each `rv2` chat model runs in a process of its own (`ai_backends/rv2_worker.py`), so that a long prompt doesn't stop the website. It answers one chat at a time; another waits up to 2 minutes for its turn. When the client leaves during a reply, or AI is switched off, the process ends and its memory is free again.
+
+Measured on the RV2:
+
+| Model | Memory | Reads | Writes |
+|---|---|---|---|
+| `qwen2.5-1.5b` | 1.1 GB | 10 tokens/s | 5 tokens/s |
+| `llama3.2-3b` | 2.0 GB | 4 tokens/s | 3 tokens/s |
+
 ## Embedding models
-The `rv2` and `ollama` backends can also make embeddings, through [`/v1/embeddings` and `/api/embed`](06-rest-api.md#embeddings-post-v1embeddings-post-apiembed). With `rv2`, a model counts as an embedding model when the `vocab_size` in its `genai_config.json` is the size of its vectors (at most 8192). It can't chat. Embedding models also need the `tokenizers` package.
+The `rv2` and `ollama` backends can also make embeddings, through [`/v1/embeddings` and `/api/embed`](06-rest-api.md#embeddings-post-v1embeddings-post-apiembed). With `rv2`, a model counts as an embedding model when the `vocab_size` in its `genai_config.json` is the size of its vectors (at most 8192). It can't chat. They also need the `tokenizers` package.
 
 - Texts longer than `ai.default_context_length` tokens are cut.
 - On the RV2, `embeddinggemma-2` takes 1.7 seconds for a short question and 14 seconds for 500 tokens. A request that isn't done after 2 minutes is refused, so send few texts at once and index large collections on a faster machine.

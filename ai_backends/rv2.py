@@ -4,6 +4,8 @@ import gc
 import json
 import logging
 import os
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -30,6 +32,8 @@ logger = logging.getLogger("aisrv")
 MAX_VECTOR_SIZE = 8192
 # A request may keep a server thread this long, also when its client has stopped waiting
 EMBED_SECONDS = 120
+# How long a chat waits for the one before it
+CHAT_WAIT_SECONDS = 120
 
 
 def embedding_settings(model):
@@ -77,6 +81,65 @@ def prompt_builder(model):
     except (OSError, ValueError):
         llama3 = False
     return build_llama3_prompt if llama3 else build_chatml_prompt
+
+
+class ChatWorker:
+    """A chat model in a process of its own (see rv2_worker.py). It answers one chat at a time."""
+
+    def __init__(self, model_dir):
+        self._busy = threading.Lock()
+        self._process = subprocess.Popen(
+            [sys.executable, "-P", str(Path(__file__).with_name("rv2_worker.py")), model_dir],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8")
+        try:
+            self._read()
+        except RuntimeError:
+            self.stop()
+            raise
+
+    @property
+    def running(self):
+        return self._process.poll() is None
+
+    def _read(self):
+        line = self._process.stdout.readline()
+        if not line:
+            raise RuntimeError("The model's process stopped. It was unloaded, or the server ran out of memory.")
+        message = json.loads(line)
+        if "error" in message:
+            raise RuntimeError(message["error"])
+        return message
+
+    def chat(self, request, usage):
+        if not self._busy.acquire(timeout=CHAT_WAIT_SECONDS):
+            raise RuntimeError("The model is busy with another chat. Try again later.")
+        finished = False
+        try:
+            try:
+                self._process.stdin.write(json.dumps(request) + "\n")
+                self._process.stdin.flush()
+            except (OSError, ValueError):
+                pass  # it has stopped, which _read reports
+            while True:
+                try:
+                    message = self._read()
+                except RuntimeError:
+                    finished = True
+                    raise
+                if "done" in message:
+                    finished = True
+                    usage["prompt_tokens"] = message["prompt_tokens"]
+                    usage["completion_tokens"] = message["completion_tokens"]
+                    return
+                yield message["text"]
+        finally:
+            if not finished:  # the client left: don't write the rest for nobody
+                self.stop()
+            self._busy.release()
+
+    def stop(self):
+        self._process.kill()
+        self._process.wait()
 
 
 class Rv2Backend(ModelBackend):
@@ -140,6 +203,9 @@ class Rv2Backend(ModelBackend):
 
     def _load(self, model):
         with self._lock:
+            worker = self._loaded.get(model["id"])
+            if isinstance(worker, ChatWorker) and not worker.running:
+                del self._loaded[model["id"]]
             if model["id"] not in self._loaded:
                 logger.info(f"Loading ONNX model into memory: {model['id']} from {model['directory_path']}...")
                 try:
@@ -154,11 +220,10 @@ class Rv2Backend(ModelBackend):
                         tokenizer.no_truncation()
                         if hasattr(tokenizer, "compile"):  # from version 1.0, only the compiled copy encodes
                             tokenizer = tokenizer.compile()
-                        loaded = ort.InferenceSession(str(folder / "model.onnx"), providers=["CPUExecutionProvider"])
+                        session = ort.InferenceSession(str(folder / "model.onnx"), providers=["CPUExecutionProvider"])
+                        self._loaded[model["id"]] = (session, tokenizer)
                     else:
-                        loaded = og.Model(model["directory_path"])
-                        tokenizer = og.Tokenizer(loaded)
-                    self._loaded[model["id"]] = (loaded, tokenizer)
+                        self._loaded[model["id"]] = ChatWorker(model["directory_path"])
                 except Exception as e:
                     logger.error(f"Failed to load ONNX model {model['id']}: {e}")
                     raise RuntimeError(f"Model '{model['id']}' could not be loaded: {e}")
@@ -167,33 +232,11 @@ class Rv2Backend(ModelBackend):
     def chat(self, model, messages, options, usage):
         if embedding_settings(model):
             raise ValueError(f"Model '{model['id']}' makes embeddings and can't chat")
-        loaded, tokenizer = self._load(model)
-        tokens = tokenizer.encode(prompt_builder(model)(messages))
-        params = og.GeneratorParams(loaded)
-        params.set_search_options(
-            max_length=min(len(tokens) + options["max_tokens"], options["context_length"]),
-            temperature=options["temperature"],
-            repetition_penalty=options["repetition_penalty"],
-        )
-        params.input_ids = tokens
-        usage["prompt_tokens"] = len(tokens)
-
-        def generate():
-            generator = og.Generator(loaded, params)
-            stream = tokenizer.create_stream()  # keeps the bytes of a letter that is split over several tokens
-            end = end_tokens(model)
-            while not generator.is_done():
-                generator.compute_logits()
-                generator.generate_next_token()
-                usage["completion_tokens"] = usage.get("completion_tokens", 0) + 1
-                token = generator.get_next_tokens()[0]
-                if token in end:
-                    break
-                text = stream.decode(token)
-                if text:
-                    yield text
-
-        return generate()
+        return self._load(model).chat({
+            "prompt": prompt_builder(model)(messages),
+            "end_tokens": sorted(end_tokens(model)),
+            **{name: options[name] for name in ("max_tokens", "context_length", "temperature", "repetition_penalty")},
+        }, usage)
 
     def embed(self, model, texts, usage):
         settings = embedding_settings(model)
@@ -226,12 +269,15 @@ class Rv2Backend(ModelBackend):
         return vectors
 
     def loaded_models(self):
-        with self._lock:
-            return list(self._loaded)
+        # Without the lock, which is held while a model loads
+        return [name for name, loaded in list(self._loaded.items()) if not isinstance(loaded, ChatWorker) or loaded.running]
 
     def unload_all(self):
         with self._lock:
             count = len(self._loaded)
+            for loaded in self._loaded.values():
+                if isinstance(loaded, ChatWorker):
+                    loaded.stop()
             self._loaded.clear()
         gc.collect()
         return count
