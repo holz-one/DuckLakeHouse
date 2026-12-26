@@ -16,12 +16,12 @@ import threading
 from pathlib import Path
 
 import yaml
-from flask import Flask, jsonify, render_template_string, request, send_file
+from flask import Flask, g, jsonify, render_template_string, request, send_file
 
 import file_links
 import server_config
 import uploads
-from DuckLake import normalize_storage_config, resolve_safe_path, store_online, store_root
+from DuckLake import normalize_storage_config, parse_warehouse_rel_path, resolve_safe_path, store_online, store_root
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] [%(name)s] %(message)s")
 logger = logging.getLogger("warehouse")
@@ -68,6 +68,7 @@ def _deny(message: str, code: int):
 
 def check_access(config, filename: str):
     """A signed link for this very file, an API key, or an admin session. Returns an error response or None."""
+    g.projects = None
     signature = request.args.get("signature")
     if signature is not None:
         if file_links.link_is_valid(config, request.args.get("store"), filename, request.args.get("expires"), signature):
@@ -78,7 +79,9 @@ def check_access(config, filename: str):
     if key:
         if not server_config.is_https(config) and not server_config.ip_in_cidrs(ip, config["security"].get("admin_cidrs", [])):
             return _deny("Use the server's https:// address to send an API key from this network.", 403)
-        if server_config.auth_store(config).check_api_key(key, ip):
+        client = server_config.auth_store(config).check_api_key(key, ip)
+        if client:
+            g.projects = client["projects"]  # None = all of them
             return None
         logger.warning(f"Rejected unknown API key from {ip}")
         return _deny("This API key is not valid here. It may have been revoked, or be limited to another network.", 401)
@@ -166,7 +169,10 @@ def warehouse_file(filename):
         path = resolve_safe_path(store_root(store), filename)
         # Hidden files are the server's own, such as unfinished uploads
         if path and path.is_file() and not any(p.startswith(".") for p in path.relative_to(store_root(store)).parts):
-            break
+            # For a key limited to some projects, a file of another one isn't there
+            root = store_root(store)
+            if g.projects is None or parse_warehouse_rel_path(path.relative_to(root), root)[1] in g.projects:
+                break
     else:
         hint = f" It may be in a store that is offline: {', '.join(offline)}." if offline else ""
         return _deny(f"File '{filename}' not found.{hint}", 503 if wanted and offline else 404)

@@ -43,7 +43,7 @@ curl -b jar -X POST http://10.0.2.1:5000/projects/setup \
 | `ducklake` | `true`, if the server has a lake | The project's Silver and Gold schemas |
 | `warehouse` | `true` | Its Warehouse folder |
 | `postgres` | `false` | A database and an account, both named after the project. `true` includes `pgvector`; `{"pgvector": false}` leaves it out |
-| `api_key` | `false` | A key named after the project. Without `ducklake` it is a **Warehouse files only** key |
+| `api_key` | `false` | A key named after the project, and limited to it. Without `ducklake` it is a **Warehouse files only** key |
 
 `env` in the answer uses the same names for every project:
 ```bash
@@ -60,7 +60,7 @@ PG_PASSWORD="..."
 
 * **The password and key are shown once.** The server keeps only hashes of them.
 * **`notes`** says what is still missing, such as the line in `pg_hba.conf` that lets project accounts in. See [PostgreSQL](15-postgresql.md#4-a-database-and-account-for-an-app).
-* **The API key isn't limited to its project.** Like every key, it can use the data of all projects.
+* **The API key only works for this project.** An administrator can [add others](04-sign-in-and-api-keys.md#keys-for-some-projects) later.
 * **Nothing existing is taken over.** If the database, account or key is there already, the answer is `409` and nothing changes. If a step fails, a new database, account and key are removed again.
 * **Turning `ducklake` or `warehouse` off** only means it isn't made now. An upload to the project makes it later.
 * `DUCKLAKE_BASE_URL` is `server.console_url` from `server.yaml`, or else the address you used. `PG_HOST` is `postgres.apps_host`, or else the server's address in `postgres.allowed_cidrs`.
