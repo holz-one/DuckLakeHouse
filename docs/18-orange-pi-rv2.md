@@ -219,6 +219,8 @@ python3 -c "import duckdb; print(duckdb.__version__); c=duckdb.connect(':memory:
 
 ### 6. Hugging Face and More ONNX models
 
+To convert a model yourself, use a Linux x86_64 PC: see [Converting models for the RV2](11-ai-models.md#converting-models-for-the-rv2). The converter doesn't run on the RV2.
+
 If you want more onnx models and don't want to convert them, check out [huggingface onnx-community](https://huggingface.co/onnx-community), create an account and generate a token too.
 
 ```bash

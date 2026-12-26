@@ -1,6 +1,6 @@
 """ONNX Runtime GenAI models, built for the Orange Pi RV2 (SpacemiT K1 / Ky X1, riscv64)."""
 
-import gc
+import contextlib
 import json
 import logging
 import os
@@ -10,8 +10,6 @@ import threading
 import time
 from pathlib import Path
 
-import numpy as np
-
 from .base import ModelBackend
 
 # Optional: only installed where ONNX models are used
@@ -19,11 +17,6 @@ try:
     import onnxruntime_genai as og
 except ImportError:
     og = None
-try:
-    import onnxruntime as ort
-    import tokenizers
-except ImportError:
-    ort = tokenizers = None
 
 logger = logging.getLogger("aisrv")
 
@@ -83,13 +76,17 @@ def prompt_builder(model):
     return build_llama3_prompt if llama3 else build_chatml_prompt
 
 
-class ChatWorker:
-    """A chat model in a process of its own (see rv2_worker.py). It answers one chat at a time."""
+class Busy(RuntimeError):
+    pass
 
-    def __init__(self, model_dir):
+
+class ModelWorker:
+    """A model in a process of its own (see rv2_worker.py). It answers one request at a time."""
+
+    def __init__(self, kind, model_dir):
         self._busy = threading.Lock()
         self._process = subprocess.Popen(
-            [sys.executable, "-P", str(Path(__file__).with_name("rv2_worker.py")), model_dir],
+            [sys.executable, "-P", str(Path(__file__).with_name("rv2_worker.py")), kind, model_dir],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8")
         try:
             self._read()
@@ -110,9 +107,10 @@ class ChatWorker:
             raise RuntimeError(message["error"])
         return message
 
-    def chat(self, request, usage):
-        if not self._busy.acquire(timeout=CHAT_WAIT_SECONDS):
-            raise RuntimeError("The model is busy with another chat. Try again later.")
+    def ask(self, request, wait):
+        """Yields the messages of the answer. The last one has "done". Raises Busy after waiting for `wait` seconds."""
+        if not self._busy.acquire(timeout=max(0, wait)):
+            raise Busy("The model is busy with another request. Try again later.")
         finished = False
         try:
             try:
@@ -120,18 +118,14 @@ class ChatWorker:
                 self._process.stdin.flush()
             except (OSError, ValueError):
                 pass  # it has stopped, which _read reports
-            while True:
+            while not finished:
                 try:
                     message = self._read()
                 except RuntimeError:
                     finished = True
                     raise
-                if "done" in message:
-                    finished = True
-                    usage["prompt_tokens"] = message["prompt_tokens"]
-                    usage["completion_tokens"] = message["completion_tokens"]
-                    return
-                yield message["text"]
+                finished = "done" in message
+                yield message
         finally:
             if not finished:  # the client left: don't write the rest for nobody
                 self.stop()
@@ -151,7 +145,6 @@ class Rv2Backend(ModelBackend):
         super().__init__(config)
         self._loaded = {}
         self._lock = threading.Lock()
-        self._embedding = threading.Lock()  # one text at a time: each uses every core
 
     @property
     def location(self):
@@ -203,27 +196,11 @@ class Rv2Backend(ModelBackend):
 
     def _load(self, model):
         with self._lock:
-            worker = self._loaded.get(model["id"])
-            if isinstance(worker, ChatWorker) and not worker.running:
-                del self._loaded[model["id"]]
-            if model["id"] not in self._loaded:
+            if model["id"] not in self._loaded or not self._loaded[model["id"]].running:
                 logger.info(f"Loading ONNX model into memory: {model['id']} from {model['directory_path']}...")
                 try:
-                    if embedding_settings(model):
-                        # Not with GenAI: it stops every other thread of the server while it computes, up to a minute
-                        # for a long text, and it can't read the WordPiece tokenizer of nomic-embed-text
-                        if not ort or not tokenizers:
-                            raise RuntimeError("embedding models need the onnxruntime and tokenizers packages")
-                        folder = Path(model["directory_path"])
-                        tokenizer = tokenizers.Tokenizer.from_file(str(folder / "tokenizer.json"))
-                        tokenizer.no_padding()
-                        tokenizer.no_truncation()
-                        if hasattr(tokenizer, "compile"):  # from version 1.0, only the compiled copy encodes
-                            tokenizer = tokenizer.compile()
-                        session = ort.InferenceSession(str(folder / "model.onnx"), providers=["CPUExecutionProvider"])
-                        self._loaded[model["id"]] = (session, tokenizer)
-                    else:
-                        self._loaded[model["id"]] = ChatWorker(model["directory_path"])
+                    kind = "embedding" if embedding_settings(model) else "chat"
+                    self._loaded[model["id"]] = ModelWorker(kind, model["directory_path"])
                 except Exception as e:
                     logger.error(f"Failed to load ONNX model {model['id']}: {e}")
                     raise RuntimeError(f"Model '{model['id']}' could not be loaded: {e}")
@@ -232,52 +209,51 @@ class Rv2Backend(ModelBackend):
     def chat(self, model, messages, options, usage):
         if embedding_settings(model):
             raise ValueError(f"Model '{model['id']}' makes embeddings and can't chat")
-        return self._load(model).chat({
+        answer = self._load(model).ask({
             "prompt": prompt_builder(model)(messages),
             "end_tokens": sorted(end_tokens(model)),
             **{name: options[name] for name in ("max_tokens", "context_length", "temperature", "repetition_penalty")},
-        }, usage)
+        }, CHAT_WAIT_SECONDS)
+
+        def generate():
+            with contextlib.closing(answer):
+                for message in answer:
+                    if "done" in message:
+                        usage["prompt_tokens"] = message["prompt_tokens"]
+                        usage["completion_tokens"] = message["completion_tokens"]
+                    else:
+                        yield message["text"]
+
+        return generate()
 
     def embed(self, model, texts, usage):
         settings = embedding_settings(model)
         if not settings:
             raise ValueError(f"Model '{model['id']}' is a chat model and can't make embeddings")
-        session, tokenizer = self._load(model)
-        # The empty cache that the model takes because GenAI needs one
-        cache = {i.name: np.zeros([1] + [d if isinstance(d, int) else 0 for d in i.shape[1:]], np.float32)
-                 for i in session.get_inputs() if i.name.startswith("past_key_values.")}
+        worker = self._load(model)
         limit = min(settings.get("context_length", 2048), self.config.get("ai", {}).get("default_context_length", 2048))
         deadline = time.monotonic() + EMBED_SECONDS
         vectors = []
-        for text in texts:
-            ids = tokenizer.encode(text).ids
-            if len(ids) > limit:
-                ids = ids[:limit - 1] + [settings["eos_token_id"]]  # without its end marker a text gets another vector
-            tokens = np.array([ids], np.int64)
+        for text in texts:  # one by one, so that a short question gets its turn between the texts of a long request
             left = deadline - time.monotonic()
-            if (vectors and left <= 0) or not self._embedding.acquire(timeout=max(0, left)):
-                raise RuntimeError(f"Only {len(vectors)} of {len(texts)} texts were done in {EMBED_SECONDS} seconds. Send fewer at once.")
             try:
-                output = session.run(["logits"], {"input_ids": tokens, "attention_mask": np.ones_like(tokens), **cache})[0]
-            except Exception as e:
-                logger.error(f"Embedding with {model['id']} failed: {e}")
-                raise RuntimeError(f"Model '{model['id']}' could not make an embedding: {e}")
-            finally:
-                self._embedding.release()
-            vectors.append(output[0, -1].tolist())
-            usage["prompt_tokens"] = usage.get("prompt_tokens", 0) + tokens.size
+                if vectors and left <= 0:
+                    raise Busy
+                (message,) = worker.ask({"text": text, "limit": limit, "end_token": settings["eos_token_id"]}, left)
+            except Busy:
+                raise RuntimeError(f"Only {len(vectors)} of {len(texts)} texts were done in {EMBED_SECONDS} seconds. Send fewer at once.")
+            vectors.append(message["vector"])
+            usage["prompt_tokens"] = usage.get("prompt_tokens", 0) + message["prompt_tokens"]
         return vectors
 
     def loaded_models(self):
         # Without the lock, which is held while a model loads
-        return [name for name, loaded in list(self._loaded.items()) if not isinstance(loaded, ChatWorker) or loaded.running]
+        return [name for name, loaded in list(self._loaded.items()) if loaded.running]
 
     def unload_all(self):
         with self._lock:
-            count = len(self._loaded)
+            count = sum(loaded.running for loaded in self._loaded.values())
             for loaded in self._loaded.values():
-                if isinstance(loaded, ChatWorker):
-                    loaded.stop()
+                loaded.stop()
             self._loaded.clear()
-        gc.collect()
         return count

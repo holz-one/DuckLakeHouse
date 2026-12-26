@@ -1,13 +1,14 @@
 """AI backends and the chat route, with stand-ins for the model runtimes."""
 
 import base64
+import importlib.util
 import io
 import json
 import platform
 import struct
 import types
+from pathlib import Path
 
-import numpy as np
 import pytest
 
 from ai_backends import BACKENDS, backend_names, rv2
@@ -60,20 +61,26 @@ class Generator:
 """
 
 
-class _EmbeddingTokenizer:
+TOKENIZERS = """
+from types import SimpleNamespace
+
+class Tokenizer:
     @staticmethod
     def from_file(path):
         assert path.endswith("vectors/tokenizer.json")
-        return types.SimpleNamespace(no_padding=lambda: None, no_truncation=lambda: None,
-                                     encode=lambda text: types.SimpleNamespace(ids=[ord(c) for c in text] + [1]))
+        return SimpleNamespace(no_padding=lambda: None, no_truncation=lambda: None,
+                               encode=lambda text: SimpleNamespace(ids=[ord(c) for c in text] + [1]))
+"""
+ONNXRUNTIME = """
+from types import SimpleNamespace
+import numpy as np
 
-
-class _Session:
+class InferenceSession:
     def __init__(self, path, providers):
         assert path.endswith("vectors/model.onnx")
 
     def get_inputs(self):
-        return [types.SimpleNamespace(name=n, shape=s) for n, s in (
+        return [SimpleNamespace(name=n, shape=s) for n, s in (
             ("input_ids", ["b", "s"]), ("attention_mask", ["b", "t"]), ("past_key_values.0.key", ["b", 1, "p", 1]))]
 
     def run(self, outputs, inputs):
@@ -84,16 +91,16 @@ class _Session:
         output = np.zeros((1, tokens.size, 4), np.float32)
         output[0, -1] = 3, 4, tokens.size, tokens[0, -1]
         return [output]
+"""
 
 
 @pytest.fixture
 def chat(load_app, monkeypatch, tmp_path):  # noqa: F811
-    (tmp_path / "genai").mkdir()
-    (tmp_path / "genai" / "onnxruntime_genai.py").write_text(GENAI)
-    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "genai"))
+    (tmp_path / "packages").mkdir()
+    for name, code in (("onnxruntime_genai", GENAI), ("tokenizers", TOKENIZERS), ("onnxruntime", ONNXRUNTIME)):
+        (tmp_path / "packages" / f"{name}.py").write_text(code)
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "packages"))
     monkeypatch.setattr(rv2, "og", types.SimpleNamespace())
-    monkeypatch.setattr(rv2, "ort", types.SimpleNamespace(InferenceSession=_Session))
-    monkeypatch.setattr(rv2, "tokenizers", types.SimpleNamespace(Tokenizer=_EmbeddingTokenizer))
     model_dir = tmp_path / "models" / "rv2" / "Org" / "tiny"
     model_dir.mkdir(parents=True)
     (model_dir / "genai_config.json").write_text("{}")
@@ -238,8 +245,8 @@ def test_embedding_model_cannot_chat(embed):
 
 def test_embedding_takes_limited_time(embed, monkeypatch):
     monkeypatch.setattr(rv2, "EMBED_SECONDS", 0)
-    backend = embed.app.ai_engine._backends["rv2"]
-    with backend._embedding:  # another request is at work
+    backend, engine = embed.app.ai_engine._backends["rv2"], embed.app.ai_engine
+    with backend._load(engine.find_model("vectors"))._busy:  # another request is at work
         r = embed(model="vectors", input=["a", "b"])
     assert r.status_code == 503 and "0 of 2" in r.text
     assert embed(model="vectors", input="a").status_code == 200
@@ -257,6 +264,52 @@ def test_llama3_models_get_their_own_prompt_format(tmp_path):
     assert rv2.prompt_builder(model)(messages) == (
         "<|start_header_id|>system<|end_header_id|>\n\nBe brief.<|eot_id|>"
         "<|start_header_id|>user<|end_header_id|>\n\nhi<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n")
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/v1/chat/completions", {"model": "tiny", "messages": [{"role": "user", "content": "hi"}]}),
+    ("/v1/embeddings", {"model": "vectors", "input": "hi"}),
+    ("/api/embed", {"model": "vectors", "input": "hi"}),
+])
+def test_app_keys_work_for_ai_only_while_it_is_on(embed, path, body):
+    app = embed.app
+    app.CONFIG["auth"] = {**app.CONFIG.get("auth", {}), "require_api_key": True}
+    key = app.auth_store().create_api_key("MailData")
+
+    def post(headers):
+        return app.app.test_client().post(path, json=body, headers=headers, environ_base={"REMOTE_ADDR": ADMIN_IP}).status_code
+
+    with_key = {"Authorization": f"Bearer {key}"}
+    assert (post(with_key), post({})) == (200, 401)
+    app.CONFIG["ai"]["enabled"] = False
+    assert (post(with_key), post({})) == (503, 401)
+
+
+@pytest.fixture
+def converter():
+    path = Path(__file__).parents[1] / "scripts" / "rv2" / "convert_model.py"
+    spec = importlib.util.spec_from_file_location("convert_model", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_converter_only_runs_on_x86_64(converter, monkeypatch):
+    assert converter.machine_problem("Linux", "x86_64", (3, 12)) is None
+    for system, machine in (("Linux", "riscv64"), ("Linux", "aarch64"), ("Darwin", "x86_64"), ("Windows", "AMD64")):
+        assert "Linux x86_64" in converter.machine_problem(system, machine, (3, 12))
+    assert "Python" in converter.machine_problem("Linux", "x86_64", (3, 13))
+    monkeypatch.setattr(platform, "machine", lambda: "riscv64")
+    monkeypatch.setattr("sys.argv", ["convert_model.py", "qwen2.5:1.5b"])
+    with pytest.raises(SystemExit, match="x86_64"):
+        converter.main()
+
+
+def test_converter_knows_what_fits(converter):
+    assert converter.size_problem(6425, "bfloat16") is None  # llama3.2:3b
+    assert "too big" not in (converter.size_problem(15200, "bfloat16") or "too big")  # qwen2.5:7b
+    with pytest.raises(SystemExit, match="can't be converted"):
+        converter.choose({"architectures": ["ViTForImageClassification"]})
 
 
 @pytest.mark.parametrize("machine,ai,expected", [
