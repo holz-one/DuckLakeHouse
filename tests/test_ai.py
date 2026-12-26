@@ -21,8 +21,8 @@ class _Tokenizer:
     def encode(self, text):
         return [ord(c) for c in text]
 
-    def decode(self, token):
-        return chr(token)
+    def create_stream(self):
+        return types.SimpleNamespace(decode=lambda token: chr(token) if token > 1 else "\ufffd")
 
 
 class _Params:
@@ -49,6 +49,14 @@ class _Generator:
     def get_next_tokens(self):
         return [self.token]
 
+class _EmbeddingTokenizer:
+    @staticmethod
+    def from_file(path):
+        assert path.endswith("vectors/tokenizer.json")
+        return types.SimpleNamespace(no_padding=lambda: None, no_truncation=lambda: None,
+                                     encode=lambda text: types.SimpleNamespace(ids=[ord(c) for c in text] + [1]))
+
+
 class _Session:
     def __init__(self, path, providers):
         assert path.endswith("vectors/model.onnx")
@@ -72,6 +80,7 @@ def chat(load_app, monkeypatch, tmp_path):  # noqa: F811
     monkeypatch.setattr(rv2, "og", types.SimpleNamespace(
         Model=lambda path: path, Tokenizer=_Tokenizer, GeneratorParams=_Params, Generator=_Generator))
     monkeypatch.setattr(rv2, "ort", types.SimpleNamespace(InferenceSession=_Session))
+    monkeypatch.setattr(rv2, "tokenizers", types.SimpleNamespace(Tokenizer=_EmbeddingTokenizer))
     model_dir = tmp_path / "models" / "rv2" / "Org" / "tiny"
     model_dir.mkdir(parents=True)
     (model_dir / "genai_config.json").write_text("{}")
@@ -93,6 +102,13 @@ def test_chat_completion(chat):
         assert r.get_json()["usage"]["completion_tokens"] == 5
     assert chat.app.ai_engine.get_loaded_models() == ["Org/tiny"]
     assert chat.app.ai_engine.unload_all() == 1
+
+
+def test_end_token_is_not_part_of_the_reply(chat, tmp_path):
+    config = tmp_path / "models" / "rv2" / "Org" / "tiny" / "genai_config.json"
+    for end in (ord("o"), [1, ord("o")]):
+        config.write_text(json.dumps({"model": {"eos_token_id": end}}))
+        assert chat(model="tiny").get_json()["choices"][0]["message"]["content"] == "hell"
 
 
 def test_chat_completion_streams(chat):
@@ -124,7 +140,7 @@ def embed(chat, tmp_path):
 
 def test_openai_embeddings(embed):
     r = embed(model="vectors", input=["hey", "x" * 50]).get_json()
-    assert [(d["index"], d["embedding"]) for d in r["data"]] == [(0, [3, 4, 4, 1]), (1, [3, 4, 10, 1])]  # end marker added, long text cut
+    assert [(d["index"], d["embedding"]) for d in r["data"]] == [(0, [3, 4, 4, 1]), (1, [3, 4, 10, 1])]  # long text cut, with its end marker
     assert r["usage"] == {"prompt_tokens": 14, "total_tokens": 14}
     r = embed(model="claude/vectors", input="hey", encoding_format="base64").get_json()
     assert struct.unpack("<4f", base64.b64decode(r["data"][0]["embedding"])) == (3, 4, 4, 1)
@@ -171,6 +187,15 @@ def test_embedding_takes_limited_time(embed, monkeypatch):
 def test_embedding_texts_are_not_logged(embed, monkeypatch):
     monkeypatch.setattr(embed.app.ai_engine, "_get_pg_conn", lambda: pytest.fail("used PostgreSQL"))
     assert embed(model="vectors", input="private").status_code == 200
+
+
+def test_llama3_models_get_their_own_prompt_format(tmp_path):
+    model, messages = {"directory_path": str(tmp_path)}, [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi "}]
+    assert rv2.prompt_builder(model) is rv2.build_chatml_prompt
+    (tmp_path / "tokenizer_config.json").write_text('{"chat_template": "<|start_header_id|>"}')
+    assert rv2.prompt_builder(model)(messages) == (
+        "<|start_header_id|>system<|end_header_id|>\n\nBe brief.<|eot_id|>"
+        "<|start_header_id|>user<|end_header_id|>\n\nhi<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n")
 
 
 @pytest.mark.parametrize("machine,ai,expected", [

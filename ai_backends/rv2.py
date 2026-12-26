@@ -19,8 +19,9 @@ except ImportError:
     og = None
 try:
     import onnxruntime as ort
+    import tokenizers
 except ImportError:
-    ort = None
+    ort = tokenizers = None
 
 logger = logging.getLogger("aisrv")
 
@@ -40,6 +41,15 @@ def embedding_settings(model):
         return None
 
 
+def end_tokens(model):
+    """The tokens that end a reply, and aren't part of its text."""
+    try:
+        end = json.loads((Path(model["directory_path"]) / "genai_config.json").read_text())["model"]["eos_token_id"]
+        return set(end) if isinstance(end, list) else {end}
+    except (OSError, ValueError, KeyError, TypeError):
+        return set()
+
+
 def build_chatml_prompt(messages):
     """Builds a ChatML prompt from an OpenAI message array."""
     prompt = ""
@@ -48,6 +58,25 @@ def build_chatml_prompt(messages):
         if role in {"system", "user", "assistant"}:
             prompt += f"<|im_start|>{role}\n{msg.get('content', '')}<|im_end|>\n"
     return prompt + "<|im_start|>assistant\n"
+
+
+def build_llama3_prompt(messages):
+    """Builds a Llama 3 prompt from an OpenAI message array. The tokenizer adds <|begin_of_text|>."""
+    prompt = ""
+    for msg in messages:
+        role = msg.get("role", "user")
+        if role in {"system", "user", "assistant"}:
+            prompt += f"<|start_header_id|>{role}<|end_header_id|>\n\n{str(msg.get('content', '')).strip()}<|eot_id|>"
+    return prompt + "<|start_header_id|>assistant<|end_header_id|>\n\n"
+
+
+def prompt_builder(model):
+    """The function that writes prompts the way this model was trained to read them."""
+    try:
+        llama3 = "<|start_header_id|>" in (Path(model["directory_path"]) / "tokenizer_config.json").read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        llama3 = False
+    return build_llama3_prompt if llama3 else build_chatml_prompt
 
 
 class Rv2Backend(ModelBackend):
@@ -114,15 +143,21 @@ class Rv2Backend(ModelBackend):
             if model["id"] not in self._loaded:
                 logger.info(f"Loading ONNX model into memory: {model['id']} from {model['directory_path']}...")
                 try:
-                    loaded = og.Model(model["directory_path"])
-                    tokenizer = og.Tokenizer(loaded)
                     if embedding_settings(model):
-                        # GenAI stops every other thread of the server while it computes, up to a minute for a long text.
-                        # ONNX Runtime itself doesn't, so GenAI's copy is only used to get the tokenizer.
-                        if not ort:
-                            raise RuntimeError("onnxruntime is not installed")
-                        loaded = None
-                        loaded = ort.InferenceSession(str(Path(model["directory_path"]) / "model.onnx"), providers=["CPUExecutionProvider"])
+                        # Not with GenAI: it stops every other thread of the server while it computes, up to a minute
+                        # for a long text, and it can't read the WordPiece tokenizer of nomic-embed-text
+                        if not ort or not tokenizers:
+                            raise RuntimeError("embedding models need the onnxruntime and tokenizers packages")
+                        folder = Path(model["directory_path"])
+                        tokenizer = tokenizers.Tokenizer.from_file(str(folder / "tokenizer.json"))
+                        tokenizer.no_padding()
+                        tokenizer.no_truncation()
+                        if hasattr(tokenizer, "compile"):  # from version 1.0, only the compiled copy encodes
+                            tokenizer = tokenizer.compile()
+                        loaded = ort.InferenceSession(str(folder / "model.onnx"), providers=["CPUExecutionProvider"])
+                    else:
+                        loaded = og.Model(model["directory_path"])
+                        tokenizer = og.Tokenizer(loaded)
                     self._loaded[model["id"]] = (loaded, tokenizer)
                 except Exception as e:
                     logger.error(f"Failed to load ONNX model {model['id']}: {e}")
@@ -133,7 +168,7 @@ class Rv2Backend(ModelBackend):
         if embedding_settings(model):
             raise ValueError(f"Model '{model['id']}' makes embeddings and can't chat")
         loaded, tokenizer = self._load(model)
-        tokens = tokenizer.encode(build_chatml_prompt(messages))
+        tokens = tokenizer.encode(prompt_builder(model)(messages))
         params = og.GeneratorParams(loaded)
         params.set_search_options(
             max_length=min(len(tokens) + options["max_tokens"], options["context_length"]),
@@ -145,11 +180,18 @@ class Rv2Backend(ModelBackend):
 
         def generate():
             generator = og.Generator(loaded, params)
+            stream = tokenizer.create_stream()  # keeps the bytes of a letter that is split over several tokens
+            end = end_tokens(model)
             while not generator.is_done():
                 generator.compute_logits()
                 generator.generate_next_token()
                 usage["completion_tokens"] = usage.get("completion_tokens", 0) + 1
-                yield tokenizer.decode(generator.get_next_tokens()[0])
+                token = generator.get_next_tokens()[0]
+                if token in end:
+                    break
+                text = stream.decode(token)
+                if text:
+                    yield text
 
         return generate()
 
@@ -165,8 +207,10 @@ class Rv2Backend(ModelBackend):
         deadline = time.monotonic() + EMBED_SECONDS
         vectors = []
         for text in texts:
-            # The tokenizer leaves out the end marker, which changes the vector
-            tokens = np.append(tokenizer.encode(text)[:limit - 1], settings["eos_token_id"]).astype(np.int64)[None]
+            ids = tokenizer.encode(text).ids
+            if len(ids) > limit:
+                ids = ids[:limit - 1] + [settings["eos_token_id"]]  # without its end marker a text gets another vector
+            tokens = np.array([ids], np.int64)
             left = deadline - time.monotonic()
             if (vectors and left <= 0) or not self._embedding.acquire(timeout=max(0, left)):
                 raise RuntimeError(f"Only {len(vectors)} of {len(texts)} texts were done in {EMBED_SECONDS} seconds. Send fewer at once.")
