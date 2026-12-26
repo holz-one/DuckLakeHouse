@@ -5,7 +5,10 @@ import json
 import logging
 import os
 import threading
+import time
 from pathlib import Path
+
+import numpy as np
 
 from .base import ModelBackend
 
@@ -14,8 +17,27 @@ try:
     import onnxruntime_genai as og
 except ImportError:
     og = None
+try:
+    import onnxruntime as ort
+except ImportError:
+    ort = None
 
 logger = logging.getLogger("aisrv")
+
+# An embedding model gives its vector where a chat model gives a score for each word it knows, so its
+# "vocab_size" is the size of the vector. Vectors are far smaller than the vocabulary of any chat model.
+MAX_VECTOR_SIZE = 8192
+# A request may keep a server thread this long, also when its client has stopped waiting
+EMBED_SECONDS = 120
+
+
+def embedding_settings(model):
+    """The model section of genai_config.json if this model makes embeddings, else None."""
+    try:
+        settings = json.loads((Path(model["directory_path"]) / "genai_config.json").read_text())["model"]
+        return settings if 0 < settings["vocab_size"] <= MAX_VECTOR_SIZE else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def build_chatml_prompt(messages):
@@ -37,6 +59,7 @@ class Rv2Backend(ModelBackend):
         super().__init__(config)
         self._loaded = {}
         self._lock = threading.Lock()
+        self._embedding = threading.Lock()  # one text at a time: each uses every core
 
     @property
     def location(self):
@@ -92,13 +115,23 @@ class Rv2Backend(ModelBackend):
                 logger.info(f"Loading ONNX model into memory: {model['id']} from {model['directory_path']}...")
                 try:
                     loaded = og.Model(model["directory_path"])
-                    self._loaded[model["id"]] = (loaded, og.Tokenizer(loaded))
+                    tokenizer = og.Tokenizer(loaded)
+                    if embedding_settings(model):
+                        # GenAI stops every other thread of the server while it computes, up to a minute for a long text.
+                        # ONNX Runtime itself doesn't, so GenAI's copy is only used to get the tokenizer.
+                        if not ort:
+                            raise RuntimeError("onnxruntime is not installed")
+                        loaded = None
+                        loaded = ort.InferenceSession(str(Path(model["directory_path"]) / "model.onnx"), providers=["CPUExecutionProvider"])
+                    self._loaded[model["id"]] = (loaded, tokenizer)
                 except Exception as e:
                     logger.error(f"Failed to load ONNX model {model['id']}: {e}")
                     raise RuntimeError(f"Model '{model['id']}' could not be loaded: {e}")
             return self._loaded[model["id"]]
 
     def chat(self, model, messages, options, usage):
+        if embedding_settings(model):
+            raise ValueError(f"Model '{model['id']}' makes embeddings and can't chat")
         loaded, tokenizer = self._load(model)
         tokens = tokenizer.encode(build_chatml_prompt(messages))
         params = og.GeneratorParams(loaded)
@@ -119,6 +152,34 @@ class Rv2Backend(ModelBackend):
                 yield tokenizer.decode(generator.get_next_tokens()[0])
 
         return generate()
+
+    def embed(self, model, texts, usage):
+        settings = embedding_settings(model)
+        if not settings:
+            raise ValueError(f"Model '{model['id']}' is a chat model and can't make embeddings")
+        session, tokenizer = self._load(model)
+        # The empty cache that the model takes because GenAI needs one
+        cache = {i.name: np.zeros([1] + [d if isinstance(d, int) else 0 for d in i.shape[1:]], np.float32)
+                 for i in session.get_inputs() if i.name.startswith("past_key_values.")}
+        limit = min(settings.get("context_length", 2048), self.config.get("ai", {}).get("default_context_length", 2048))
+        deadline = time.monotonic() + EMBED_SECONDS
+        vectors = []
+        for text in texts:
+            # The tokenizer leaves out the end marker, which changes the vector
+            tokens = np.append(tokenizer.encode(text)[:limit - 1], settings["eos_token_id"]).astype(np.int64)[None]
+            left = deadline - time.monotonic()
+            if (vectors and left <= 0) or not self._embedding.acquire(timeout=max(0, left)):
+                raise RuntimeError(f"Only {len(vectors)} of {len(texts)} texts were done in {EMBED_SECONDS} seconds. Send fewer at once.")
+            try:
+                output = session.run(["logits"], {"input_ids": tokens, "attention_mask": np.ones_like(tokens), **cache})[0]
+            except Exception as e:
+                logger.error(f"Embedding with {model['id']} failed: {e}")
+                raise RuntimeError(f"Model '{model['id']}' could not make an embedding: {e}")
+            finally:
+                self._embedding.release()
+            vectors.append(output[0, -1].tolist())
+            usage["prompt_tokens"] = usage.get("prompt_tokens", 0) + tokens.size
+        return vectors
 
     def loaded_models(self):
         with self._lock:

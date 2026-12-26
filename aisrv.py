@@ -3,12 +3,13 @@
 aisrv.py - Local AI engine and model registry for DuckLakeHouse
 ===============================================================
 Picks the AI backends for this machine (see ai_backends/), lists their models, answers
-OpenAI-compatible chat requests, and records models and chats in PostgreSQL (schema `ai`).
+OpenAI-compatible chat and embedding requests, and records models and chats in PostgreSQL (schema `ai`).
 """
 
 import json
 import logging
-from typing import Any, Callable, Dict, Iterator, List, Optional, Union
+import math
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 from ai_backends import BACKENDS, ModelBackend, backend_names
 
@@ -16,7 +17,7 @@ logger = logging.getLogger("aisrv")
 
 
 class AIEngine:
-    """Chat and model listing across the selected backends."""
+    """Chat, embeddings and model listing across the selected backends."""
 
     def __init__(self, config: Dict[str, Any], get_pg_conn_fn: Callable[[], Any]):
         self._get_pg_conn = get_pg_conn_fn
@@ -123,6 +124,17 @@ class AIEngine:
         except Exception as e:
             logger.warning(f"Failed to log chat interaction: {e}")
 
+    def _runnable(self, model_id: str) -> Tuple[Dict[str, Any], ModelBackend]:
+        """The model and its backend. Raises ValueError if there is no such model, RuntimeError if it cannot be run."""
+        model = self.find_model(model_id)
+        if not model:
+            raise ValueError(f"Model '{model_id}' not found")
+        backend = self._backends[model["backend"]]
+        reason = backend.unavailable_reason()
+        if reason:
+            raise RuntimeError(reason)
+        return model, backend
+
     def chat_completion(
         self,
         model_id: str,
@@ -136,14 +148,7 @@ class AIEngine:
         Answers a chat. Returns an OpenAI response dict, or an iterator of SSE lines when streaming.
         Raises ValueError if there is no such model, RuntimeError if it cannot be run.
         """
-        model = self.find_model(model_id)
-        if not model:
-            raise ValueError(f"Model '{model_id}' not found")
-        backend = self._backends[model["backend"]]
-        reason = backend.unavailable_reason()
-        if reason:
-            raise RuntimeError(reason)
-
+        model, backend = self._runnable(model_id)
         ai = self.config.get("ai", {})
         usage: Dict[str, int] = {}
         pieces = backend.chat(model, messages, {
@@ -181,3 +186,18 @@ class AIEngine:
                 "total_tokens": prompt_tokens + completion_tokens,
             },
         }
+
+    # -- Embeddings --------------------------------------------------------
+    def embeddings(self, model_id: str, texts: List[str], dimensions: Optional[int] = None) -> Tuple[List[List[float]], int]:
+        """
+        Returns a vector for each text, and how many tokens were read. The texts are not logged.
+        dimensions: shortens the vectors, and scales them back to length 1.
+        Raises ValueError if there is no such embedding model, RuntimeError if it cannot be run.
+        """
+        model, backend = self._runnable(model_id)
+        usage: Dict[str, int] = {}
+        vectors = backend.embed(model, texts, usage)
+        if dimensions:
+            vectors = [v[:dimensions] for v in vectors]
+            vectors = [[x / length for x in v] for v in vectors for length in [math.hypot(*v) or 1.0]]
+        return vectors, usage.get("prompt_tokens", 0)

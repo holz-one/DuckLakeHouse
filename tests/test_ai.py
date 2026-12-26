@@ -1,10 +1,13 @@
 """AI backends and the chat route, with stand-ins for the model runtimes."""
 
+import base64
 import io
 import json
 import platform
+import struct
 import types
 
+import numpy as np
 import pytest
 
 from ai_backends import BACKENDS, backend_names, rv2
@@ -46,11 +49,29 @@ class _Generator:
     def get_next_tokens(self):
         return [self.token]
 
+class _Session:
+    def __init__(self, path, providers):
+        assert path.endswith("vectors/model.onnx")
+
+    def get_inputs(self):
+        return [types.SimpleNamespace(name=n, shape=s) for n, s in (
+            ("input_ids", ["b", "s"]), ("attention_mask", ["b", "t"]), ("past_key_values.0.key", ["b", 1, "p", 1]))]
+
+    def run(self, outputs, inputs):
+        # The vector of a text is (3, 4, how many tokens it has, its last token); earlier rows must not be used
+        assert outputs == ["logits"] and inputs["past_key_values.0.key"].shape == (1, 1, 0, 1)
+        tokens = inputs["input_ids"]
+        assert inputs["attention_mask"].shape == tokens.shape
+        output = np.zeros((1, tokens.size, 4), np.float32)
+        output[0, -1] = 3, 4, tokens.size, tokens[0, -1]
+        return [output]
+
 
 @pytest.fixture
 def chat(load_app, monkeypatch, tmp_path):  # noqa: F811
     monkeypatch.setattr(rv2, "og", types.SimpleNamespace(
         Model=lambda path: path, Tokenizer=_Tokenizer, GeneratorParams=_Params, Generator=_Generator))
+    monkeypatch.setattr(rv2, "ort", types.SimpleNamespace(InferenceSession=_Session))
     model_dir = tmp_path / "models" / "rv2" / "Org" / "tiny"
     model_dir.mkdir(parents=True)
     (model_dir / "genai_config.json").write_text("{}")
@@ -85,6 +106,71 @@ def test_chat_errors(chat):
     assert chat().status_code == 400
     assert chat(model="missing").status_code == 404
     assert chat(model="tiny", ip=OUTSIDE_IP).status_code == 403
+
+
+@pytest.fixture
+def embed(chat, tmp_path):
+    model_dir = tmp_path / "models" / "rv2" / "claude" / "vectors"
+    model_dir.mkdir(parents=True)
+    (model_dir / "genai_config.json").write_text(json.dumps({"model": {"vocab_size": 4, "eos_token_id": 1, "context_length": 10}}))
+
+    def _post(path="/v1/embeddings", ip=ADMIN_IP, **body):
+        return chat.app.app.test_client().post(path, json=body, environ_base={"REMOTE_ADDR": ip})
+
+    _post.app = chat.app
+    _post.chat = chat
+    return _post
+
+
+def test_openai_embeddings(embed):
+    r = embed(model="vectors", input=["hey", "x" * 50]).get_json()
+    assert [(d["index"], d["embedding"]) for d in r["data"]] == [(0, [3, 4, 4, 1]), (1, [3, 4, 10, 1])]  # end marker added, long text cut
+    assert r["usage"] == {"prompt_tokens": 14, "total_tokens": 14}
+    r = embed(model="claude/vectors", input="hey", encoding_format="base64").get_json()
+    assert struct.unpack("<4f", base64.b64decode(r["data"][0]["embedding"])) == (3, 4, 4, 1)
+
+
+def test_ollama_embed(embed):
+    r = embed("/api/embed", model="vectors", input="hey", dimensions=2).get_json()
+    assert r["embeddings"] == [pytest.approx([0.6, 0.8])]
+    assert (r["model"], r["prompt_eval_count"]) == ("vectors", 4)
+    r = embed.app.app.test_client().post("/api/embed", data='{"model": "vectors", "input": "hey"}', environ_base={"REMOTE_ADDR": ADMIN_IP})
+    assert r.status_code == 200
+
+
+@pytest.mark.parametrize("path", ["/v1/embeddings", "/api/embed"])
+def test_embedding_errors(embed, path):
+    good = {"model": "vectors", "input": "hey"}
+    for wrong in ({"model": None}, {"input": None}, {"input": []}, {"input": ["a", 1]}, {"input": [1, 2]},
+                  {"dimensions": 0}, {"dimensions": True}, {"dimensions": "2"}):
+        assert embed(path, **{**good, **wrong}).status_code == 400, wrong
+    client = embed.app.app.test_client()
+    assert client.post(path, json=["vectors"], environ_base={"REMOTE_ADDR": ADMIN_IP}).status_code == 400
+    assert embed(path, model="missing", input="hey").status_code == 404
+    r = embed(path, model="tiny", input="hey")
+    assert r.status_code == 404 and "can't make embeddings" in r.text
+    assert embed(path, ip=OUTSIDE_IP, **good).status_code == 403
+    embed.app.CONFIG["ai"]["enabled"] = False
+    assert embed(path, **good).status_code == 503
+
+
+def test_embedding_model_cannot_chat(embed):
+    r = embed.chat(model="vectors")
+    assert r.status_code == 404 and "can't chat" in r.text
+
+
+def test_embedding_takes_limited_time(embed, monkeypatch):
+    monkeypatch.setattr(rv2, "EMBED_SECONDS", 0)
+    backend = embed.app.ai_engine._backends["rv2"]
+    with backend._embedding:  # another request is at work
+        r = embed(model="vectors", input=["a", "b"])
+    assert r.status_code == 503 and "0 of 2" in r.text
+    assert embed(model="vectors", input="a").status_code == 200
+
+
+def test_embedding_texts_are_not_logged(embed, monkeypatch):
+    monkeypatch.setattr(embed.app.ai_engine, "_get_pg_conn", lambda: pytest.fail("used PostgreSQL"))
+    assert embed(model="vectors", input="private").status_code == 200
 
 
 @pytest.mark.parametrize("machine,ai,expected", [
@@ -127,6 +213,9 @@ def test_ollama(monkeypatch):
             lines = [{"message": {"content": "he"}}, {"message": {"content": "llo"}},
                      {"message": {"content": ""}, "done": True, "prompt_eval_count": 3, "eval_count": 2}]
             return io.BytesIO(b"\n".join(json.dumps(x).encode() for x in lines))
+        if path == "/api/embed":
+            sent.update(json.loads(req.data))
+            return io.BytesIO(b'{"embeddings": [[1, 2]], "prompt_eval_count": 4}')
         return io.BytesIO(json.dumps({"/api/version": {}, "/api/tags": {"models": [{"name": "tiny:1b", "size": 1048576}]}}[path]).encode())
 
     monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
@@ -138,3 +227,6 @@ def test_ollama(monkeypatch):
     assert list(backend.chat(model, [{"role": "user", "content": "hi"}], options, usage)) == ["he", "llo"]
     assert sent["model"] == "tiny:1b" and sent["options"]["num_predict"] == 8
     assert usage == {"prompt_tokens": 3, "completion_tokens": 2}
+    usage = {}
+    assert backend.embed(model, ["hi"], usage) == [[1, 2]]
+    assert sent["input"] == ["hi"] and usage == {"prompt_tokens": 4}

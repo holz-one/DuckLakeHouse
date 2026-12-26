@@ -36,6 +36,15 @@ class ModelBackend:
         """
         raise NotImplementedError
 
+    def embed(self, model: Dict[str, Any], texts: List[str], usage: Dict[str, int]) -> List[List[float]]:
+        """
+        Returns a vector for each text. Texts longer than the context length are cut.
+
+        usage: filled in with prompt_tokens.
+        Raises ValueError if the model does not make embeddings, RuntimeError if it cannot be run.
+        """
+        raise RuntimeError(f"{self.label} can't make embeddings here")
+
     def loaded_models(self) -> List[str]:
         return []
 

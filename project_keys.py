@@ -34,7 +34,7 @@ _FILTERING_ENDPOINTS = {
     "warehouse_file_resource", "warehouse_write", "upload_start", "upload_finish", "upload_cancel",
 }
 # Nothing of any project is in these
-_NEUTRAL_ENDPOINTS = {"get_status", "list_models", "chat_completions", "detailed_models_endpoint"}
+_NEUTRAL_ENDPOINTS = {"get_status", "list_models", "chat_completions", "openai_embeddings", "ollama_embed", "detailed_models_endpoint"}
 
 
 def clean_projects(value: Any) -> Optional[List[str]]:

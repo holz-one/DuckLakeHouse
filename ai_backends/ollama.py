@@ -86,3 +86,14 @@ class OllamaBackend(ModelBackend):
                         usage["completion_tokens"] = part.get("eval_count", 0)
 
         return generate()
+
+    def embed(self, model, texts, usage):
+        try:
+            with self._request("/api/embed", {"model": model["variant_name"], "input": texts}, timeout=300) as resp:
+                result = json.load(resp)
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"Ollama could not run {model['variant_name']}: {e.read().decode('utf-8', 'replace')[:300]}")
+        except OSError as e:
+            raise RuntimeError(f"Could not reach Ollama at {self.location}: {getattr(e, 'reason', e)}")
+        usage["prompt_tokens"] = result.get("prompt_eval_count", 0)
+        return result["embeddings"]
