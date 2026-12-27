@@ -38,6 +38,7 @@ class ModelWorker:
     def _read(self):
         line = self._process.stdout.readline()
         if not line:
+            self.stop()  # until it has ended completely, the next request would still be given to it
             raise RuntimeError("The model's process stopped. It was unloaded, or the server ran out of memory.")
         message = json.loads(line)
         if "error" in message:
