@@ -101,9 +101,10 @@ Measured on the Orange Pi 5 Plus, in 8 bits, the only size RKLLM 1.3 has for thi
 | `qwen2.5:1.5b` | 2.1 GB | 9 | Not compared. Weak at arithmetic |
 | `llama3.2:3b` | 4.0 GB | 6 | 18, 17 |
 | `qwen2.5:7b` | 8.2 GB | 3 | 20, 20 |
+| `gemma2:9b` | 11.1 GB | 2 | 20, 20 |
 | `qwen2.5vl:7b` | 8.2 GB and 1.6 GB | 3 | 20, 19, and all 10 about images on both |
 
-- **Memory of the PC:** about 3 times the size of the original model, such as 45 GB for `qwen2.5:7b`. With `--disk` it is about 2.3 times, 43 GB for `gemma2:9b`, but the output folder needs 50 GB of free space for a while. The result is the same. The script refuses to start with less. Don't run anything else that is large meanwhile; 7 billion parameters take 25 to 30 minutes.
+- **Memory of the PC:** about 3 times the size of the original model, such as 45 GB for `qwen2.5:7b`. With `--disk` it is about 2.3 times, 43 GB for `gemma2:9b`, but the output folder needs 57 GB of free space for a while. The result is the same. The script refuses to start with less. Don't run anything else that is large meanwhile; 7 billion parameters take 25 to 30 minutes.
 - The model is made from the original weights, not from Ollama's file, so its answers differ a little from Ollama's.
 - Requests can name a converted model as Ollama does: `qwen2.5:7b` finds `qwen2.5-7b`.
 - **Not possible with RKLLM:** `llama3.2-vision`, and embedding models such as `nomic-embed-text`, `embeddinggemma-2` and `snowflake-arctic-embed2`. The first two of those three run on the RV2.

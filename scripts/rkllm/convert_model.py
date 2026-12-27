@@ -124,7 +124,7 @@ def memory_problem(weights_gb, dtype, free_gb, disk=False):
 
 def disk_problem(weights_gb, dtype, free_gb):
     """Why --disk doesn't have enough space, or None."""
-    needed = weights_gb * (1 if dtype == "float32" else 2) * 1.35
+    needed = weights_gb * (1 if dtype == "float32" else 2) * 1.55  # the weights, sometimes with the word list twice, and the finished model
     if needed > free_gb:
         return f"--disk needs about {needed:.0f} GB of free space in the output folder, and {free_gb:.0f} GB are free."
     return None
@@ -162,7 +162,7 @@ def main():
     parser.add_argument("--output", type=Path, default=MODELS_DIR, help=f"where the model's folder goes (default: {MODELS_DIR})")
     parser.add_argument("--context", type=int, default=8192, help="longest prompt and answer together, in tokens (at most 16384)")
     parser.add_argument("--cuda", action="store_true", help="use an NVIDIA GPU. The whole model has to fit in its memory.")
-    parser.add_argument("--disk", action="store_true", help="move the weights to disk before the last step, for models that nearly fill the memory. Needs free space of about 2.7 times the original model's size in the output folder.")
+    parser.add_argument("--disk", action="store_true", help="move the weights to disk before the last step, for models that nearly fill the memory. Needs free space of about 3.1 times the original model's size in the output folder.")
     parser.add_argument("--force", action="store_true", help="skip the checks of the kind of model and the memory, and replace an old result")
     args = parser.parse_args()
 
@@ -214,7 +214,7 @@ def main():
             weights_to_disk(tmp)
         unfinished = Path(tmp) / "model.rkllm"
         if llm.export_rkllm(str(unfinished)):
-            sys.exit("The model could not be saved")
+            sys.exit("The model could not be saved. Is the disk full?")
         out.mkdir(exist_ok=True)
         unfinished.replace(result)
     (out / "rkllm.json").write_text(json.dumps({"context_length": context}) + "\n", encoding="utf-8")

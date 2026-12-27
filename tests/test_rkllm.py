@@ -590,8 +590,8 @@ def test_converter_checks_the_memory(npu_converter):
 
 
 def test_converter_checks_the_disk(npu_converter):
-    assert npu_converter.disk_problem(18.5, "bfloat16", 52) is None
-    assert "50 GB" in npu_converter.disk_problem(18.5, "bfloat16", 40)
+    assert npu_converter.disk_problem(18.5, "bfloat16", 60) is None
+    assert "57 GB" in npu_converter.disk_problem(18.5, "bfloat16", 55)  # gemma2:9b didn't fit
 
 
 def test_converter_accepts_the_language_part_of_vision_models(npu_converter):
