@@ -61,6 +61,7 @@ print(lake.query("SELECT * FROM readings").rows)
 | **Several machines** | |
 | [12 Linked servers](docs/12-linked-servers.md) | Copying tables between servers, and helper nodes |
 | [13 Two machines](docs/13-two-machines.md) | PostgreSQL elsewhere, or moving the lake |
+| [21 Machines](docs/21-machines.md) | A list of all servers and workers, shared settings files, and commands over SSH |
 | [14 Performance](docs/14-performance.md) | What limits speed, and HTML5 video |
 | **Running the server** | |
 | [15 PostgreSQL](docs/15-postgresql.md) | Setup, `pgvector`, Adminer, `pg_import.py` |

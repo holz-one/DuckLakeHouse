@@ -891,6 +891,37 @@
                 </div>
             </div>
 
+            <!-- Machines reached over SSH -->
+            <div class="panel">
+                <div class="panel-header">
+                    <h2>🖥️ Machines</h2>
+                    <button class="btn" onclick="fetchMachines()">Check again</button>
+                </div>
+                <p style="font-size:0.85rem; color:#8b949e; margin-bottom:12px;">
+                    Servers and workers that this server reaches over SSH. They all get each other's names in <code>/etc/hosts</code>,
+                    and the settings files you share. Sharing files, running commands, reboot and shutdown work in a terminal: <code>python machines.py --help</code>
+                </p>
+                <form onsubmit="event.preventDefault(); addMachine(this);" style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+                    <input type="text" id="machineName" class="form-input" style="flex:1; min-width:130px;" maxlength="63" placeholder="Name, e.g. zero2w" aria-label="Machine name" required>
+                    <input type="text" id="machineAddress" class="form-input" style="flex:2; min-width:200px;" placeholder="user@host, e.g. dietpi@10.0.2.3" aria-label="SSH address" autocapitalize="none" spellcheck="false" required>
+                    <select id="machineRole" class="form-input" style="width:auto;" aria-label="Role"><option value="worker">Worker</option><option value="server">Server</option></select>
+                    <label style="font-size:0.85rem; display:flex; align-items:center; gap:6px;" title="For example its PostgreSQL or DNS. It is stopped after the others."><input type="checkbox" id="machineNeeded"> Others need it</label>
+                    <button type="submit" class="btn btn-primary">Add machine</button>
+                </form>
+                <p id="machinesMsg" role="status" style="font-size:0.85rem; margin-top:8px;"></p>
+                <pre id="machineCommand" style="display:none; white-space:pre-wrap; word-break:break-all; font-size:0.8rem;"></pre>
+                <div class="table-responsive">
+                    <table class="data-table">
+                        <thead><tr><th>Name</th><th>Role</th><th>State</th><th>Load</th><th>Free memory</th><th>Free disk</th><th>Shared files</th><th></th></tr></thead>
+                        <tbody id="machinesBody"><tr><td colspan="8" style="color:#8b949e;">Loading...</td></tr></tbody>
+                    </table>
+                </div>
+                <div style="display:flex; gap:12px; flex-wrap:wrap; align-items:center; margin-top:12px;">
+                    <button class="btn" id="machinesPush" onclick="pushFiles()" disabled>Send the shared files</button>
+                    <span id="machineFiles" style="font-size:0.8rem; color:#8b949e;"></span>
+                </div>
+            </div>
+
             <!-- Maintenance -->
             <div class="panel">
                 <div class="panel-header">
@@ -1786,6 +1817,7 @@
                 fetchRemoteAiStatus();
                 fetchApiKeys();
                 fetchNodes();
+                fetchMachines();
                 watchScan();
             }
             if (tabId === 'projects-tab') fetchProjects();
@@ -2750,6 +2782,142 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                 }
             } catch (err) {
                 alert("Save configuration error: " + err.message);
+            }
+        }
+
+        // ==================== Machines ====================
+        const machineChanges = new Map();  // id -> what sending the shared files would change there
+
+        function machinesMessage(text, failed, command) {
+            const msg = document.getElementById('machinesMsg'), box = document.getElementById('machineCommand');
+            msg.textContent = text;
+            msg.style.color = failed ? '#f85149' : '#c9d1d9';
+            box.textContent = command || '';
+            box.style.display = command ? '' : 'none';
+        }
+
+        async function machineRequest(path, method = 'GET', body) {
+            const res = await fetch(path, {
+                method, headers: { 'Content-Type': 'application/json' }, body: body && JSON.stringify(body)
+            });
+            const data = await res.json();
+            if (data.status !== 'success') throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { command: data.key_command });
+            return data;
+        }
+
+        async function fetchMachines() {
+            let data;
+            try {
+                data = await machineRequest('/machines');
+            } catch (err) {
+                return machinesMessage('Could not list the machines: ' + err.message, true);
+            }
+            machineChanges.clear();
+            document.getElementById('machinesPush').disabled = true;
+            document.getElementById('machineFiles').textContent =
+                ['/etc/hosts entries', ...data.files.map(f => f.path + (f.role === 'all' ? '' : ` (${f.role}s)`))].join(', ');
+            document.getElementById('machinesBody').innerHTML = data.machines.map(m => `
+                <tr id="machine-${m.id}" data-name="${escapeHtml(m.name)}">
+                    <td>${escapeHtml(m.name)}${m.this ? ' (this one)' : ''}<br><small style="color:#8b949e;">${escapeHtml(m.user)}@${escapeHtml(m.host)}${m.port === 22 ? '' : ':' + m.port}</small></td>
+                    <td>${m.role === 'server' ? 'Server' : 'Worker'}${m.needed ? '<br><small style="color:#8b949e;">others need it</small>' : ''}</td>
+                    <td data-f="state">Checking…</td><td data-f="load"></td><td data-f="memory"></td><td data-f="disk"></td><td data-f="files"></td>
+                    <td><button class="btn" onclick="removeMachine(${m.id})">Remove</button></td>
+                </tr>`).join('') || '<tr><td colspan="8" style="color:#8b949e;">No machines yet. Add this one too, so that the others get its name.</td></tr>';
+            if (!data.can_change) machinesMessage('To change this list, first create an admin on the server: python auth.py add you@example.com');
+            data.machines.forEach(checkMachine);
+        }
+
+        async function checkMachine(machine) {
+            let info = null, failure = null;
+            try {
+                info = (await machineRequest(`/machines/${machine.id}/status`)).machine;
+            } catch (err) {
+                failure = err;
+            }
+            const row = document.getElementById(`machine-${machine.id}`);
+            if (!row) return;
+            const cell = name => row.querySelector(`[data-f="${name}"]`);
+            const gb = mb => mb == null ? '' : `${(mb / 1024).toFixed(1)} GB`;
+            cell('state').textContent = info ? `🟢 Online (${info.architecture})` : `🔴 ${failure.message}`;
+            if (failure) {
+                if (failure.command) {
+                    const show = document.createElement('button');
+                    show.className = 'btn';
+                    show.textContent = 'Show how to let this server in';
+                    show.onclick = () => machinesMessage(`Run this on ${machine.name}, as ${machine.user}:`, false, failure.command);
+                    cell('state').append(document.createElement('br'), show);
+                }
+                return;
+            }
+            cell('load').textContent = `${info.load} of ${info.cpus}`;
+            cell('memory').textContent = gb(info.memory_free_mb);
+            cell('disk').textContent = info.disk_free_gb == null ? '' : `${info.disk_free_gb.toLocaleString()} GB`;
+            if (!info.changes) {
+                cell('files').textContent = info.files_error || 'Needs sudo without a password';
+            } else if (!info.changes.length) {
+                cell('files').textContent = 'Up to date';
+            } else {
+                machineChanges.set(machine.id, info.changes);
+                const show = document.createElement('button');
+                show.className = 'btn';
+                show.textContent = info.changes.length === 1 ? '1 change' : `${info.changes.length} changes`;
+                show.onclick = () => machinesMessage(`Sending the shared files would change this on ${machine.name}:`, false,
+                    info.changes.map(c => c.diff + (c.reload ? `then runs: ${c.reload}\n` : '')).join('\n'));
+                cell('files').replaceChildren(show);
+                document.getElementById('machinesPush').disabled = false;
+            }
+        }
+
+        async function addMachine(form) {
+            const button = form.querySelector('button');
+            button.disabled = true;
+            machinesMessage('Connecting…');
+            const machine = {
+                name: document.getElementById('machineName').value, address: document.getElementById('machineAddress').value,
+                role: document.getElementById('machineRole').value, needed: document.getElementById('machineNeeded').checked
+            };
+            try {
+                const found = await machineRequest('/machines', 'POST', machine);
+                if (!confirm(`The SSH key of ${machine.address} is\n${found.fingerprint}\n\nTo compare, run on that machine:\nssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub\n\nIs it the same?`)) {
+                    return machinesMessage('The machine was not added.');
+                }
+                const added = await machineRequest('/machines', 'POST', { ...machine, fingerprint: found.fingerprint });
+                form.reset();
+                await fetchMachines();
+                machinesMessage(added.key_command ? `${machine.name} was added. To let this server in, run this on ${machine.name} and then check again:`
+                    : `${machine.name} was added.`, false, added.key_command);
+            } catch (err) {
+                machinesMessage(err.message, true);
+            } finally {
+                button.disabled = false;
+            }
+        }
+
+        async function removeMachine(id) {
+            const name = document.getElementById(`machine-${id}`).dataset.name;
+            if (!confirm(`Remove ${name} from the list, and this server's SSH key from ${name}?`)) return;
+            try {
+                const done = await machineRequest(`/machines/${id}`, 'DELETE');
+                await fetchMachines();
+                machinesMessage(done.key_removed ? `${name} was removed.`
+                    : `${name} was removed from the list, but this server's key is still in ~/.ssh/authorized_keys there.`, !done.key_removed);
+            } catch (err) {
+                machinesMessage(err.message, true);
+            }
+        }
+
+        async function pushFiles() {
+            const names = [...machineChanges.keys()].map(id => document.getElementById(`machine-${id}`)?.dataset.name).filter(Boolean);
+            if (!confirm(`Change the shared files on ${names.join(', ')}? The versions before are kept beside them as *.before-dlh.`)) return;
+            document.getElementById('machinesPush').disabled = true;
+            machinesMessage('Sending…');
+            try {
+                const { machines } = await machineRequest('/machines/push', 'POST', {});
+                await fetchMachines();
+                machinesMessage(machines.map(m => `${m.name}: ${m.error || (m.changed.length ? 'changed ' + m.changed.join(', ') : 'nothing to change')}`).join('. '),
+                    machines.some(m => m.error));
+            } catch (err) {
+                machinesMessage(err.message, true);
             }
         }
 

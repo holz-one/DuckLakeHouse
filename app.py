@@ -67,6 +67,7 @@ from CertManager import CertManager, default_cert_config, init_cert_tables
 import auth
 import file_links
 import helpers
+import machines
 import model_downloads
 import nodes
 import ollama_api
@@ -431,11 +432,13 @@ ADMIN_ENDPOINTS = {
     "api_keys_collection", "api_key_item", "project_setup_endpoint",
     "nodes_collection", "node_item", "node_helper", "node_status", "node_tables", "node_copy",
     "node_warehouse", "node_warehouse_files", "node_warehouse_preview", "node_warehouse_link",
+    "machines_collection", "machine_item", "machine_status", "machines_push",
     *model_downloads.ENDPOINTS,
 }
 
 # These show another server's data with the key stored here, so even reading is for admins
 ADMIN_READ_ENDPOINTS = {"node_status", "node_tables", "node_warehouse", "node_warehouse_files", "node_warehouse_preview",
+                        "machines_collection", "machine_status",
                         *model_downloads.READ_ENDPOINTS}
 
 # GET requests that do work, which a read-only key may not start
@@ -654,6 +657,78 @@ def node_helper(node_id):
     node_store.set_helper(node_id, wanted)
     logger.info(f"Node {node_id} {'helps' if wanted else 'no longer helps'} with queries, set from {get_client_ip()}")
     return jsonify({"status": "success", "helper": wanted})
+
+# ------------------------------------------------------------------------------
+# Machines, reached over SSH
+# ------------------------------------------------------------------------------
+lab = machines.Machines(Path(CONFIG["storage"]["db_cache_dir"]))
+
+@app.errorhandler(machines.MachineError)
+def machine_error(error):
+    return jsonify({"status": "error", "error": str(error)}), error.status
+
+def _needs_enrolled_admin():
+    """SSH reaches other machines as root, so here being on the right network is not enough."""
+    if not login_required_for_admin():
+        raise machines.MachineError("Create an admin first, on the server: python auth.py add you@example.com", 403)
+
+@app.route("/machines", methods=["GET", "POST"])
+def machines_collection():
+    """
+    Lists the machines and shared files. POST {name, address, role, needed} answers with the fingerprint of
+    the machine's SSH key; sent again with that `fingerprint`, it adds the machine.
+    """
+    if request.method == "GET":
+        return jsonify({"status": "success", "machines": [{k: v for k, v in m.items() if k != "host_key"} for m in lab.list()],
+                        "files": lab.files(), "can_change": login_required_for_admin()})
+    _needs_enrolled_admin()
+    body = request.get_json(silent=True) or {}
+    seen = []
+
+    def confirm(found):
+        seen.append(found)
+        return found == body.get("fingerprint")
+
+    try:
+        m = lab.add(body.get("name"), body.get("address"), body.get("role"), body.get("needed") is True, confirm)
+    except machines.MachineError as e:
+        if seen and not body.get("fingerprint"):
+            return jsonify({"status": "success", "added": False, "fingerprint": seen[0]})
+        raise e
+    logger.info(f"Machine {m['name']} ({m['user']}@{m['host']}) added from {get_client_ip()}")
+    return jsonify({"status": "success", "added": True, "id": m["id"], "key_command": "" if m["this"] else lab.key_command(m["host"])}), 201
+
+@app.route("/machines/<int:machine_id>", methods=["DELETE"])
+def machine_item(machine_id):
+    """Forgets a machine, and takes this server's SSH key off it if it answers."""
+    _needs_enrolled_admin()
+    key_removed = lab.remove(machine_id)
+    logger.info(f"Machine {machine_id} removed from {get_client_ip()}")
+    return jsonify({"status": "success", "key_removed": key_removed})
+
+@app.route("/machines/<int:machine_id>/status", methods=["GET"])
+def machine_status(machine_id):
+    """How a machine is doing, and which shared files differ there."""
+    m = lab.get(machine_id)
+    try:
+        info = lab.status(m)
+    except machines.MachineError as e:
+        return jsonify({"status": "error", "error": str(e), "key_command": "" if m["this"] else lab.key_command(m["host"])}), e.status
+    try:
+        info["changes"] = [{"path": c["path"], "diff": c["diff"], "reload": c["reload"]} for c in lab.compare(m, lab.list())] if info["sudo"] else None
+    except machines.MachineError as e:
+        info["changes"], info["files_error"] = None, str(e)
+    return jsonify({"status": "success", "machine": info})
+
+@app.route("/machines/push", methods=["POST"])
+def machines_push():
+    """Sends the /etc/hosts entries and shared files to the machines. Which files are shared is only set in a terminal."""
+    _needs_enrolled_admin()
+    everyone = lab.list()
+    results = lab.each(everyone, lambda m: lab.send(m, lab.compare(m, everyone)))
+    logger.info(f"Shared files sent to {len(everyone)} machines from {get_client_ip()}")
+    return jsonify({"status": "success", "machines": [
+        {"name": m["name"], "error": str(r)} if isinstance(r, machines.MachineError) else {"name": m["name"], "changed": r} for m, r in results]})
 
 @app.route("/helper/query", methods=["POST"])
 def helper_query():

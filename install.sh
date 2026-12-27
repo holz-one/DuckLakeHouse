@@ -250,6 +250,7 @@ apt-get install -y -qq \
     git \
     jq \
     rsync \
+    openssh-client \
     ca-certificates
 
 log_success "System packages installed successfully."

@@ -6,6 +6,6 @@ Open `http://<server-ip>:5000/` (or `https://ducklake.lab.<your-domain>` when HT
 - **📦 Warehouse Tab:** Browse recursive `/srv/Warehouse` categories and raw files, filter by category/project/format, preview text/log files, convert to Parquet, download, or delete.
 - **📥 Import Tab:** Global data ingestion into DuckLake Parquet tables, JSON record streams, and raw `/srv/Warehouse` files.
 - **🤖 AI Tab:** Inspect AI backends and their models, view network authorization status, and chat interactively with streaming output.
-- **⚙️ Settings Tab:** Toggle **AI Chat Runtime**, **Allow Remote AI Access**, and **Adminer Web UI**, create application API keys, and configure DuckDB memory/threads, allowed CIDRs, AI defaults, and upload limits.
+- **⚙️ Settings Tab:** Toggle **AI Chat Runtime**, **Allow Remote AI Access**, and **Adminer Web UI**, create application API keys, manage linked servers and [machines](21-machines.md), and configure DuckDB memory/threads, allowed CIDRs, AI defaults, and upload limits.
 - **📜 Manifest Tab:** Service manifest (`/manifest`) and OpenAPI 3.0 specification (`/openapi.json`) for agent self-discovery.
 - **📊 Status Tab:** Live health status (`/status`), PostgreSQL metadata connection state, client IP authorization, and service status cards.

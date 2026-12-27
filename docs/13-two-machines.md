@@ -74,3 +74,12 @@ put the first machine's settings back and take it on the first. Keep the old lak
 
 Files come straight from the machine that has them. If you open the page over `https://`, the first machine
 needs `server.warehouse_url` with an `https://` address. Only administrators see linked servers.
+
+## Updating
+
+New versions can need new packages, so install them before the restart:
+
+```bash
+cd /srv/DuckLakeHouse && git pull && uv pip install --python .venv/bin/python -r requirements.txt \
+  && sudo systemctl restart aisrv aisrv-warehouse
+```
