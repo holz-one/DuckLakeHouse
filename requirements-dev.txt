@@ -1,4 +1,5 @@
 # Everything needed to run the tests: pip install -r requirements-dev.txt
 -r requirements.txt
+pillow>=10
 pytest>=8
 ruff>=0.6

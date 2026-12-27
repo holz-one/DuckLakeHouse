@@ -54,6 +54,7 @@ PG_REMOTE_HOST=""
 PG_REMOTE_PORT=5432
 DB_USER_SET=""
 MEMORY_LIMIT="1GB"
+THREADS=4
 START_AT_BOOT=false
 WITH_ADGUARD=false
 ADGUARD_DOMAIN=""
@@ -82,6 +83,7 @@ Options:
   --remote-postgres-port <p>  Its port (default: $PG_REMOTE_PORT)
   --db-user <name>            Postgres user, if it isn't the Linux user
   --memory <size>             Memory limit for queries (default: $MEMORY_LIMIT)
+  --threads <n>               Requests the server answers at the same time (default: $THREADS)
   --start-at-boot             Start the server at boot
   --with-adguard              Also install & configure AdGuard Home (optional DNS blocker/cache)
   --adguard-domain <dom>      Optional home lab domain for AdGuard DNS rewrites (implies --with-adguard)
@@ -131,6 +133,9 @@ while [[ $# -gt 0 ]]; do
         --memory)
             MEMORY_LIMIT="$2"
             shift 2 ;;
+        --threads)
+            THREADS="$2"
+            shift 2 ;;
         --start-at-boot)
             START_AT_BOOT=true
             shift ;;
@@ -162,7 +167,7 @@ while [[ $# -gt 0 ]]; do
 done
 DB_USER="${DB_USER_SET:-$DB_USER}"
 # These end up in settings files and SQL
-for value in "$DB_USER" "$DB_NAME" "$PG_REMOTE_HOST" "$PG_REMOTE_PORT" "$MEMORY_LIMIT"; do
+for value in "$DB_USER" "$DB_NAME" "$PG_REMOTE_HOST" "$PG_REMOTE_PORT" "$MEMORY_LIMIT" "$THREADS"; do
     if [[ ! "$value" =~ ^[A-Za-z0-9._:-]*$ ]]; then
         log_error "Not a valid value: $value"
         exit 1
@@ -197,6 +202,7 @@ if [ "$(id -u)" -ne 0 ]; then
         --pg-cidr "$PG_ALLOWED_CIDR" \
         --db-user "$DB_USER" \
         --memory "$MEMORY_LIMIT" \
+        --threads "$THREADS" \
         --remote-postgres-port "$PG_REMOTE_PORT" \
         $([ -n "$PG_REMOTE_HOST" ] && echo "--remote-postgres" "$PG_REMOTE_HOST") \
         $([ "$START_AT_BOOT" = true ] && echo "--start-at-boot") \
@@ -416,19 +422,17 @@ VENV_DIR="${SCRIPT_DIR}/.venv"
 log_info "Setting up Python virtual environment in ${C_BOLD}${VENV_DIR}${C_RESET}..."
 
 # Check if uv is available for blazing fast package installation on RISC-V
-USE_UV=false
-if command -v uv >/dev/null 2>&1; then
-    USE_UV=true
-elif [ -f "${APP_HOME}/.local/bin/uv" ]; then
-    export PATH="${APP_HOME}/.local/bin:${PATH}"
-    USE_UV=true
+# With its full path, because sudo doesn't look in the user's own folders
+UV="$(command -v uv || true)"
+if [ -z "$UV" ] && [ -x "${APP_HOME}/.local/bin/uv" ]; then
+    UV="${APP_HOME}/.local/bin/uv"
 fi
 
 # Create venv if missing
 if [ ! -d "$VENV_DIR" ]; then
-    if [ "$USE_UV" = true ]; then
+    if [ -n "$UV" ]; then
         log_info "Creating virtual environment using uv..."
-        sudo -u "${APP_USER}" uv venv "$VENV_DIR" --python python3
+        sudo -u "${APP_USER}" "$UV" venv "$VENV_DIR" --python python3
     else
         log_info "Creating virtual environment using python3-venv..."
         sudo -u "${APP_USER}" python3 -m venv "$VENV_DIR"
@@ -437,8 +441,8 @@ fi
 
 # Install dependencies (DuckDB >= 2.0.0; on riscv64 ensure swap is active if building from source)
 log_info "Installing Python dependencies (DuckDB>=2.0.0, Flask, Gunicorn, psycopg, pandas)..."
-if [ "$USE_UV" = true ]; then
-    sudo -u "${APP_USER}" uv pip install --python "${VENV_DIR}/bin/python" -r "${SCRIPT_DIR}/requirements.txt"
+if [ -n "$UV" ]; then
+    sudo -u "${APP_USER}" "$UV" pip install --python "${VENV_DIR}/bin/python" -r "${SCRIPT_DIR}/requirements.txt"
 else
     sudo -u "${APP_USER}" "${VENV_DIR}/bin/pip" install --upgrade pip -q
     sudo -u "${APP_USER}" "${VENV_DIR}/bin/pip" install -r "${SCRIPT_DIR}/requirements.txt" -q
@@ -458,8 +462,14 @@ for ext in ('ducklake', 'postgres', 'httpfs'):  # httpfs: only for helping other
         print(f'[WARN] Could not auto-install DuckDB extension {ext}: {e}')
 " || true
 
-# Check ONNX Runtime GenAI
-if sudo -u "${APP_USER}" "${VENV_DIR}/bin/python" -c "import onnxruntime_genai" 2>/dev/null; then
+# Check the AI runtime
+if [ "$ARCH" = "aarch64" ]; then
+    if [ -f /usr/lib/librkllmrt.so ]; then
+        log_success "The RKLLM library is present. Put .rkllm models in models/rkllm."
+    else
+        log_warn "/usr/lib/librkllmrt.so not found. AI on a Rockchip NPU needs it; see docs/11-ai-models.md."
+    fi
+elif sudo -u "${APP_USER}" "${VENV_DIR}/bin/python" -c "import onnxruntime_genai" 2>/dev/null; then
     log_success "onnxruntime-genai is present. Local AI inference enabled."
 else
     log_warn "onnxruntime-genai not detected in virtualenv."
@@ -611,7 +621,7 @@ User=${APP_USER}
 Group=${APP_GROUP}
 WorkingDirectory=${SCRIPT_DIR}
 Environment=PYTHONUNBUFFERED=1
-ExecStart=${VENV_DIR}/bin/gunicorn --workers 1 --threads 4 --worker-class gthread --bind ${SERVER_HOST}:${SERVER_PORT} --timeout 120 --keep-alive 5 --access-logfile - --error-logfile - app:app
+ExecStart=${VENV_DIR}/bin/gunicorn --workers 1 --threads ${THREADS} --worker-class gthread --bind ${SERVER_HOST}:${SERVER_PORT} --timeout 120 --keep-alive 5 --access-logfile - --error-logfile - app:app
 Restart=always
 RestartSec=3s
 LimitNOFILE=65536
@@ -638,7 +648,7 @@ EOF
     HEALTHY=false
     for i in {1..12}; do
         sleep 1
-        if curl -s "http://127.0.0.1:${SERVER_PORT}/status" | grep -q "online"; then
+        if curl -s "http://127.0.0.1:${SERVER_PORT}/status" | grep -qE "online|api_key_required"; then
             HEALTHY=true
             break
         fi
@@ -649,7 +659,11 @@ EOF
         DUCKDB_VER=$(echo "$STATUS_JSON" | jq -r '.duckdb_version // "unknown"')
         PG_CONN=$(echo "$STATUS_JSON" | jq -r '.postgres_connected // false')
         TABLE_CNT=$(echo "$STATUS_JSON" | jq -r '.storage.parquet_tables_count // 0')
-        log_success "Server is ONLINE! (DuckDB: v${DUCKDB_VER}, Postgres: ${PG_CONN}, Tables: ${TABLE_CNT})"
+        if echo "$STATUS_JSON" | grep -q "api_key_required"; then
+            log_success "Server is ONLINE! It only tells more with an API key (auth.require_api_key)."
+        else
+            log_success "Server is ONLINE! (DuckDB: v${DUCKDB_VER}, Postgres: ${PG_CONN}, Tables: ${TABLE_CNT})"
+        fi
     else
         log_warn "Health check timed out. Checking recent journal logs:"
         journalctl -u aisrv.service -n 15 --no-pager || true

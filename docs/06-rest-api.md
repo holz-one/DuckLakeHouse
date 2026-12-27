@@ -3,7 +3,8 @@
 For the requests of projects, see [Projects](05-projects.md). The server also describes itself at `/openapi.json` and `/manifest`.
 
 ## URL Prefix Convention
-- **`/v1/` is reserved strictly for OpenAI-compatible AI functions:** `GET /v1/models`, `POST /v1/chat/completions` and `POST /v1/embeddings`. `POST /api/embed` is the one address in Ollama's format.
+- **`/v1/` is reserved strictly for OpenAI-compatible AI functions:** `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions` and `POST /v1/embeddings`.
+- **`/api/` has the same in Ollama's format:** `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`, `/api/tags`, `/api/ps`, `/api/show` and `/api/version`. Apps written for Ollama can use this server as their Ollama address, if they can send an API key. `num_ctx`, `seed`, `context` and most `keep_alive` values are ignored, and `/api/pull` is refused.
 - **Analytical & storage endpoints reside at clean root paths:**
   - DuckLake: `/ducklake/query`, `/ducklake/catalog`, `/ducklake/tables/*`, `/ducklake/sync`, `/ducklake/scan`, `/ducklake/convert`
   - Warehouse: `/warehouse/files`, `/warehouse/files/*`

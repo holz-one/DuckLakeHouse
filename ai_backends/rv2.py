@@ -4,13 +4,13 @@ import contextlib
 import json
 import logging
 import os
-import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 
 from .base import ModelBackend
+from .worker import Busy, ModelWorker
 
 # Optional: only installed where ONNX models are used
 try:
@@ -74,66 +74,6 @@ def prompt_builder(model):
     except (OSError, ValueError):
         llama3 = False
     return build_llama3_prompt if llama3 else build_chatml_prompt
-
-
-class Busy(RuntimeError):
-    pass
-
-
-class ModelWorker:
-    """A model in a process of its own (see rv2_worker.py). It answers one request at a time."""
-
-    def __init__(self, kind, model_dir):
-        self._busy = threading.Lock()
-        self._process = subprocess.Popen(
-            [sys.executable, "-P", str(Path(__file__).with_name("rv2_worker.py")), kind, model_dir],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8")
-        try:
-            self._read()
-        except RuntimeError:
-            self.stop()
-            raise
-
-    @property
-    def running(self):
-        return self._process.poll() is None
-
-    def _read(self):
-        line = self._process.stdout.readline()
-        if not line:
-            raise RuntimeError("The model's process stopped. It was unloaded, or the server ran out of memory.")
-        message = json.loads(line)
-        if "error" in message:
-            raise RuntimeError(message["error"])
-        return message
-
-    def ask(self, request, wait):
-        """Yields the messages of the answer. The last one has "done". Raises Busy after waiting for `wait` seconds."""
-        if not self._busy.acquire(timeout=max(0, wait)):
-            raise Busy("The model is busy with another request. Try again later.")
-        finished = False
-        try:
-            try:
-                self._process.stdin.write(json.dumps(request) + "\n")
-                self._process.stdin.flush()
-            except (OSError, ValueError):
-                pass  # it has stopped, which _read reports
-            while not finished:
-                try:
-                    message = self._read()
-                except RuntimeError:
-                    finished = True
-                    raise
-                finished = "done" in message
-                yield message
-        finally:
-            if not finished:  # the client left: don't write the rest for nobody
-                self.stop()
-            self._busy.release()
-
-    def stop(self):
-        self._process.kill()
-        self._process.wait()
 
 
 class Rv2Backend(ModelBackend):
@@ -200,7 +140,8 @@ class Rv2Backend(ModelBackend):
                 logger.info(f"Loading ONNX model into memory: {model['id']} from {model['directory_path']}...")
                 try:
                     kind = "embedding" if embedding_settings(model) else "chat"
-                    self._loaded[model["id"]] = ModelWorker(kind, model["directory_path"])
+                    script = str(Path(__file__).with_name("rv2_worker.py"))
+                    self._loaded[model["id"]] = ModelWorker([sys.executable, "-P", script, kind, model["directory_path"]])
                 except Exception as e:
                     logger.error(f"Failed to load ONNX model {model['id']}: {e}")
                     raise RuntimeError(f"Model '{model['id']}' could not be loaded: {e}")

@@ -681,6 +681,24 @@
                 </div>
             </div>
 
+            <!-- Model downloads for the Rockchip NPU -->
+            <div class="panel" id="hubPanel" style="display:none;">
+                <div class="panel-header"><h2>⬇️ Download Models from Hugging Face</h2></div>
+                <p style="font-size:0.85rem; color:#8b949e; margin-bottom:12px;">Only <code>.rkllm</code> files built for the RK3588 run here. Administrators only.</p>
+                <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
+                    <input id="hubQuery" class="form-input" style="flex:1; min-width:200px;" placeholder="Search, or enter owner/name" aria-label="Search or repository">
+                    <button class="btn btn-primary" onclick="findHubModels()">Find</button>
+                </div>
+                <div id="hubMessage" role="status" style="font-size:0.85rem; min-height:1.4em;"></div>
+                <div id="hubResults"></div>
+                <div id="hubDownloads"></div>
+                <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:12px;">
+                    <input id="hubToken" type="password" class="form-input" style="flex:1; min-width:200px;" autocomplete="off" placeholder="Hugging Face token (hf_...)" aria-label="Hugging Face token">
+                    <button class="btn" onclick="saveHubToken()">Save Token</button>
+                </div>
+                <div id="hubTokenState" style="font-size:0.8rem; color:#8b949e; margin-top:4px;"></div>
+            </div>
+
             <!-- Chat Console -->
             <div class="panel">
                 <div class="panel-header">
@@ -2471,7 +2489,12 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
         }
 
         async function fetchAiModels() {
-            fetch('/services/ai').then(r => r.json()).then(d => renderAiBackends(d.backends)).catch(() => {});
+            fetch('/services/ai').then(r => r.json()).then(d => {
+                renderAiBackends(d.backends);
+                const npu = (d.backends || []).some(b => b.name === 'rkllm');
+                document.getElementById('hubPanel').style.display = npu ? '' : 'none';
+                if (npu) refreshHub();
+            }).catch(() => {});
             try {
                 const res = await fetch('/ai/models');
                 const data = await res.json();
@@ -2531,6 +2554,117 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                 alert("Model sync failed: " + err.message);
             }
         }
+
+        // ==================== Model Downloads (Rockchip NPU) ====================
+        let hubTimer;
+        const hubSize = bytes => (bytes / 1e9).toFixed(2) + ' GB';
+
+        function hubSay(text, isError) {
+            const el = document.getElementById('hubMessage');
+            el.textContent = text;
+            el.style.color = isError ? '#f85149' : '';
+        }
+
+        async function hubApi(path, method, body) {
+            const res = await fetch('/ai/hub' + path, {
+                method: method || 'GET',
+                headers: body ? { 'Content-Type': 'application/json' } : {},
+                body: body && JSON.stringify(body)
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+            return data;
+        }
+
+        async function hubTry(action) {
+            hubSay('');
+            try { await action(); } catch (err) { hubSay(err.message, true); }
+        }
+
+        function hubRow(text, note, label, action) {
+            const row = document.createElement('div');
+            row.style.cssText = 'display:flex; gap:8px; align-items:center; flex-wrap:wrap; padding:6px 0; border-top:1px solid var(--border-color); font-size:0.85rem;';
+            const name = document.createElement('span');
+            name.style.cssText = 'flex:1; min-width:0; overflow-wrap:anywhere;';
+            name.textContent = text;
+            const more = document.createElement('span');
+            more.style.color = '#8b949e';
+            more.textContent = note || '';
+            row.append(name, more);
+            if (label) {
+                const button = document.createElement('button');
+                button.className = 'btn';
+                button.textContent = label;
+                button.onclick = () => hubTry(action);
+                row.append(button);
+            }
+            return row;
+        }
+
+        async function refreshHub() {
+            clearTimeout(hubTimer);
+            const res = await fetch('/ai/hub').catch(() => null);
+            if (!res || !res.ok) return;  // not an administrator
+            const data = await res.json();
+            const active = d => ['downloading', 'verifying', 'cancelling'].includes(d.status);
+            document.getElementById('hubTokenState').textContent = (data.token ? `Saved token ends in ${data.token.slice(1)}. ` : 'No token saved. ')
+                + 'Needed only for private or gated models. Save an empty one to remove it.';
+            document.getElementById('hubDownloads').replaceChildren(...data.downloads.reverse().map(d => hubRow(
+                `${d.repo} / ${d.file}`,
+                d.error || (d.status === 'downloading' ? `${hubSize(d.done)} of ${hubSize(d.size)}` : d.status),
+                active(d) && d.status !== 'cancelling' ? 'Cancel' : '',
+                async () => { await hubApi('/downloads/' + d.id, 'DELETE'); await refreshHub(); })));
+            if (data.downloads.some(active)) {
+                hubTimer = setTimeout(() => refreshHub().then(() => {
+                    if (!document.getElementById('hubDownloads').textContent.includes('Cancel')) fetchAiModels();
+                }), 2000);
+            }
+        }
+
+        async function showHubFiles(repo) {
+            const files = await hubApi('/files?repo=' + encodeURIComponent(repo));
+            let encoder;
+            const rows = files.models.map(f => hubRow(f.name, hubSize(f.size) + (f.wrong_chip ? ' • for another chip' : ''), 'Download', async () => {
+                await hubApi('/downloads', 'POST', { repo, file: f.name, encoder: encoder ? encoder.value : null });
+                hubSay('Download started.');
+                await refreshHub();
+            }));
+            if (files.models.length && files.encoders.length) {
+                encoder = document.createElement('select');
+                encoder.className = 'form-input';
+                encoder.style.width = 'auto';
+                encoder.setAttribute('aria-label', 'Image encoder');
+                files.encoders.forEach(e => encoder.add(new Option(`${e.name} (${hubSize(e.size)})`, e.name)));
+                const row = hubRow('Image encoder, downloaded with the model. Larger ones see more detail but are slower.');
+                row.append(encoder);
+                rows.unshift(row);
+            }
+            document.getElementById('hubResults').replaceChildren(...(rows.length ? rows : [hubRow(`No .rkllm files in ${repo}.`)]));
+        }
+
+        function findHubModels() {
+            const query = document.getElementById('hubQuery').value.trim()
+                .replace(/^https:\/\/huggingface\.co\//, '').replace(/\/(tree|blob)\/.*$/, '').replace(/\/$/, '');
+            hubTry(async () => {
+                if (query.includes('/')) return showHubFiles(query);
+                const { models } = await hubApi('/search?q=' + encodeURIComponent(query));
+                document.getElementById('hubResults').replaceChildren(...(models.length
+                    ? models.map(m => hubRow(m.id, `${m.downloads} downloads`, 'Files', () => showHubFiles(m.id)))
+                    : [hubRow('Nothing found.')]));
+            });
+        }
+
+        function saveHubToken() {
+            const input = document.getElementById('hubToken');
+            hubTry(async () => {
+                const { message } = await hubApi('/token', 'PUT', { token: input.value });
+                input.value = '';
+                await refreshHub();
+                hubSay(message);
+            });
+        }
+
+        document.getElementById('hubQuery').addEventListener('keypress', e => { if (e.key === 'Enter') findHubModels(); });
 
         function selectModelForChat(modelId) {
             document.getElementById('modelSelect').value = modelId;
@@ -3981,7 +4115,7 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                     return;
                 }
 
-                replySpan.textContent = '';
+                let started = false;  // a model that thinks first keeps "Thinking..." until its answer
                 const reader = response.body.getReader();
                 const decoder = new TextDecoder();
 
@@ -3996,8 +4130,11 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                             if (dataStr === '[DONE]') break;
                             try {
                                 const parsed = JSON.parse(dataStr);
+                                if (parsed.error) replySpan.textContent = `Error: ${parsed.error.message}`;
                                 const content = parsed.choices[0].delta.content;
                                 if (content) {
+                                    if (!started) replySpan.textContent = '';
+                                    started = true;
                                     replySpan.textContent += content;
                                     chatBox.scrollTop = chatBox.scrollHeight;
                                 }

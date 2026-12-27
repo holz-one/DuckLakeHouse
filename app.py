@@ -11,8 +11,8 @@ Features:
       * Raw Bronze data files hosted in /srv/Warehouse (CSV, TSV, JSON, SQLite, Excel, etc.).
   - AI Inference (via aisrv.py module):
       * ONNX Runtime GenAI local LLM inference engine.
-      * OpenAI-compatible /v1/models, /v1/chat/completions (streaming & standard) and /v1/embeddings.
-      * Ollama-compatible /api/embed.
+      * OpenAI-compatible /v1/models, /v1/chat/completions, /v1/completions (streaming & standard) and /v1/embeddings.
+      * Ollama-compatible /api/chat, /api/generate, /api/embed, /api/tags and others (ollama_api.py).
   - Network Security:
       * AI inference endpoints gated strictly to 10.0.2.0/24 (br0 wired network).
       * DuckLake analytical services and console accessible to all clients.
@@ -29,6 +29,7 @@ import logging
 import os
 import platform
 import secrets
+import select
 import shutil
 import socket
 import struct
@@ -60,12 +61,15 @@ from DuckLake import (
     store_root,
     validate_storage_sources,
 )
+from ai_backends import BadRequest, QueueFull
 from aisrv import AIEngine
 from CertManager import CertManager, default_cert_config, init_cert_tables
 import auth
 import file_links
 import helpers
+import model_downloads
 import nodes
+import ollama_api
 import ownership
 import project_keys
 import project_setup
@@ -427,10 +431,12 @@ ADMIN_ENDPOINTS = {
     "api_keys_collection", "api_key_item", "project_setup_endpoint",
     "nodes_collection", "node_item", "node_helper", "node_status", "node_tables", "node_copy",
     "node_warehouse", "node_warehouse_files", "node_warehouse_preview", "node_warehouse_link",
+    *model_downloads.ENDPOINTS,
 }
 
 # These show another server's data with the key stored here, so even reading is for admins
-ADMIN_READ_ENDPOINTS = {"node_status", "node_tables", "node_warehouse", "node_warehouse_files", "node_warehouse_preview"}
+ADMIN_READ_ENDPOINTS = {"node_status", "node_tables", "node_warehouse", "node_warehouse_files", "node_warehouse_preview",
+                        *model_downloads.READ_ENDPOINTS}
 
 # GET requests that do work, which a read-only key may not start
 CHANGING_GET_ENDPOINTS = {"ducklake_sync"}
@@ -1493,41 +1499,61 @@ def _ai_off():
         return {"message": f"No AI backend is available. {reasons}".strip(), "type": "system_error"}
     return None
 
+def _ai_error(e):
+    """An exception of the AI engine as an OpenAI error, and its HTTP status."""
+    if isinstance(e, BadRequest):
+        return {"message": str(e), "type": "invalid_request_error", "code": e.code}, 400
+    if isinstance(e, ValueError):
+        return {"message": str(e), "type": "invalid_request_error", "code": "model_not_found"}, 404
+    if isinstance(e, QueueFull):
+        return {"message": str(e), "type": "rate_limit_error", "code": "rate_limit_exceeded"}, 429
+    return {"message": str(e), "type": "system_error"}, 503
+
+def _client_left():
+    """A function that tells whether the client of this request has closed the connection. Only gunicorn's can be checked."""
+    connection = request.environ.get("gunicorn.socket")
+
+    def left():
+        if connection is None:
+            return False
+        try:
+            return bool(select.select([connection], [], [], 0)[0]) and not connection.recv(1, socket.MSG_PEEK)
+        except (OSError, ValueError):
+            return True
+    return left
+
 @app.route("/v1/chat/completions", methods=["POST"])
 @require_ai_network
 def chat_completions():
     """OpenAI-compatible chat completions endpoint (supports SSE streaming)."""
+    return _complete(chat=True)
+
+@app.route("/v1/completions", methods=["POST"])
+@require_ai_network
+def text_completions():
+    """OpenAI-compatible completions: continues the text in `prompt`, without a chat format."""
+    return _complete(chat=False)
+
+def _complete(chat):
     off = _ai_off()
     if off:
         return jsonify({"error": off}), 503
 
-    body = request.get_json(silent=True) or {}
-    model_id = body.get("model")
-    messages = body.get("messages", [])
-    stream = body.get("stream", False)
-    max_tokens = body.get("max_tokens", CONFIG["ai"].get("default_max_tokens", 256))
-    temperature = body.get("temperature", CONFIG["ai"].get("default_temperature", 0.7))
-    client_ip = get_client_ip()
-
-    if not model_id:
-        return jsonify({"error": {"message": "Model ID is required", "type": "invalid_request_error"}}), 400
-
+    body = request.get_json(silent=True)
+    body = body if isinstance(body, dict) else {}
     try:
-        result = ai_engine.chat_completion(
-            model_id=model_id,
-            messages=messages,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            stream=bool(stream),
-            client_ip=client_ip,
-        )
-    except ValueError as e:
-        return jsonify({"error": {"message": str(e), "type": "invalid_request_error"}}), 404
-    except RuntimeError as e:
-        return jsonify({"error": {"message": str(e), "type": "system_error"}}), 503
+        if not isinstance(body.get("model"), str) or not body["model"]:
+            raise BadRequest("Model ID is required")
+        if not chat and (not isinstance(body.get("prompt"), str) or not body["prompt"]):
+            raise BadRequest("'prompt' must be a text")
+        result = ai_engine.chat_completion(body, get_client_ip(), None if chat else body["prompt"], _client_left())
+    except (RuntimeError, ValueError) as e:
+        error, status = _ai_error(e)
+        return jsonify({"error": error}), status
 
-    if stream:
-        return Response(stream_with_context(result), content_type="text/event-stream")
+    if body.get("stream"):
+        return Response(stream_with_context(result), content_type="text/event-stream",
+                        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
     return jsonify(result)
 
 def _embed(body):
@@ -1548,10 +1574,8 @@ def _embed(body):
         return refuse("'dimensions' must be a whole number above 0")
     try:
         return *ai_engine.embeddings(body["model"], texts, dimensions), None
-    except ValueError as e:
-        return refuse(str(e), code=404)
-    except RuntimeError as e:
-        return refuse(str(e), "system_error", 503)
+    except (RuntimeError, ValueError) as e:
+        return None, 0, _ai_error(e)
 
 @app.route("/v1/embeddings", methods=["POST"])
 @require_ai_network
@@ -1581,6 +1605,9 @@ def ollama_embed():
         return jsonify({"error": error[0]["message"]}), error[1]
     return jsonify({"model": body["model"], "embeddings": vectors, "prompt_eval_count": tokens,
                     "total_duration": time.perf_counter_ns() - started})
+
+ollama_api.add_routes(app, ai_engine, require_ai_network, _ai_off, _ai_error, get_client_ip, _client_left, lambda: CONFIG)
+model_downloads.add_routes(app, lambda: CONFIG, ai_engine.sync_models)
 
 # ------------------------------------------------------------------------------
 # 3. DuckLake Analytics Endpoints (Cluster-Wide Access)
@@ -2604,7 +2631,7 @@ def generate_service_manifest(client_ip: str) -> Dict[str, Any]:
         "- Dedicated project schemas isolate tables under silver.<project>.<table> and gold.<project>.<table>.\n"
         "- Metadata is partitioned in PostgreSQL schemas (`ducklake_silver`, `ducklake_gold`, `warehouse`, `ai`, `ca`).\n\n"
         "URL Prefix Convention:\n"
-        "- The '/v1/' prefix is strictly reserved for OpenAI-compatible AI endpoints (/v1/models, /v1/chat/completions, /v1/embeddings).\n"
+        "- The '/v1/' prefix is strictly reserved for OpenAI-compatible AI endpoints (/v1/models, /v1/chat/completions, /v1/completions, /v1/embeddings). '/api/' has the same in Ollama's format.\n"
         "- Analytical DuckLake, raw Warehouse, Projects, and Management endpoints reside at clean root paths (/ducklake/*, /warehouse/*, /projects/*, /config, /status, /manifest).\n\n"
         "RESTful HTTP Conventions:\n"
         "1. PUT is used to idempotently create or replace resources at a specific URI (tables or files).\n"

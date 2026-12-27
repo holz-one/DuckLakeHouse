@@ -182,7 +182,8 @@ def test_chat_that_is_too_long(chat):
 def test_chat_completion_streams(chat):
     r = chat(model="tiny", stream=True)
     assert r.mimetype == "text/event-stream"
-    assert r.text.count("data: {") == 5
+    assert r.text.count("data: {") == 7 and r.text.count('"content"') == 6  # who writes, five letters, how it ended
+    assert '"finish_reason": "stop"' in r.text
     assert r.text.endswith("data: [DONE]\n\n")
 
 
@@ -324,7 +325,7 @@ def test_backend_selection(monkeypatch, machine, ai, expected):
     assert backend_names({"ai": ai}) == expected
 
 
-@pytest.mark.parametrize("name", ["rkllm", "huggingface"])
+@pytest.mark.parametrize("name", ["huggingface"])
 def test_placeholders_say_so(load_app, tmp_path, name):  # noqa: F811
     app = load_app(ai={"enabled": True, "backends": [name]}, storage={"models_dir": str(tmp_path / "models")})
     client = app.app.test_client()
