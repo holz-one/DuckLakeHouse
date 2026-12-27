@@ -3,6 +3,7 @@
 import base64
 import ctypes
 import hashlib
+import importlib.util
 import io
 import json
 import platform
@@ -543,3 +544,86 @@ def test_downloads_are_for_administrators(srv, fake_hub):
                          ("POST", "/ai/hub/downloads"), ("DELETE", "/ai/hub/downloads/1")):
         assert srv.request(method, path, ip=OUTSIDE_IP).status_code == 403
         assert srv.request(method, path, headers={"Authorization": f"Bearer {key}"}).status_code == 403
+
+
+@pytest.fixture
+def npu_converter():
+    path = Path(__file__).parents[1] / "scripts" / "rkllm" / "convert_model.py"
+    spec = importlib.util.spec_from_file_location("convert_rkllm", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_converter_only_runs_on_x86_64(npu_converter, monkeypatch):
+    assert npu_converter.machine_problem("Linux", "x86_64", (3, 11)) is None
+    for system, machine in (("Linux", "aarch64"), ("Linux", "riscv64"), ("Darwin", "x86_64")):
+        assert "Linux x86_64" in npu_converter.machine_problem(system, machine, (3, 11))
+    assert "Python" in npu_converter.machine_problem("Linux", "x86_64", (3, 13))
+    monkeypatch.setattr("platform.machine", lambda: "aarch64")
+    monkeypatch.setattr("sys.argv", ["convert_model.py", "qwen2.5:7b"])
+    with pytest.raises(SystemExit, match="x86_64"):
+        npu_converter.main()
+
+
+def test_converter_refuses_embedding_models(npu_converter):
+    assert npu_converter.model_problem({"architectures": ["Qwen2ForCausalLM"]}) is None
+    assert "no support" in npu_converter.model_problem({"architectures": ["NomicBertModel"]})
+    assert "--force" in npu_converter.model_problem({})
+
+
+def test_converter_calibrates_in_the_models_chat_format(npu_converter):
+    class Tokenizer:
+        def apply_chat_template(self, messages, tokenize, add_generation_prompt=False):
+            return "".join(f"<{m['role']}>{m['content']}</>" for m in messages) + ("<assistant>" if add_generation_prompt else "")
+
+    first = npu_converter.calibration(Tokenizer())[0]
+    assert first == {"input": "<user>What is the capital of France?</><assistant>", "target": "The capital of France is Paris.</>"}
+
+
+def test_converter_checks_the_memory(npu_converter):
+    assert npu_converter.memory_problem(15.2, "bfloat16", 46) is None  # qwen2.5:7b
+    assert "--disk" in npu_converter.memory_problem(18.5, "bfloat16", 52)  # gemma2:9b: stopped in the last step with 51 GB
+    assert npu_converter.memory_problem(18.5, "bfloat16", 52, disk=True) is None
+    assert npu_converter.memory_problem(15.2, "float32", 30) is None
+    assert npu_converter.free_memory_gb() > 0
+
+
+def test_converter_checks_the_disk(npu_converter):
+    assert npu_converter.disk_problem(18.5, "bfloat16", 52) is None
+    assert "50 GB" in npu_converter.disk_problem(18.5, "bfloat16", 40)
+
+
+def test_converter_accepts_the_language_part_of_vision_models(npu_converter):
+    assert npu_converter.model_problem({"architectures": ["Qwen2_5_VLForConditionalGeneration"]}) is None
+    assert "no support" in npu_converter.model_problem({"architectures": ["MllamaForConditionalGeneration"]})
+
+
+@pytest.fixture
+def vision_converter(monkeypatch):
+    folder = Path(__file__).parents[1] / "scripts" / "rkllm"
+    monkeypatch.syspath_prepend(str(folder))
+    spec = importlib.util.spec_from_file_location("convert_vision", folder / "convert_vision.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_vision_converter_only_runs_on_x86_64(vision_converter, monkeypatch):
+    monkeypatch.setattr("platform.machine", lambda: "aarch64")
+    monkeypatch.setattr("sys.argv", ["convert_vision.py", "build", "a.onnx", "out"])
+    with pytest.raises(SystemExit, match="x86_64"):
+        vision_converter.main()
+
+
+def test_vision_converter_checks_the_image_size(vision_converter):
+    assert vision_converter.size_problem(448) is None and vision_converter.size_problem(672) is None
+    for size in (0, 500, 600, 2688):
+        assert "multiple of 112" in vision_converter.size_problem(size)
+
+
+def test_vision_converter_reads_window_by_window(vision_converter):
+    order = vision_converter.window_order(8)
+    assert order[:8] == [0, 1, 2, 3, 8, 9, 10, 11]
+    assert order[16:20] == [4, 5, 6, 7]  # the window to the right
+    assert sorted(order) == list(range(64))
