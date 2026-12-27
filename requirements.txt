@@ -8,6 +8,7 @@ pyyaml>=6.0
 python-dotenv>=1.0.0
 pytz
 requests
+pillow>=10; platform_machine == "aarch64"  # images for models on a Rockchip NPU
 
 # Note for onnxruntime-genai:
 # On x86_64 / aarch64, install via: pip install onnxruntime-genai

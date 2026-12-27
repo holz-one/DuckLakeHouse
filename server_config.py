@@ -109,6 +109,12 @@ def load_server_config(filepath: Optional[Path] = None) -> Dict[str, Any]:
             "default_max_tokens": 256,
             "default_temperature": 0.7,
             "repetition_penalty": 1.1,
+            # Only for rkllm so far:
+            "thinking": False,           # whether models that can switch it think, if the request doesn't say
+            "max_queue": 3,              # requests that wait or run before others get a 429. Keep it below the server's threads
+            "idle_unload_seconds": 900,  # frees the memory of a model nobody used for this long; 0 = never
+            "rkllm_library": "/usr/lib/librkllmrt.so",
+            "rknn_library": "/usr/lib/librknnrt.so",  # for images
         },
         "security": {
             "allow_remote_ai": False,

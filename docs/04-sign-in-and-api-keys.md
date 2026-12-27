@@ -30,7 +30,7 @@ Give each app its own key instead of relying on the network it connects from:
 3. When every app has a key (check **Last used**), turn on **Require a key or admin sign-in for all data access** (`auth.require_api_key`). This needs an enrolled admin, so you can't lock yourself out of the console.
 
 - Keys can read and write all data and use AI chat from allowed networks, unless you limit them. They can't change settings, certificates or other keys.
-- The same key works for AI: chat (`/v1/chat/completions`) and embeddings (`/v1/embeddings`, `/api/embed`). This is only while AI is on, which an administrator decides. When it is off, these requests get a 503 error. Read-only and Warehouse-only keys can't use AI.
+- The same key works for AI: chat, completions and embeddings, at the OpenAI addresses (`/v1/`) and at Ollama's (`/api/`). This is only while AI is on, which an administrator decides. When it is off, these requests get a 503 error. Read-only and Warehouse-only keys can't use AI.
 - **Limit a key to one or more projects** to keep an app away from the others. See [Keys for some projects](#keys-for-some-projects).
 - A **Read-only** key can view and download tables and files. It can't change data or run SQL, because some DuckDB functions change data even inside a `SELECT`.
 - A key can be limited to one network, such as `10.0.2.0/24`.

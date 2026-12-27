@@ -1,7 +1,41 @@
 """What every AI backend provides."""
 
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
+
+
+class BadRequest(ValueError):
+    """A request that can't be answered as it is. code: OpenAI's name for the problem, if it has one."""
+
+    def __init__(self, message: str, code: Optional[str] = None):
+        super().__init__(message)
+        self.code = code if isinstance(code, str) else None
+
+
+class QueueFull(RuntimeError):
+    """Too many requests are waiting already."""
+
+
+class Reply:
+    """
+    A generator with what to close after it. A generator that was never started doesn't run its own cleanup when it is
+    closed, and a client can leave that early.
+    """
+
+    def __init__(self, generator, source):
+        self._generator, self._source = generator, source
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._generator)
+
+    def close(self):
+        self._generator.close()
+        self._source.close()
+
+    __del__ = close
 
 
 class ModelBackend:
@@ -26,15 +60,25 @@ class ModelBackend:
         return []
 
     def chat(self, model: Dict[str, Any], messages: List[Dict[str, str]], options: Dict[str, Any],
-             usage: Dict[str, int]) -> Iterator[str]:
+             usage: Dict[str, Any]) -> Iterator[Union[str, Tuple[str, Any]]]:
         """
-        Loads the model, then returns an iterator over the reply text.
+        Loads the model, then returns an iterator over the reply: texts, or ("content", text), ("reasoning", text)
+        and ("tool", a tool call in OpenAI's format).
 
-        options: max_tokens, temperature, repetition_penalty, context_length.
-        usage: filled in with prompt_tokens and completion_tokens by the time the iterator ends.
-        Raises RuntimeError if the model cannot be loaded.
+        options: max_tokens, temperature, repetition_penalty, context_length, and in "request" the whole request in
+        OpenAI's format, for backends that can do more with it.
+        usage: filled in with prompt_tokens, completion_tokens and maybe finish_reason by the time the iterator ends.
+        Raises BadRequest for messages the model can't answer, RuntimeError if the model cannot be loaded.
         """
         raise NotImplementedError
+
+    def complete(self, model: Dict[str, Any], prompt: str, options: Dict[str, Any],
+                 usage: Dict[str, Any]) -> Iterator[Union[str, Tuple[str, Any]]]:
+        """Like chat, but continues a text as it is, without the model's chat format."""
+        raise BadRequest(f"{self.label} can only chat here, not continue a text")
+
+    def load(self, model: Dict[str, Any]):
+        """Loads a model ahead of its first request, where that is possible."""
 
     def embed(self, model: Dict[str, Any], texts: List[str], usage: Dict[str, int]) -> List[List[float]]:
         """

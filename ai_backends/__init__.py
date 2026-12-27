@@ -4,7 +4,7 @@ import logging
 import platform
 from typing import Any, Dict, List
 
-from .base import ModelBackend
+from .base import BadRequest, ModelBackend, QueueFull, Reply
 from .huggingface import HuggingFaceBackend
 from .ollama import OllamaBackend
 from .rkllm import RkllmBackend
@@ -39,4 +39,4 @@ def backend_names(config: Dict[str, Any]) -> List[str]:
     return [name for name in wanted if name in BACKENDS]
 
 
-__all__ = ["BACKENDS", "ModelBackend", "backend_names"]
+__all__ = ["BACKENDS", "BadRequest", "ModelBackend", "QueueFull", "Reply", "backend_names"]

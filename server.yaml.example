@@ -97,11 +97,17 @@ ai:
   default_max_tokens: 256
   default_temperature: 0.7
   repetition_penalty: 1.1
+  # Only for rkllm (Orange Pi 5 Plus) so far:
+  thinking: false           # Whether models that can switch it think, if the request doesn't say
+  max_queue: 3              # Requests that wait or run before others get a 429. Keep it below the server's threads (install.sh --threads)
+  idle_unload_seconds: 900  # Frees the memory of a model nobody used for this long; 0 = never
+  rkllm_library: "/usr/lib/librkllmrt.so"  # Version 1.3
+  rknn_library: "/usr/lib/librknnrt.so"    # For images
 
 # Network Security & Access Control
 security:
   allow_remote_ai: false    # Toggle in Settings tab to allow AI requests from outside ai_allowed_cidrs
-  # AI features (/v1/chat/completions, /v1/embeddings, /api/embed, /v1/models) are restricted to these CIDR networks when allow_remote_ai is false:
+  # AI features (/v1/* and /api/*) are restricted to these CIDR networks when allow_remote_ai is false:
   ai_allowed_cidrs:
     - "10.0.2.0/24"         # Dual Gigabit Ethernet Bridge (br0)
     - "127.0.0.1/32"        # Localhost IPv4
