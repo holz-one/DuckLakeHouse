@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installs the Warehouse file server as a service that starts and stops together with aisrv.
+# Installs the Warehouse file server as a service that starts and stops together with ducklakehouse.
 # Usage: sudo bash setup_warehouse_server.sh [--user NAME] [--no-start]
 set -euo pipefail
 
@@ -22,11 +22,22 @@ c = s.load_server_config()["server"]
 print("{}:{}".format(c["host"], c["warehouse_port"]))' 2>/dev/null | tail -n 1)"
 [ -n "$BIND" ] || { echo "Could not read the server settings." >&2; exit 1; }
 
-cat << EOF > /etc/systemd/system/aisrv-warehouse.service
+# Before 2026-12-30 this service was called aisrv-warehouse
+if [ -f /etc/systemd/system/aisrv-warehouse.service ]; then
+    systemctl disable --now aisrv-warehouse.service >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/aisrv-warehouse.service
+    echo "Removed the old aisrv-warehouse.service."
+fi
+# Keep local overrides, such as waiting for the NVMe to be mounted
+if [ -d /etc/systemd/system/aisrv-warehouse.service.d ] && [ ! -e /etc/systemd/system/ducklakehouse-warehouse.service.d ]; then
+    mv /etc/systemd/system/aisrv-warehouse.service.d /etc/systemd/system/ducklakehouse-warehouse.service.d
+fi
+
+cat << EOF > /etc/systemd/system/ducklakehouse-warehouse.service
 [Unit]
 Description=DuckLakeHouse Warehouse file server
-After=network.target aisrv.service
-PartOf=aisrv.service
+After=network.target ducklakehouse.service
+PartOf=ducklakehouse.service
 
 [Service]
 Type=simple
@@ -42,9 +53,9 @@ NoNewPrivileges=true
 LimitNOFILE=65536
 
 [Install]
-WantedBy=aisrv.service
+WantedBy=ducklakehouse.service
 EOF
 systemctl daemon-reload
-systemctl enable aisrv-warehouse.service >/dev/null 2>&1
-if [ "$START" = true ]; then systemctl restart aisrv-warehouse.service; fi
-echo "aisrv-warehouse.service installed on ${BIND}. It starts and stops with aisrv."
+systemctl enable ducklakehouse-warehouse.service >/dev/null 2>&1
+if [ "$START" = true ]; then systemctl restart ducklakehouse-warehouse.service; fi
+echo "ducklakehouse-warehouse.service installed on ${BIND}. It starts and stops with ducklakehouse."

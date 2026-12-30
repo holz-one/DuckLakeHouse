@@ -23,16 +23,16 @@ For lake queries it is the RV2's processor, not the network. The same search of 
 
 | Service | Port | Threads | For |
 |---|---|---|---|
-| `aisrv` | 5000 | 4 | The console, lake queries, uploads |
-| `aisrv-warehouse` | 5001 | 32 | Sending raw files, such as audio and video |
+| `ducklakehouse` | 5000 | 4 | The console, lake queries, uploads |
+| `ducklakehouse-warehouse` | 5001 | 32 | Sending raw files, such as audio and video |
 
 Each request holds a thread until it is finished, and a browser playing a video may hold one for as long as it plays. That is why large files have a server of their own. This was measured on a PC, with viewers reading a video at about 8 Mbit/s:
 
 | Viewers | Files sent by | A small lake query meanwhile |
 |---|---|---|
 | 0 | - | 4 ms |
-| 25 | `aisrv-warehouse` | 4 ms |
-| 6 | `aisrv` | No answer within 6 s |
+| 25 | `ducklakehouse-warehouse` | 4 ms |
+| 6 | `ducklakehouse` | No answer within 6 s |
 
 For 2-3 users the defaults are more than enough: leave the threads as they are. The file server uses about 100 MB of memory.
 
@@ -108,4 +108,4 @@ certificates:
     - {subdomain: "warehouse", type: "proxy", target: "127.0.0.1:5001", enabled: true, tls: true}
 ```
 
-Then restart `aisrv` and apply the proxy settings with **Local CA → Domains & Key Distribution**. From then on all links use that name. Video goes straight from the proxy to the file server, and never through the lake server.
+Then restart `ducklakehouse` and apply the proxy settings with **Local CA → Domains & Key Distribution**. From then on all links use that name. Video goes straight from the proxy to the file server, and never through the lake server.

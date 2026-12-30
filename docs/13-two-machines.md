@@ -28,14 +28,14 @@ PostgreSQL answers.
 **Never run `setup_postgres_server.sh` on the second machine.** It sets the address `10.0.2.1`, which the
 first one has.
 
-Until the lake has moved, its server stops with "belongs to the server ..." in `journalctl -u aisrv`. That
+Until the lake has moved, its server stops with "belongs to the server ..." in `journalctl -u ducklakehouse`. That
 is intended.
 
 ## Moving the lake
 
 1. Run this version on the first machine, so that it owns the lake (`ownership.py status`).
 2. Back up on the first machine: `pg_dump`, the app folder and the lake folders. Keep a copy outside the box.
-3. Stop the lake server on both: `sudo systemctl stop aisrv`
+3. Stop the lake server on both: `sudo systemctl stop ducklakehouse`
 4. First machine: give its Warehouse a database of its own, with the file list, certificates and AI records
    it has now. With the lake's database, the lake server's scans would remove its files from the list.
    Do this before the next step.
@@ -50,7 +50,7 @@ is intended.
 7. Copy the lake folders to the **same paths** on the second, for example
    `rsync -a /srv/DuckLakeSilver/ <user>@<second>:/srv/DuckLakeSilver/`, and the same for `DuckLakeGold`.
 8. Second machine: `.venv/bin/python ownership.py take`. It checks first that every lake file is there and complete.
-9. Start both: `sudo systemctl start aisrv`
+9. Start both: `sudo systemctl start ducklakehouse`
 
 To go back before anything has been written on the second machine, stop both servers, release the lake there,
 put the first machine's settings back and take it on the first. Keep the old lake folders until you are sure.

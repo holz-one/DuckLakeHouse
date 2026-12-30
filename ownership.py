@@ -179,7 +179,7 @@ def release(config: Dict[str, Any]) -> str:
     me = server_id(config, create=False)
     try:
         socket.create_connection(("127.0.0.1", int(config["server"]["port"])), timeout=2).close()
-        raise NotOwner("The lake server is still running here. Stop it first: sudo systemctl stop aisrv")
+        raise NotOwner("The lake server is still running here. Stop it first: sudo systemctl stop ducklakehouse")
     except OSError:
         pass
     with DuckLake.get_pg_connection(config) as conn:

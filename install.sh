@@ -89,7 +89,7 @@ Options:
   --adguard-domain <dom>      Optional home lab domain for AdGuard DNS rewrites (implies --with-adguard)
   --with-ca                   Also install & configure CA/TLS reverse proxy (Caddy + acme.sh)
   --ca-domain <dom>           Base lab domain for wildcard certs (implies --with-ca)
-  --no-service                Skip creating & starting systemd aisrv.service
+  --no-service                Skip creating & starting systemd ducklakehouse.service
   --help                      Display this help message
 EOF
 }
@@ -600,7 +600,20 @@ fi
 # Step 7: Setup Systemd Service (Gunicorn with gthread)
 # ==============================================================================
 if [ "$INSTALL_SERVICE" = true ]; then
-    SERVICE_FILE="/etc/systemd/system/aisrv.service"
+    SERVICE_FILE="/etc/systemd/system/ducklakehouse.service"
+
+    # Before 2026-12-30 this service was called aisrv; stop it first so the two don't fight over the port
+    if [ -f /etc/systemd/system/aisrv.service ]; then
+        log_info "Replacing the old aisrv.service with ducklakehouse.service..."
+        systemctl disable --now aisrv.service >/dev/null 2>&1 || true
+        rm -f /etc/systemd/system/aisrv.service
+        rmdir /etc/systemd/system/aisrv.service.wants 2>/dev/null || true
+    fi
+    # Keep local overrides, such as waiting for the NVMe to be mounted
+    if [ -d /etc/systemd/system/aisrv.service.d ] && [ ! -e /etc/systemd/system/ducklakehouse.service.d ]; then
+        mv /etc/systemd/system/aisrv.service.d /etc/systemd/system/ducklakehouse.service.d
+    fi
+
     log_info "Installing systemd service unit: ${C_BOLD}${SERVICE_FILE}${C_RESET}..."
 
     if [ -n "$PG_REMOTE_HOST" ]; then
@@ -634,12 +647,12 @@ EOF
 
     systemctl daemon-reload
     if [ "$START_AT_BOOT" = true ]; then
-        systemctl enable aisrv.service >/dev/null 2>&1
+        systemctl enable ducklakehouse.service >/dev/null 2>&1
     else
-        systemctl disable aisrv.service >/dev/null 2>&1 || true
+        systemctl disable ducklakehouse.service >/dev/null 2>&1 || true
     fi
-    systemctl restart aisrv.service
-    log_success "aisrv.service installed and started ($([ "$START_AT_BOOT" = true ] && echo "starts" || echo "does not start") at boot)."
+    systemctl restart ducklakehouse.service
+    log_success "ducklakehouse.service installed and started ($([ "$START_AT_BOOT" = true ] && echo "starts" || echo "does not start") at boot)."
 
     # ==============================================================================
     # Step 8: Service Health Check Verification
@@ -666,7 +679,7 @@ EOF
         fi
     else
         log_warn "Health check timed out. Checking recent journal logs:"
-        journalctl -u aisrv.service -n 15 --no-pager || true
+        journalctl -u ducklakehouse.service -n 15 --no-pager || true
     fi
 fi
 
@@ -720,11 +733,11 @@ echo -e "Gold Lake Directory     : ${C_BOLD}${DUCKLAKE_GOLD_DIR}${C_RESET}"
 echo -e "Bronze Raw Warehouse    : ${C_BOLD}${WAREHOUSE_DIR}${C_RESET}"
 echo ""
 echo -e "Service Management Commands:"
-echo -e "  sudo systemctl status aisrv"
-echo -e "  sudo systemctl start aisrv"
-echo -e "  sudo systemctl restart aisrv"
-echo -e "  sudo systemctl enable aisrv     # optional: enable auto-start on boot"
-echo -e "  journalctl -u aisrv -f"
+echo -e "  sudo systemctl status ducklakehouse"
+echo -e "  sudo systemctl start ducklakehouse"
+echo -e "  sudo systemctl restart ducklakehouse"
+echo -e "  sudo systemctl enable ducklakehouse     # optional: enable auto-start on boot"
+echo -e "  journalctl -u ducklakehouse -f"
 echo ""
 echo -e "Example analytical query:"
 echo -e "  curl -X POST http://${PRIMARY_IP}:${SERVER_PORT}/ducklake/query \\"
