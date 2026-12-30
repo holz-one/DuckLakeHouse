@@ -67,7 +67,7 @@ host    sameuser        +project_apps   10.0.2.0/24             scram-sha-256   
 
 | Client Source | Connection Type | Authentication Method | Usage & Purpose |
 | :--- | :--- | :--- | :--- |
-| **DuckLake Server (`aisrv`)** | `/var/run/postgresql` (Unix Socket) | **`peer`** | Zero-password local socket access for `orangepi` / `postgres` only |
+| **DuckLake Server (`ducklakehouse`)** | `/var/run/postgresql` (Unix Socket) | **`peer`** | Zero-password local socket access for `orangepi` / `postgres` only |
 | **Local TCP Loopback** | `127.0.0.1:5432` | **`scram-sha-256`** | Password-authenticated loopback access for local Adminer UI |
 | **Wired network** | `br0` (`10.0.2.0/24`) | **`scram-sha-256`** | Apps with an account of their own, each for one database. Disabled with `--local-only` |
 | **Wi-Fi and routed networks** | `wlan0` | **DISABLED** | `iptables` drops port 5432, and `pg_hba.conf` has no line for other addresses |

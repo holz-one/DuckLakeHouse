@@ -17,7 +17,7 @@ sudo ./install.sh
 3. **PostgreSQL Setup:** Configures PostgreSQL metadata user & database with passwordless peer socket authentication.
 4. **Python Virtualenv:** Creates `.venv`, installs dependencies from `requirements.txt` (`duckdb`, `flask`, `gunicorn`, `pandas`, `psycopg`, `pyyaml`).
 5. **Configuration Files:** Generates `server.yaml` and `.env` with a cryptographically secure random `SECRET_KEY`.
-6. **Systemd Service:** Installs and starts `/etc/systemd/system/aisrv.service` running memory-optimized Gunicorn (`--workers 1 --threads 4 --worker-class gthread`).
+6. **Systemd Service:** Installs and starts `/etc/systemd/system/ducklakehouse.service` running memory-optimized Gunicorn (`--workers 1 --threads 4 --worker-class gthread`), and `ducklakehouse-warehouse.service` for raw files. Until 2026-12-30 these were called `aisrv` and `aisrv-warehouse`; running `install.sh` again (or `sudo bash setup_warehouse_server.sh` for the file server alone) replaces the old services.
 7. **Health Verification:** Performs an automated health check on `http://127.0.0.1:5000/status`.
 
 ## Custom Installation Options

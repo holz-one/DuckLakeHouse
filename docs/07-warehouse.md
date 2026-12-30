@@ -35,13 +35,13 @@ storage:
 Restart the server after adding a store. Files are not moved between stores automatically.
 
 ## Warehouse File Server (Audio, Video and Other Raw Files)
-Raw files are sent by a service of their own, `aisrv-warehouse` on port 5001, so long downloads and streams never hold up lake queries. `install.sh` sets it up; on an existing server run:
+Raw files are sent by a service of their own, `ducklakehouse-warehouse` on port 5001, so long downloads and streams never hold up lake queries. `install.sh` sets it up; on an existing server run:
 
 ```bash
 sudo bash setup_warehouse_server.sh
 ```
 
-It starts and stops together with `aisrv`, and only reads. Upload and delete files through the lake server, or copy them to the drive and choose **Scan now**.
+It starts and stops together with `ducklakehouse`, and only reads. Upload and delete files through the lake server, or copy them to the drive and choose **Scan now**.
 
 ```bash
 # With a key. Parts of a file (Range) work, so players can seek
