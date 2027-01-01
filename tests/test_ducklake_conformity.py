@@ -315,13 +315,11 @@ def test_native_ducklake_medallion_lifecycle_and_reattach_without_data_path(tmp_
 def test_no_manual_ducklake_ddl_or_public_pollution_in_source():
     ducklake_src = (REPO_ROOT / "DuckLake.py").read_text(encoding="utf-8")
     cert_src = (REPO_ROOT / "CertManager.py").read_text(encoding="utf-8")
-    aisrv_src = (REPO_ROOT / "aisrv.py").read_text(encoding="utf-8")
 
     # Ensure no manual DDL creates ducklake_* tables
     assert not re.search(r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+ducklake_", ducklake_src, re.IGNORECASE)
     assert not re.search(r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+(cert_|enrolled_apps|local_ca_)", cert_src, re.IGNORECASE)
-    assert "ai_models" not in aisrv_src
-    assert "ai_chat_logs" not in aisrv_src
+    assert "CREATE SCHEMA IF NOT EXISTS ai" not in ducklake_src  # AI moved to the HomeLabAIsrv hub
 
 
 def test_flask_medallion_endpoints(tmp_path: Path, monkeypatch):

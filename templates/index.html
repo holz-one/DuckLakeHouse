@@ -653,13 +653,13 @@
             <!-- AI Service Status Banner -->
             <div id="aiServiceControlBanner" style="display:flex; justify-content:space-between; align-items:center; padding:12px 16px; border-radius:6px; margin-bottom:14px; background:#0d1117; border:1px solid var(--border-color);">
                 <div>
-                    <strong style="color:var(--text-heading); font-size:0.95rem;">🤖 AI Inference & Chat Runtime</strong>
+                    <strong style="color:var(--text-heading); font-size:0.95rem;">🤖 AI, through the HomeLabAIsrv hub</strong>
                     <div id="aiServiceStatusDesc" style="font-size:0.8rem; color:#8b949e; margin-top:2px;">
-                        Checking AI runtime status...
+                        Checking the hub...
                     </div>
                 </div>
                 <div style="display:flex; gap:10px; align-items:center;">
-                    <span id="aiMemoryPill" class="badge badge-purple" style="font-size:0.75rem;">Models in RAM: 0</span>
+                    <span id="aiMemoryPill" class="badge badge-purple" style="font-size:0.75rem;">Hub: checking</span>
                     <button class="btn" style="font-size:0.8rem;" onclick="switchTab('config-tab')">⚙️ Configure in Settings</button>
                 </div>
             </div>
@@ -669,34 +669,18 @@
                 <div class="panel-header">
                     <h2>🤖 AI Models</h2>
                     <div class="btn-group">
-                        <button class="btn" onclick="rescanAiModels()">🔄 Rescan Models on Disk</button>
+                        <button class="btn" onclick="fetchAiModels()">🔄 Refresh</button>
                     </div>
                 </div>
                 <p style="font-size: 0.85rem; color: #8b949e; margin-bottom: 12px;">
-                    Model files are kept in <code>{{ models_dir }}</code>. AI inference is restricted to allowed CIDRs unless <b>Allow Remote AI</b> is enabled in Settings.
+                    The HomeLabAIsrv hub runs the models, on the lab's nodes; this server passes <code>/v1/*</code> and
+                    <code>/api/*</code> requests on to it. Apps are better pointed at the hub itself, with keys of their own.
+                    AI requests here are restricted to allowed CIDRs unless <b>Allow Remote AI</b> is enabled in Settings.
                 </p>
                 <div id="aiBackends" style="font-size:0.85rem; margin-bottom:12px;"></div>
                 <div id="aiModelsContainer" class="model-grid">
                     <div style="color:#8b949e;">Loading registered models...</div>
                 </div>
-            </div>
-
-            <!-- Model downloads for the Rockchip NPU -->
-            <div class="panel" id="hubPanel" style="display:none;">
-                <div class="panel-header"><h2>⬇️ Download Models from Hugging Face</h2></div>
-                <p style="font-size:0.85rem; color:#8b949e; margin-bottom:12px;">Only <code>.rkllm</code> files built for the RK3588 run here. Administrators only.</p>
-                <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
-                    <input id="hubQuery" class="form-input" style="flex:1; min-width:200px;" placeholder="Search, or enter owner/name" aria-label="Search or repository">
-                    <button class="btn btn-primary" onclick="findHubModels()">Find</button>
-                </div>
-                <div id="hubMessage" role="status" style="font-size:0.85rem; min-height:1.4em;"></div>
-                <div id="hubResults"></div>
-                <div id="hubDownloads"></div>
-                <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:12px;">
-                    <input id="hubToken" type="password" class="form-input" style="flex:1; min-width:200px;" autocomplete="off" placeholder="Hugging Face token (hf_...)" aria-label="Hugging Face token">
-                    <button class="btn" onclick="saveHubToken()">Save Token</button>
-                </div>
-                <div id="hubTokenState" style="font-size:0.8rem; color:#8b949e; margin-top:4px;"></div>
             </div>
 
             <!-- Chat Console -->
@@ -712,13 +696,13 @@
                 </div>
 
                 <div id="aiDisabledNotice" style="display:none; padding:10px 14px; background:rgba(210,153,34,0.15); border:1px solid rgba(210,153,34,0.4); color:#e3b341; border-radius:6px; margin-bottom:12px; font-size:0.85rem;">
-                    ⚠️ AI Chat Inference is currently disabled to free memory for DuckDB analytical queries. Enable it in the <b>Settings</b> tab to reload models into RAM.
+                    ⚠️ AI requests to the hub are switched off on this server. Switch them on in the <b>Settings</b> tab.
                 </div>
 
                 <div class="chat-container">
                     <div id="chatBox" class="chat-box">
                         <div class="msg msg-assistant">
-                            Welcome to the DuckLakeHouse AI Console. Select a model and start chatting.
+                            Welcome to the DuckLakeHouse AI Console. Select a model and start chatting: the HomeLabAIsrv hub answers.
                             (Network access is governed by CIDR rules and the <b>Allow Remote AI</b> toggle in Settings).
                         </div>
                     </div>
@@ -743,8 +727,8 @@
                 <div class="toggle-grid">
                     <div class="toggle-card">
                         <div class="toggle-info">
-                            <h4>🤖 AI Chat Runtime</h4>
-                            <p>Enable AI chat, or unload local models to free RAM for DuckDB analytical queries.</p>
+                            <h4>🤖 AI through the hub</h4>
+                            <p>Pass <code>/v1/*</code> and <code>/api/*</code> requests on to the HomeLabAIsrv hub, or refuse them.</p>
                             <div id="settingsAiStatusText" class="toggle-status" style="color:#8b949e;">Checking...</div>
                         </div>
                         <label class="switch" title="Toggle AI Chat Inference">
@@ -1150,7 +1134,7 @@
                         <div id="statWarehouseCount" class="value">--</div>
                     </div>
                     <div class="status-card">
-                        <div class="label">Registered AI Models</div>
+                        <div class="label">AI Models on the Hub</div>
                         <div id="statModelCount" class="value">--</div>
                     </div>
                     <div class="status-card">
@@ -1162,7 +1146,7 @@
                         <div id="statAdminerStatus" class="value" style="font-size:1.05rem;">--</div>
                     </div>
                     <div class="status-card">
-                        <div class="label">AI Chat Inference</div>
+                        <div class="label">AI through the Hub</div>
                         <div id="statAiServiceStatus" class="value" style="font-size:1.05rem;">--</div>
                     </div>
                     <div class="status-card">
@@ -2489,12 +2473,7 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
         }
 
         async function fetchAiModels() {
-            fetch('/services/ai').then(r => r.json()).then(d => {
-                renderAiBackends(d.backends);
-                const npu = (d.backends || []).some(b => b.name === 'rkllm');
-                document.getElementById('hubPanel').style.display = npu ? '' : 'none';
-                if (npu) refreshHub();
-            }).catch(() => {});
+            fetch('/services/ai').then(r => r.json()).then(d => renderAiBackends(d.backends)).catch(() => {});
             try {
                 const res = await fetch('/ai/models');
                 const data = await res.json();
@@ -2521,12 +2500,12 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                                 <span class="badge ${m.status === 'ready' ? 'badge-green' : 'badge-amber'}">${m.status}</span>
                             </div>
                             <div style="font-size:0.8rem; color:#8b949e; word-break:break-all;">
-                                <b>Location:</b> <code>${escapeHtml(m.directory_path)}</code>
+                                <b>On:</b> <code>${escapeHtml(m.directory_path)}</code>
                             </div>
                             <div style="display:flex; gap:6px; flex-wrap:wrap;">
-                                <span class="project-stat-pill">⚙️ ${escapeHtml(m.model_type)}</span>
-                                <span class="project-stat-pill">🧠 Context: ${m.context_length}</span>
-                                <span class="project-stat-pill">💾 ${m.disk_size_mb} MB</span>
+                                <span class="project-stat-pill">⚙️ ${escapeHtml(String(m.model_type))}</span>
+                                <span class="project-stat-pill">🧠 Context: ${escapeHtml(String(m.context_length))}</span>
+                                <span class="project-stat-pill">💾 ${escapeHtml(String(m.disk_size_mb))} MB</span>
                             </div>
                             <div style="margin-top:auto; padding-top:6px;">
                                 <button class="btn btn-primary" style="font-size:0.8rem; padding:4px 10px; width:100%;" data-model="${escapeHtml(m.id)}" onclick="selectModelForChat(this.dataset.model)">💬 Test Model in Chat</button>
@@ -2535,136 +2514,14 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                         container.appendChild(card);
                     });
                 } else {
-                    container.innerHTML = '<div style="color:#8b949e;">No models found yet.</div>';
+                    const why = data.hub && data.hub.problem ? escapeHtml(data.hub.problem) : 'The hub lists no models for this server\'s key.';
+                    container.innerHTML = `<div style="color:#8b949e;">${why}</div>`;
                     select.innerHTML = '<option value="">No models available</option>';
                 }
             } catch (err) {
                 console.error("Failed to fetch models:", err);
             }
         }
-
-        async function rescanAiModels() {
-            try {
-                const res = await fetch('/ai/models/sync', { method: 'POST' });
-                const data = await res.json();
-                alert(`Rescanned models directory. Found ${data.count} model(s).`);
-                fetchAiModels();
-                fetchStatus();
-            } catch (err) {
-                alert("Model sync failed: " + err.message);
-            }
-        }
-
-        // ==================== Model Downloads (Rockchip NPU) ====================
-        let hubTimer;
-        const hubSize = bytes => (bytes / 1e9).toFixed(2) + ' GB';
-
-        function hubSay(text, isError) {
-            const el = document.getElementById('hubMessage');
-            el.textContent = text;
-            el.style.color = isError ? '#f85149' : '';
-        }
-
-        async function hubApi(path, method, body) {
-            const res = await fetch('/ai/hub' + path, {
-                method: method || 'GET',
-                headers: body ? { 'Content-Type': 'application/json' } : {},
-                body: body && JSON.stringify(body)
-            });
-            const data = await res.json().catch(() => ({}));
-            if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
-            return data;
-        }
-
-        async function hubTry(action) {
-            hubSay('');
-            try { await action(); } catch (err) { hubSay(err.message, true); }
-        }
-
-        function hubRow(text, note, label, action) {
-            const row = document.createElement('div');
-            row.style.cssText = 'display:flex; gap:8px; align-items:center; flex-wrap:wrap; padding:6px 0; border-top:1px solid var(--border-color); font-size:0.85rem;';
-            const name = document.createElement('span');
-            name.style.cssText = 'flex:1; min-width:0; overflow-wrap:anywhere;';
-            name.textContent = text;
-            const more = document.createElement('span');
-            more.style.color = '#8b949e';
-            more.textContent = note || '';
-            row.append(name, more);
-            if (label) {
-                const button = document.createElement('button');
-                button.className = 'btn';
-                button.textContent = label;
-                button.onclick = () => hubTry(action);
-                row.append(button);
-            }
-            return row;
-        }
-
-        async function refreshHub() {
-            clearTimeout(hubTimer);
-            const res = await fetch('/ai/hub').catch(() => null);
-            if (!res || !res.ok) return;  // not an administrator
-            const data = await res.json();
-            const active = d => ['downloading', 'verifying', 'cancelling'].includes(d.status);
-            document.getElementById('hubTokenState').textContent = (data.token ? `Saved token ends in ${data.token.slice(1)}. ` : 'No token saved. ')
-                + 'Needed only for private or gated models. Save an empty one to remove it.';
-            document.getElementById('hubDownloads').replaceChildren(...data.downloads.reverse().map(d => hubRow(
-                `${d.repo} / ${d.file}`,
-                d.error || (d.status === 'downloading' ? `${hubSize(d.done)} of ${hubSize(d.size)}` : d.status),
-                active(d) && d.status !== 'cancelling' ? 'Cancel' : '',
-                async () => { await hubApi('/downloads/' + d.id, 'DELETE'); await refreshHub(); })));
-            if (data.downloads.some(active)) {
-                hubTimer = setTimeout(() => refreshHub().then(() => {
-                    if (!document.getElementById('hubDownloads').textContent.includes('Cancel')) fetchAiModels();
-                }), 2000);
-            }
-        }
-
-        async function showHubFiles(repo) {
-            const files = await hubApi('/files?repo=' + encodeURIComponent(repo));
-            let encoder;
-            const rows = files.models.map(f => hubRow(f.name, hubSize(f.size) + (f.wrong_chip ? ' • for another chip' : ''), 'Download', async () => {
-                await hubApi('/downloads', 'POST', { repo, file: f.name, encoder: encoder ? encoder.value : null });
-                hubSay('Download started.');
-                await refreshHub();
-            }));
-            if (files.models.length && files.encoders.length) {
-                encoder = document.createElement('select');
-                encoder.className = 'form-input';
-                encoder.style.width = 'auto';
-                encoder.setAttribute('aria-label', 'Image encoder');
-                files.encoders.forEach(e => encoder.add(new Option(`${e.name} (${hubSize(e.size)})`, e.name)));
-                const row = hubRow('Image encoder, downloaded with the model. Larger ones see more detail but are slower.');
-                row.append(encoder);
-                rows.unshift(row);
-            }
-            document.getElementById('hubResults').replaceChildren(...(rows.length ? rows : [hubRow(`No .rkllm files in ${repo}.`)]));
-        }
-
-        function findHubModels() {
-            const query = document.getElementById('hubQuery').value.trim()
-                .replace(/^https:\/\/huggingface\.co\//, '').replace(/\/(tree|blob)\/.*$/, '').replace(/\/$/, '');
-            hubTry(async () => {
-                if (query.includes('/')) return showHubFiles(query);
-                const { models } = await hubApi('/search?q=' + encodeURIComponent(query));
-                document.getElementById('hubResults').replaceChildren(...(models.length
-                    ? models.map(m => hubRow(m.id, `${m.downloads} downloads`, 'Files', () => showHubFiles(m.id)))
-                    : [hubRow('Nothing found.')]));
-            });
-        }
-
-        function saveHubToken() {
-            const input = document.getElementById('hubToken');
-            hubTry(async () => {
-                const { message } = await hubApi('/token', 'PUT', { token: input.value });
-                input.value = '';
-                await refreshHub();
-                hubSay(message);
-            });
-        }
-
-        document.getElementById('hubQuery').addEventListener('keypress', e => { if (e.key === 'Enter') findHubModels(); });
 
         function selectModelForChat(modelId) {
             document.getElementById('modelSelect').value = modelId;
@@ -4249,32 +4106,32 @@ SELECT * FROM silver.${schemaName}.<table_name> LIMIT 10;`;
                 const res = await fetch('/services/ai');
                 const data = await res.json();
                 const isEnabled = data.is_active;
-                const loadedCount = data.loaded_models_count || 0;
-                
+                const ok = !!data.available;
+                const hub = data.hub || {};
+                const reach = ok ? `hub up, ${hub.nodes_up ?? '?'} of ${hub.nodes ?? '?'} nodes` : (data.problem || 'hub not reachable');
+
                 const statElem = document.getElementById('statAiServiceStatus');
                 if (statElem) {
-                    statElem.innerHTML = isEnabled 
-                        ? `<span style="color:#3fb950">Active</span> <span style="font-size:0.8rem; color:#8b949e">(${loadedCount} model${loadedCount === 1 ? '' : 's'} in RAM)</span>`
-                        : `<span style="color:#8b949e">Disabled</span> <span style="font-size:0.8rem; color:#3fb950">(RAM Freed)</span>`;
+                    statElem.innerHTML = !isEnabled ? `<span style="color:#8b949e">Off</span>`
+                        : ok ? `<span style="color:#3fb950">On</span> <span style="font-size:0.8rem; color:#8b949e">(${escapeHtml(reach)})</span>`
+                             : `<span style="color:#e3b341">On, but</span> <span style="font-size:0.8rem; color:#8b949e">${escapeHtml(reach)}</span>`;
                 }
                 const sw = document.getElementById('toggleAiSwitch');
                 if (sw) sw.checked = !!isEnabled;
                 const txt = document.getElementById('settingsAiStatusText');
                 if (txt) {
-                    txt.innerHTML = isEnabled
-                        ? `<span style="color:#3fb950">ON — Active (${loadedCount} model${loadedCount === 1 ? '' : 's'} in RAM)</span>`
-                        : `<span style="color:#8b949e">OFF — Disabled (RAM Freed)</span>`;
+                    txt.innerHTML = !isEnabled ? `<span style="color:#8b949e">OFF — AI requests are refused</span>`
+                        : `<span style="color:${ok ? '#3fb950' : '#e3b341'}">ON — ${escapeHtml(data.hub_url || 'no hub set')}: ${escapeHtml(reach)}</span>`;
                 }
                 const memPill = document.getElementById('aiMemoryPill');
                 if (memPill) {
-                    memPill.textContent = `Models in RAM: ${loadedCount}`;
-                    memPill.className = loadedCount > 0 ? 'badge badge-green' : 'badge badge-purple';
+                    memPill.textContent = ok ? 'Hub: up' : 'Hub: not reachable';
+                    memPill.className = ok ? 'badge badge-green' : 'badge badge-amber';
                 }
                 const statusDesc = document.getElementById('aiServiceStatusDesc');
                 if (statusDesc) {
-                    statusDesc.textContent = isEnabled
-                        ? (loadedCount > 0 ? `AI Runtime is active. ${loadedCount} model(s) cached in RAM.` : `AI Runtime is active. Ready to load models on demand.`)
-                        : `AI inference is disabled. All models unloaded from RAM (maximum memory allocated to DuckDB).`;
+                    statusDesc.textContent = !isEnabled ? 'AI requests are switched off on this server.'
+                        : ok ? `Requests go to ${data.hub_url} (${reach}).` : reach;
                 }
                 const notice = document.getElementById('aiDisabledNotice');
                 if (notice) notice.style.display = isEnabled ? 'none' : 'block';

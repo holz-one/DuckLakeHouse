@@ -26,7 +26,6 @@ storage:
   ducklake_silver_dir: "/srv/DuckLakeSilver"  # Parquet data lakes
   ducklake_gold_dir: "/srv/DuckLakeGold"
   warehouse_dir: "/srv/Warehouse"     # Raw data warehouse; see 07-warehouse.md for several drives
-  models_dir: "models"                # AI models, one folder per backend
   db_cache_dir: "/cluster/database"
   max_upload_size_mb: 250             # Max upload size in Megabytes
 
@@ -39,11 +38,8 @@ ducklake:
   sandbox: true                       # Limit SQL file access to lakes, warehouse and staging
 
 ai:
-  enabled: true
-  default_context_length: 2048
-  default_max_tokens: 256
-  default_temperature: 0.7
-  repetition_penalty: 1.1
+  enabled: true                       # Pass /v1/* and /api/* requests on to the HomeLabAIsrv hub
+  hub_url: "http://10.0.2.1:8800"     # The hub; its app key goes in .env as AI_HUB_KEY (see 11-ai-models.md)
 
 security:
   allow_remote_ai: false              # Toggle in Settings tab to allow AI requests from any network

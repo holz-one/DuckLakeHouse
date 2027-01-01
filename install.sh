@@ -462,24 +462,8 @@ for ext in ('ducklake', 'postgres', 'httpfs'):  # httpfs: only for helping other
         print(f'[WARN] Could not auto-install DuckDB extension {ext}: {e}')
 " || true
 
-# Check the AI runtime
-if [ "$ARCH" = "aarch64" ]; then
-    if [ -f /usr/lib/librkllmrt.so ]; then
-        log_success "The RKLLM library is present. Put .rkllm models in models/rkllm."
-    else
-        log_warn "/usr/lib/librkllmrt.so not found. AI on a Rockchip NPU needs it; see docs/11-ai-models.md."
-    fi
-elif sudo -u "${APP_USER}" "${VENV_DIR}/bin/python" -c "import onnxruntime_genai" 2>/dev/null; then
-    log_success "onnxruntime-genai is present. Local AI inference enabled."
-else
-    log_warn "onnxruntime-genai not detected in virtualenv."
-    log_info "DuckLake analytical query features are fully operational."
-    if [ "$ARCH" = "riscv64" ]; then
-        log_info "To enable AI on RISC-V, install pre-built onnxruntime-genai wheel for SpacemiT K1."
-    else
-        log_info "To enable AI on $ARCH, run: ${VENV_DIR}/bin/pip install onnxruntime-genai"
-    fi
-fi
+# AI: the HomeLabAIsrv hub runs the models now; this server only passes /v1/* and /api/* requests on to it
+log_info "For AI, set ai.hub_url in server.yaml and AI_HUB_KEY in .env (see docs/11-ai-models.md)."
 
 # ==============================================================================
 # Step 6: Configure server.yaml and .env
@@ -515,7 +499,6 @@ storage:
   ducklake_silver_dir: "/srv/DuckLakeSilver"
   ducklake_gold_dir: "/srv/DuckLakeGold"
   warehouse_dir: "/srv/Warehouse"
-  models_dir: "models"
   db_cache_dir: "/cluster/database"
   max_upload_size_mb: 250
 
@@ -528,10 +511,7 @@ ducklake:
 
 ai:
   enabled: true
-  default_context_length: 2048
-  default_max_tokens: 256
-  default_temperature: 0.7
-  repetition_penalty: 1.1
+  hub_url: ""   # the HomeLabAIsrv hub, e.g. http://10.0.2.1:8800; its app key goes in .env as AI_HUB_KEY
 
 security:
   allow_remote_ai: false

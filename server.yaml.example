@@ -69,8 +69,6 @@ storage:
       tier: "gold"
       default: false
       read_only: false
-  # AI models (relative to this folder, or a full path)
-  models_dir: "models"      # Has one folder per AI backend: rv2, rkllm, huggingface
   # DuckDB local database / cache directory
   db_cache_dir: "/cluster/database"
   # Maximum file upload size in Megabytes
@@ -88,21 +86,11 @@ ducklake:
   auto_create_views: true   # Expose raw warehouse files as SQL views alongside silver/gold catalogs
   sandbox: true             # Limit SQL file access to the lakes, warehouse mounts and upload staging dir
 
-# Local AI LLM Inference Settings (onnxruntime-genai)
+# AI: the HomeLabAIsrv hub runs the models (https://github.com/holz-one/HomeLabAIsrv). /v1/* and /api/* here pass
+# requests on to it, for apps that still point at this server. Its app key goes in .env: AI_HUB_KEY=hla_...
 ai:
   enabled: true
-  backends: auto            # auto = by machine: RV2 -> rv2, Orange Pi 5+ -> rkllm, x86_64 -> huggingface + ollama. Or a list
-  ollama_url: ""            # Ollama web service, e.g. "http://192.168.1.20:11434"; empty = this machine
-  default_context_length: 2048
-  default_max_tokens: 256
-  default_temperature: 0.7
-  repetition_penalty: 1.1
-  # Only for rkllm (Orange Pi 5 Plus) so far:
-  thinking: false           # Whether models that can switch it think, if the request doesn't say
-  max_queue: 3              # Requests that wait or run before others get a 429. Keep it below the server's threads (install.sh --threads)
-  idle_unload_seconds: 900  # Frees the memory of a model nobody used for this long; 0 = never
-  rkllm_library: "/usr/lib/librkllmrt.so"  # Version 1.3
-  rknn_library: "/usr/lib/librknnrt.so"    # For images
+  hub_url: ""               # The hub, e.g. "http://192.168.1.10:8800"
 
 # Network Security & Access Control
 security:
