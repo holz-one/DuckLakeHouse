@@ -1,4 +1,4 @@
-# Orange Pi RV2 (RISC-V) AI Environment Setup Guide with `uv`
+# Orange Pi RV2 (RISC-V) Setup Guide with `uv`
 
 This guide covers setting up an isolated Python environment on the Orange Pi RV2 running Ubuntu over SSH, configuring vendor-supplied `riscv64` ONNX Runtime wheels, resolving common RISC-V dependency pitfalls (such as NumPy 2.x ABI conflicts), and testing local INT4 LLM inference.
 
@@ -70,123 +70,7 @@ Note on File System Hardlinks: If you see a warning regarding hardlinks (*UV_LIN
 
 Also if your using a terminal like Kitty, you might want to add *export TERM=xterm* so pasting in vim doesn't act up and mess with formating
 
-## 3. Resolving RISC-V Binary Wheel Dependencies
-
-### A. The RISC-V PyPI Limitation
-
-Standard PyPI does not host pre-compiled *onnxruntime* or *onnxruntime-genai* binaries for *manylinux_2_39_riscv64*. Attempting to install directly from PyPI via *uv pip install onnxruntime* will fail or attempt a long C++ source build.
-
-### B. Installing Vendor RISC-V Wheels
-
-Use the pre-compiled *.whl* binaries provided with the RV2 SDK image or board repository.
-
-[Orange Pi RV2 Tools](https://drive.google.com/drive/folders/1QTmKSqsByvn0gi1MpbzK7FnjPt4H6dI5) has the extra python modules and select onnx models for local AI.  *ky-ort.riskv64.1.2.2.tar.gz* has what you need.
-
-```bash
-# Locate local wheel files on your system
-find / -iname '*.whl' 2>/dev/null
-
-# Install vendor wheels using uv
-uv pip install /path/to/onnxruntime_genai-0.4.0.dev0-cp312-cp312-linux_riscv64.whl
-uv pip install /path/to/ky_ort-*.whl
-
-```
-
-### C. Pinning NumPy to 1.x (<2)
-
-Pre-compiled C++ *onnxruntime* bindings for RISC-V were built against **NumPy 1.x C-API**. Installing NumPy 2.x will trigger runtime *ImportError* crashes. Force *numpy<2* to ensure stability:
-
-```bash
-uv pip install "numpy<2"
-```
-
-## 4. Verification & Testing
-
-### A. Testing Model Graph Loading (*scripts/rv2/check_model.py*)
-
-Create a script to verify that *onnxruntime* can parse a model's ONNX graph and input tensors.
-
-```python
-# check_model.py
-import os
-import onnxruntime as ort
-
-model_path = "/cluster/models/rv2/qwen2-int4-1.5b/model.onnx"
-
-print(f"Checking model path: {model_path}")
-if os.path.exists(model_path):
-    print("Model file found successfully!")
-    
-    providers = ["CPUExecutionProvider"]
-    if "KyExecutionProvider" in ort.get_available_providers():
-        providers.insert(0, "KyExecutionProvider")
-
-    print(f"Loading session with providers: {providers}")
-    session = ort.InferenceSession(model_path, providers=providers)
-    
-    print("Model loaded successfully into ONNX Runtime!")
-    print("Inputs:")
-    for input_node in session.get_inputs():
-        print(f"  - Name: {input_node.name}, Shape: {input_node.shape}, Type: {input_node.type}")
-else:
-    print(f"Model path not found: {model_path}")
-```
-
-Run the verification test:
-
-```bash
-uv run python scripts/rv2/check_model.py models/rv2/qwen2-int4-1.5b/model.onnx
-
-```
-
-### B. Running Text Generation Inference (*scripts/rv2/chat.py*)
-
-Create an interactive test script using *onnxruntime-genai* to run inference on quantized local models (such as *qwen2-int4-1.5b*):
-
-```python
-# chat.py
-import os
-import onnxruntime_genai as og
-
-model_path = "/cluster/models/rv2/qwen2-int4-1.5b"
-
-if not os.path.exists(model_path):
-    print(f"Model directory not found at {model_path}")
-    exit(1)
-
-print(f"Loading model from {model_path}...")
-model = og.Model(model_path)
-tokenizer = og.Tokenizer(model)
-print("Model loaded successfully!")
-
-# Format chat prompt
-prompt = "<|im_start|>user\nHello! Introduce yourself briefly.<|im_end|>\n<|im_start|>assistant\n"
-tokens = tokenizer.encode(prompt)
-
-params = og.GeneratorParams(model)
-params.set_search_options(max_length=256, temperature=0.7)
-params.input_ids = tokens
-
-generator = og.Generator(model, params)
-
-print("\n--- Generating response ---")
-while not generator.is_done():
-    generator.compute_logits()
-    generator.generate_next_token()
-    new_token = generator.get_next_tokens()[0]
-    print(tokenizer.decode(new_token), end="", flush=True)
-print("\n---------------------------")
-
-```
-
-Run the chat generator:
-
-```bash
-uv run python scripts/rv2/chat.py qwen2-int4-1.5b
-
-```
-
-### C. Add more modules to RISC-V system
+## 3. Python modules for DuckLakeHouse
 
 **Install Flask:**
 
@@ -207,40 +91,13 @@ python3 -c "import duckdb; print(duckdb.__version__); c=duckdb.connect(':memory:
 
 *duckdb-cli* is not avalable on RISC-V yet.
 
+## 4. AI models
 
+The RV2's AI models (ONNX Runtime GenAI, its RISC-V wheels, NumPy 1.x and converting models) are set up with
+[HomeLabAIsrv](https://github.com/holz-one/HomeLabAIsrv): see its `docs/installation.md`. DuckLakeHouse passes AI
+requests on to its hub ([AI models](11-ai-models.md)).
 
-### 5. Troubleshooting Reference
-
-| Symptom / Error | Cause | Fix |
-| :--- | :--- | :--- |
-| `No solution found when resolving dependencies` for `onnxruntime` | PyPI lacks `riscv64` pre-compiled wheels. | Do not use PyPI `onnxruntime`. Install local board-specific `.whl` files. |
-| `ImportError: A module that was compiled using NumPy 1.x cannot be run in NumPy 2.x` | `onnxruntime` C++ bindings require NumPy 1.x ABI. | Run `uv pip install "numpy<2"`. |
-| `Could NOT find Python3 (missing: Development.Module)` when building ONNX | Missing system Python development headers. | Run `sudo apt install python3-dev build-essential cmake`. |
-
-### 6. Hugging Face and More ONNX models
-
-To convert a model yourself, use a Linux x86_64 PC: see [Converting models for the RV2](11-ai-models.md#converting-models-for-the-rv2). The converter doesn't run on the RV2.
-
-If you want more onnx models and don't want to convert them, check out [huggingface onnx-community](https://huggingface.co/onnx-community), create an account and generate a token too.
-
-```bash
-uv pip install huggingface_hub
-```
-
-Download models using:
-
-```bash
-# Download a model repository directly into a local folder
-hf download onnx-community/Qwen2.5-0.5B-Instruct-ONNX --local-dir /cluster/onnx-community/Qwen2.5-0.5B-Instruct-ONNX
-```
-
-Somw models will require a login, so you'll need a token you generated on your hugging face setting page
-
-```bash
-huggingface-cli login
-```
-
-### 6. Increasing memory and making headless
+## 5. Increasing memory and making headless
 
 OpenSSH isn't installed by default, so it will need to be installed to manage it remotly
 

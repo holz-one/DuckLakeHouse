@@ -2,13 +2,13 @@
 
 ![DuckLakeHouse](static/ducklake_hero.jpg)
 
-A data server for small Linux machines: an analytical lakehouse, a store for raw files, and a local AI chat service. It
-is developed and tested on an Orange Pi RV2 (8-core `riscv64`, 4 GB RAM).
+A data server for small Linux machines: an analytical lakehouse and a store for raw files. AI runs on the [HomeLabAIsrv](https://github.com/holz-one/HomeLabAIsrv) hub.
+It is developed and tested on an Orange Pi RV2 (8-core `riscv64`, 4 GB RAM).
 
 - **Lakehouse:** SQL with DuckDB over Parquet tables (DuckLake), with the catalog in PostgreSQL 16.
 - **Warehouse:** raw files of any size on one or more drives, with uploads that resume, a viewer and an Android app.
 - **Projects:** each app gets its own tables and folder.
-- **Local AI:** OpenAI-compatible chat with ONNX models or Ollama.
+- **AI:** OpenAI- and Ollama-compatible addresses, passed on to the HomeLabAIsrv hub.
 - **Access:** a web console, a REST API and a Python client, with API keys and admin sign-in.
 
 ## Quick start
@@ -57,7 +57,7 @@ print(lake.query("SELECT * FROM readings").rows)
 | [08 Uploads](docs/08-uploads.md) | Large files from Linux and Android |
 | [09 Viewer](docs/09-viewer.md) | Mail, documents, pictures and video in the browser |
 | [10 Android app](docs/10-android-app.md) | Building and offering the upload app |
-| [11 AI models](docs/11-ai-models.md) | Backends, downloads and the model list |
+| [11 AI models](docs/11-ai-models.md) | Passing AI requests on to the HomeLabAIsrv hub |
 | **Several machines** | |
 | [12 Linked servers](docs/12-linked-servers.md) | Copying tables between servers, and helper nodes |
 | [13 Two machines](docs/13-two-machines.md) | PostgreSQL elsewhere, or moving the lake |
@@ -66,7 +66,7 @@ print(lake.query("SELECT * FROM readings").rows)
 | [15 PostgreSQL](docs/15-postgresql.md) | Setup, `pgvector`, Adminer, `pg_import.py` |
 | [16 Network](docs/16-network.md) | Bridge, firewall and AdGuard Home |
 | [17 HTTPS certificates](docs/17-https-certificates.md) | Caddy, Let's Encrypt and the local CA |
-| [18 Orange Pi RV2](docs/18-orange-pi-rv2.md) | Ubuntu, RISC-V packages and testing models |
+| [18 Orange Pi RV2](docs/18-orange-pi-rv2.md) | Ubuntu and RISC-V packages |
 | **Reference** | |
 | [19 Web console](docs/19-web-console.md) | What each tab does |
 | [20 Testing](docs/20-testing.md) | Running the linter and tests |

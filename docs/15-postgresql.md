@@ -46,7 +46,7 @@ PostgreSQL supports three modes via `setup_postgres_server.sh` (`--trusted-netwo
 All application tables are isolated from DuckLake's native schemas:
 * `ducklake_silver` / `ducklake_gold`: Managed exclusively by DuckDB's `ducklake` extension (`ducklake_metadata`, `ducklake_snapshot`, `ducklake_schema`, `ducklake_table`, `ducklake_column`, `ducklake_data_file`, `ducklake_delete_file`, `ducklake_inlined_data_*`).
 * `warehouse`: Bronze raw inventory, storage mounts, projects, and query telemetry.
-* `ai`: AI model registry and chat logs.
+* `ai`: no longer used. It held the AI model registry and chat logs before AI moved to the HomeLabAIsrv hub; an existing one is kept until you drop it.
 * `ca`: Certificate distribution tokens, and Local Internal CA records.
 
 Client authentication in `/etc/postgresql/16/main/pg_hba.conf`:

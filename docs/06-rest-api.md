@@ -4,7 +4,8 @@ For the requests of projects, see [Projects](05-projects.md). The server also de
 
 ## URL Prefix Convention
 - **`/v1/` is reserved strictly for OpenAI-compatible AI functions:** `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions` and `POST /v1/embeddings`.
-- **`/api/` has the same in Ollama's format:** `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`, `/api/tags`, `/api/ps`, `/api/show` and `/api/version`. Apps written for Ollama can use this server as their Ollama address, if they can send an API key. `num_ctx`, `seed`, `context` and most `keep_alive` values are ignored, and `/api/pull` is refused.
+- **`/api/` has the same in Ollama's format:** `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`, `/api/show`, `/api/pull`, `/api/tags`, `/api/ps` and `/api/version`.
+- Both pass each request on to the HomeLabAIsrv hub, which answers it; see [AI models](11-ai-models.md). Apps are better pointed at the hub itself.
 - **Analytical & storage endpoints reside at clean root paths:**
   - DuckLake: `/ducklake/query`, `/ducklake/catalog`, `/ducklake/tables/*`, `/ducklake/sync`, `/ducklake/scan`, `/ducklake/convert`
   - Warehouse: `/warehouse/files`, `/warehouse/files/*`
@@ -125,42 +126,42 @@ curl http://10.0.2.1:5000/ducklake/scan
 ```
 These are also under **Settings > Maintenance**, with the tasks that join small files and delete old versions.
 
-### Local AI Chat Completions (`POST /v1/chat/completions`)
-OpenAI-compatible chat, limited to `security.ai_allowed_cidrs` unless remote AI is allowed:
+### AI Chat Completions (`POST /v1/chat/completions`)
+OpenAI-compatible chat, limited to `security.ai_allowed_cidrs` unless remote AI is allowed, and answered by the HomeLabAIsrv hub:
 ```bash
 curl -X POST http://10.0.2.1:5000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "OrangePI/qwen2-int4-0.5b",
+    "model": "local/qwen2.5:0.5b",
     "messages": [{"role": "user", "content": "Explain DuckLake architecture."}],
     "temperature": 0.7
   }'
 ```
 
 ### Embeddings (`POST /v1/embeddings`, `POST /api/embed`)
-Turns texts into vectors for search, with the same access rules as chat. The texts are not logged. `/v1/embeddings` answers like OpenAI and `/api/embed` like Ollama:
+Turns texts into vectors for search, with the same access rules as chat. `/v1/embeddings` answers like OpenAI and `/api/embed` like Ollama:
 ```bash
 curl -X POST http://10.0.2.1:5000/v1/embeddings \
   -H "Content-Type: application/json" \
-  -d '{"model": "embeddinggemma-2", "input": ["task: search result | query: How do I bridge network ports?"]}'
+  -d '{"model": "local/nomic-embed-text", "input": ["How do I bridge network ports?"]}'
 ```
-`input` is a text or a list of texts, and `dimensions` shortens the vectors. See [AI models](11-ai-models.md#embedding-models) for the models and limits.
+`input` is a text or a list of texts. `GET /v1/models` lists the models the hub offers.
 
-### AI Chat Runtime Toggle (`POST /services/ai`)
-Toggle the AI inference service on or off. When disabled, all loaded local models are immediately unloaded from RAM (`gc.collect()`), freeing 800 MB to 2.4 GB of RAM on the 4 GB RISC-V SBC for analytical DuckDB workloads:
+### AI Toggle (`POST /services/ai`)
+Switch passing AI requests on to the hub on or off. `GET` also says whether the hub answers, and whether its key is set:
 ```bash
-# Check status and loaded models:
-curl http://192.168.18.15:5000/services/ai
+# Check status:
+curl http://10.0.2.1:5000/services/ai
 
-# Stop AI / Unload all models from RAM:
-curl -X POST http://192.168.18.15:5000/services/ai -H "Content-Type: application/json" -d '{"action": "stop"}'
+# Refuse AI requests:
+curl -X POST http://10.0.2.1:5000/services/ai -H "Content-Type: application/json" -d '{"action": "stop"}'
 
-# Toggle AI state:
-curl -X POST http://192.168.18.15:5000/services/ai -H "Content-Type: application/json" -d '{"action": "toggle"}'
+# Toggle:
+curl -X POST http://10.0.2.1:5000/services/ai -H "Content-Type: application/json" -d '{"action": "toggle"}'
 ```
 
 ### Remote AI Access Toggle (`POST /services/remote-ai`)
-Toggle whether AI inference endpoints (`/v1/chat/completions`, `/v1/embeddings`, `/api/embed`, `/v1/models`) allow clients outside `ai_allowed_cidrs` (also accessible as a switch in the Web Console **Settings** tab):
+Toggle whether the AI endpoints (`/v1/*` and `/api/*`) allow clients outside `ai_allowed_cidrs` (also accessible as a switch in the Web Console **Settings** tab):
 ```bash
 # Check status:
 curl http://192.168.18.15:5000/services/remote-ai

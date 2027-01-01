@@ -614,7 +614,7 @@ def parse_warehouse_rel_path(rel_path: Path, root: Optional[Path] = None) -> Tup
 
 def init_postgres_metadata(config: Optional[Dict[str, Any]] = None):
     """
-    Initializes isolated PostgreSQL schemas (`warehouse`, `ai`, `ca`, and DuckLake
+    Initializes isolated PostgreSQL schemas (`warehouse`, `ca`, and DuckLake
     META_SCHEMA namespaces such as `ducklake_silver` / `ducklake_gold`).
     Never creates manual `ducklake_*` system tables; those are created natively by DuckDB.
     """
@@ -628,7 +628,6 @@ def init_postgres_metadata(config: Optional[Dict[str, Any]] = None):
                 with conn.cursor() as cur:
                     # 1. Isolated operational & metadata schemas
                     cur.execute("CREATE SCHEMA IF NOT EXISTS warehouse;")
-                    cur.execute("CREATE SCHEMA IF NOT EXISTS ai;")
                     cur.execute("CREATE SCHEMA IF NOT EXISTS ca;")
                     for dl in dl_sources:
                         cur.execute(f"CREATE SCHEMA IF NOT EXISTS {_quote_ident(dl['meta_schema'])};")
@@ -702,30 +701,8 @@ def init_postgres_metadata(config: Optional[Dict[str, Any]] = None):
                         );
                     """)
 
-                    # 6. AI Registry & Chat Logs (isolated in `ai` schema)
-                    cur.execute("""
-                        CREATE TABLE IF NOT EXISTS ai.models (
-                            id VARCHAR(255) PRIMARY KEY,
-                            owned_by VARCHAR(128),
-                            directory_path TEXT NOT NULL,
-                            variant_name VARCHAR(128),
-                            model_type VARCHAR(64),
-                            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-                            updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-                        );
-                    """)
-                    cur.execute("""
-                        CREATE TABLE IF NOT EXISTS ai.chat_logs (
-                            id BIGSERIAL PRIMARY KEY,
-                            model_id VARCHAR(255),
-                            role VARCHAR(32),
-                            content TEXT,
-                            client_ip VARCHAR(64),
-                            prompt_tokens INTEGER DEFAULT 0,
-                            completion_tokens INTEGER DEFAULT 0,
-                            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-                        );
-                    """)
+                    # 6. (The AI registry and chat logs moved to the HomeLabAIsrv hub. An `ai` schema left from
+                    #    before is kept as it is, and not used.)
 
                     # 7. Sync configured Bronze & DuckLake sources into warehouse.sources
                     for wh in wh_sources:
@@ -751,7 +728,7 @@ def init_postgres_metadata(config: Optional[Dict[str, Any]] = None):
                         """, (dl["id"], dl["tier"], dl["data_path"], dl["meta_schema"], dl["read_only"]))
 
                     conn.commit()
-                    logger.info("PostgreSQL isolated schemas (warehouse, ai, ca, ducklake_*) verified successfully.")
+                    logger.info("PostgreSQL isolated schemas (warehouse, ca, ducklake_*) verified successfully.")
         except Exception as e:
             logger.error(f"Failed to initialize PostgreSQL schemas: {e}")
 

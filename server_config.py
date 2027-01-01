@@ -83,7 +83,6 @@ def load_server_config(filepath: Optional[Path] = None) -> Dict[str, Any]:
             "ducklake_silver_dir": "/srv/DuckLakeSilver",
             "ducklake_gold_dir": "/srv/DuckLakeGold",
             "warehouse_dir": "/srv/Warehouse",
-            "models_dir": "models",
             "db_cache_dir": "/cluster/database",
             "max_upload_size_mb": 250,
         },
@@ -101,20 +100,10 @@ def load_server_config(filepath: Optional[Path] = None) -> Dict[str, Any]:
             "sandbox": True,
         },
         "ai": {
+            # The HomeLabAIsrv hub runs the models; /v1/* and /api/* here pass requests on to it (ai_proxy.py),
+            # with the app key AI_HUB_KEY from .env
             "enabled": True,
-            # "auto" picks by machine type; or a list from: rv2, rkllm, huggingface, ollama
-            "backends": "auto",
-            "ollama_url": "",
-            "default_context_length": 2048,
-            "default_max_tokens": 256,
-            "default_temperature": 0.7,
-            "repetition_penalty": 1.1,
-            # Only for rkllm so far:
-            "thinking": False,           # whether models that can switch it think, if the request doesn't say
-            "max_queue": 3,              # requests that wait or run before others get a 429. Keep it below the server's threads
-            "idle_unload_seconds": 900,  # frees the memory of a model nobody used for this long; 0 = never
-            "rkllm_library": "/usr/lib/librkllmrt.so",
-            "rknn_library": "/usr/lib/librknnrt.so",  # for images
+            "hub_url": "",               # such as http://10.0.2.1:8800
         },
         "security": {
             "allow_remote_ai": False,
@@ -180,8 +169,6 @@ def load_server_config(filepath: Optional[Path] = None) -> Dict[str, Any]:
         cfg["ducklake"]["memory_limit"] = os.getenv("DUCKLAKE_MEMORY_LIMIT")
     if os.getenv("DUCKLAKE_THREADS"):
         cfg["ducklake"]["threads"] = int(os.getenv("DUCKLAKE_THREADS"))
-
-    cfg["storage"]["models_dir"] = str(BASE_DIR / cfg["storage"]["models_dir"])  # absolute paths are kept as they are
 
     # Backwards compatibility if legacy storage.ducklake_dir is specified in older server.yaml
     if "ducklake_dir" in cfg["storage"] and not cfg["storage"].get("ducklake_silver_dir"):

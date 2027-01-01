@@ -17,6 +17,7 @@ from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 import duckdb
 
+import ai_proxy
 from DuckLake import _quote_ident, _quote_lit, _sanitize_ident, format_rows
 
 logger = logging.getLogger("ducklake.project_keys")
@@ -34,9 +35,7 @@ _FILTERING_ENDPOINTS = {
     "warehouse_file_resource", "warehouse_write", "upload_start", "upload_finish", "upload_cancel",
 }
 # Nothing of any project is in these
-_NEUTRAL_ENDPOINTS = {"get_status", "list_models", "chat_completions", "text_completions", "openai_embeddings", "detailed_models_endpoint",
-                      "ollama_chat", "ollama_generate", "ollama_embed", "ollama_embeddings", "ollama_tags", "ollama_ps", "ollama_show",
-                      "ollama_version", "ollama_pull"}
+_NEUTRAL_ENDPOINTS = {"get_status", "detailed_models_endpoint", *ai_proxy.ENDPOINTS}
 
 
 def clean_projects(value: Any) -> Optional[List[str]]:

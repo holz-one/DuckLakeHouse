@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-app.py - DuckLakeHouse Analytical Server & Local AI Inference Engine
+app.py - DuckLakeHouse Analytical Server
 ====================================================================
 Features:
   - DuckLake Architecture (via DuckLake.py module):
@@ -9,12 +9,10 @@ Features:
         warehouse inventory, model registry, chat logs, query history).
       * Native DuckLake Silver & Gold Parquet lakes hosted in /srv/DuckLakeSilver & /srv/DuckLakeGold.
       * Raw Bronze data files hosted in /srv/Warehouse (CSV, TSV, JSON, SQLite, Excel, etc.).
-  - AI Inference (via aisrv.py module):
-      * ONNX Runtime GenAI local LLM inference engine.
-      * OpenAI-compatible /v1/models, /v1/chat/completions, /v1/completions (streaming & standard) and /v1/embeddings.
-      * Ollama-compatible /api/chat, /api/generate, /api/embed, /api/tags and others (ollama_api.py).
+  - AI (via ai_proxy.py): the HomeLabAIsrv hub runs the models. DuckLakeHouse passes the OpenAI-compatible /v1/* and
+    Ollama-compatible /api/* requests on to it, for apps that still point here.
   - Network Security:
-      * AI inference endpoints gated strictly to 10.0.2.0/24 (br0 wired network).
+      * AI endpoints gated strictly to 10.0.2.0/24 (br0 wired network).
       * DuckLake analytical services and console accessible to all clients.
   - Configuration:
       * server.yaml for all deployment parameters.
@@ -22,17 +20,14 @@ Features:
 """
 
 import argparse
-import base64
 import io
 import json
 import logging
 import os
 import platform
 import secrets
-import select
 import shutil
 import socket
-import struct
 import subprocess
 import tempfile
 import time
@@ -42,7 +37,7 @@ from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlsplit
 
 import duckdb
-from flask import Flask, Response, jsonify, redirect, render_template, request, g, send_file, stream_with_context
+from flask import Flask, Response, jsonify, redirect, render_template, request, g, send_file
 import yaml
 
 # Import dedicated DuckLake, Local AI, and Certificate Manager modules
@@ -61,15 +56,12 @@ from DuckLake import (
     store_root,
     validate_storage_sources,
 )
-from ai_backends import BadRequest, QueueFull
-from aisrv import AIEngine
+from ai_proxy import HubProxy, add_routes as add_ai_routes
 from CertManager import CertManager, default_cert_config, init_cert_tables
 import auth
 import file_links
 import helpers
-import model_downloads
 import nodes
-import ollama_api
 import ownership
 import project_keys
 import project_setup
@@ -212,12 +204,8 @@ except Exception as _e:
     logger.warning(f"Deferred PostgreSQL initialization: {_e}")
 
 ducklake_engine = DuckLakeEngine(CONFIG)
-ai_engine = AIEngine(CONFIG, get_pg_conn_fn=get_pg_connection)
+ai_hub = HubProxy(lambda: CONFIG)
 cert_manager = CertManager(CONFIG, get_pg_conn_fn=get_pg_connection)
-try:
-    ai_engine.sync_models()
-except Exception as _e:
-    logger.warning(f"Deferred AI models sync: {_e}")
 # Service Management (Adminer & AI Chat Memory Toggles)
 # ==============================================================================
 def get_service_status(service_name: str) -> Dict[str, Any]:
@@ -233,17 +221,18 @@ def get_service_status(service_name: str) -> Dict[str, Any]:
         }
 
     if service_name == "ai":
-        enabled = CONFIG["ai"].get("enabled", True)
-        loaded_names = ai_engine.get_loaded_models()
+        hub = ai_hub.status()
         return {
             "service": "ai",
-            "status": "active" if enabled else "stopped",
-            "is_active": enabled,
-            "memory_mb": 0.0,
-            "loaded_models": loaded_names,
-            "loaded_models_count": len(loaded_names),
-            "backends": ai_engine.backend_status(),
-            "available": ai_engine.is_available
+            "status": "active" if hub["enabled"] else "stopped",
+            "is_active": hub["enabled"],
+            "available": hub["available"],
+            "hub_url": hub["hub_url"],
+            "key_set": hub["key_set"],
+            "problem": hub["problem"],
+            "hub": hub["hub"],
+            "backends": [{"name": "hub", "label": "HomeLabAIsrv hub", "location": hub["hub_url"] or "(ai.hub_url not set)",
+                          "available": hub["available"], "reason": hub["problem"] or ""}],
         }
 
     try:
@@ -314,12 +303,7 @@ def set_service_state(service_name: str, action: str) -> Tuple[Dict[str, Any], i
             new_state = False
 
         CONFIG["ai"]["enabled"] = new_state
-        unloaded_count = 0
-        if not new_state:
-            unloaded_count = ai_engine.unload_all()
-            logger.info(f"AI service disabled: unloaded {unloaded_count} model(s) from RAM.")
-        else:
-            logger.info("AI service enabled.")
+        logger.info(f"AI requests to the hub {'enabled' if new_state else 'disabled'}.")
 
         try:
             save_server_config({"ai": {"enabled": new_state}})
@@ -329,7 +313,6 @@ def set_service_state(service_name: str, action: str) -> Tuple[Dict[str, Any], i
         return {
             "status": "success",
             "action_executed": "start" if new_state else "stop",
-            "models_unloaded": unloaded_count,
             "service_status": get_service_status("ai")
         }, 200
 
@@ -431,12 +414,10 @@ ADMIN_ENDPOINTS = {
     "api_keys_collection", "api_key_item", "project_setup_endpoint",
     "nodes_collection", "node_item", "node_helper", "node_status", "node_tables", "node_copy",
     "node_warehouse", "node_warehouse_files", "node_warehouse_preview", "node_warehouse_link",
-    *model_downloads.ENDPOINTS,
 }
 
 # These show another server's data with the key stored here, so even reading is for admins
-ADMIN_READ_ENDPOINTS = {"node_status", "node_tables", "node_warehouse", "node_warehouse_files", "node_warehouse_preview",
-                        *model_downloads.READ_ENDPOINTS}
+ADMIN_READ_ENDPOINTS = {"node_status", "node_tables", "node_warehouse", "node_warehouse_files", "node_warehouse_preview"}
 
 # GET requests that do work, which a read-only key may not start
 CHANGING_GET_ENDPOINTS = {"ducklake_sync"}
@@ -804,7 +785,6 @@ def index():
         allowed_cidrs=CONFIG["security"]["ai_allowed_cidrs"],
         pg_dbname=pg_database_name(CONFIG),
         pg_user=pg_user_name(CONFIG),
-        models_dir=CONFIG["storage"]["models_dir"],
     )
 
 @app.route("/status", methods=["GET"])
@@ -821,7 +801,6 @@ def get_status():
     project_count = 0
     table_count = 0
     raw_count = 0
-    model_count = 0
     try:
         with get_pg_connection() as conn:
             with conn.cursor() as cur:
@@ -829,8 +808,6 @@ def get_status():
                 project_count = cur.fetchone()[0]
                 cur.execute("SELECT count(*) FROM warehouse.raw_files;")
                 raw_count = cur.fetchone()[0]
-                cur.execute("SELECT count(*) FROM ai.models;")
-                model_count = cur.fetchone()[0]
                 pg_ok = True
     except Exception as e:
         logger.debug(f"Status check PG error: {e}")
@@ -845,7 +822,7 @@ def get_status():
         "service": "DuckLakeHouse",
         "architecture": platform.machine(),
         "duckdb_version": duckdb.__version__,
-        "ai_available": ai_engine.is_available,
+        "ai_available": ai_hub.status()["available"],
         "postgres_connected": pg_ok,
         "postgres_network_mode": CONFIG["postgres"].get("network_mode", "trusted_network"),
         "postgres_sslmode": CONFIG["postgres"].get("sslmode", "prefer"),
@@ -867,7 +844,7 @@ def get_status():
             "projects_count": project_count,
             "parquet_tables_count": table_count,
             "raw_warehouse_files_count": raw_count,
-            "registered_models_count": model_count,
+            "registered_models_count": len(ai_hub.models()),
             "disk_free_gb": round(lake_stat.free / (1024 ** 3), 2),
             "disk_total_gb": round(lake_stat.total / (1024 ** 3), 2),
         },
@@ -892,7 +869,7 @@ def adminer_service_control():
 
 @app.route("/services/ai", methods=["GET", "POST"])
 def ai_service_control():
-    """Controls AI inference service (toggle/start/stop to unload ONNX models and save memory)."""
+    """Whether AI requests are passed on to the HomeLabAIsrv hub (toggle/start/stop), and the hub's state."""
     if request.method == "GET":
         return jsonify(get_service_status("ai"))
     elif request.method == "POST":
@@ -955,7 +932,6 @@ def server_config_endpoint():
             ducklake_engine.config = CONFIG
             ducklake_engine._apply_pragmas()
             cert_manager.config = CONFIG
-            ai_engine.config = CONFIG
 
             sanitized = json.loads(json.dumps(CONFIG))
             if "postgres" in sanitized and "password" in sanitized["postgres"]:
@@ -1454,160 +1430,17 @@ def project_files_archive(project_id):
     return jsonify(res), 400 if res["status"] == "error" else 200
 
 # ------------------------------------------------------------------------------
-# AI Models Listing & Sync API
+# AI: the HomeLabAIsrv hub runs the models; these addresses pass requests on to it
 # ------------------------------------------------------------------------------
 @app.route("/ai/models", methods=["GET"])
 def detailed_models_endpoint():
-    """Returns rich AI models catalog (accessible to Web Console and dashboard clients)."""
-    models = ai_engine.list_models()
-    return jsonify({"status": "success", "models": models})
+    """The hub's models that this server's key may use, for the web console."""
+    models = [{"id": m["id"], "status": "ready", "directory_path": ", ".join(m.get("nodes") or []),
+               "model_type": ", ".join(m.get("capabilities") or []) or "-", "context_length": m.get("context_length") or "-",
+               "disk_size_mb": round(m["size_mb"]) if m.get("size_mb") else "-"} for m in ai_hub.models()]
+    return jsonify({"status": "success", "models": models, "hub": ai_hub.status()})
 
-@app.route("/ai/models/sync", methods=["POST"])
-def sync_models_endpoint():
-    """Forces rescanning of storage.models_dir and updates PostgreSQL catalog."""
-    models = ai_engine.sync_models()
-    return jsonify({"status": "success", "count": len(models), "models": models})
-
-# ------------------------------------------------------------------------------
-# 2. Local AI Endpoints (Gated to 10.0.2.0/24 - OpenAI Compatible)
-# ------------------------------------------------------------------------------
-@app.route("/v1/models", methods=["GET"])
-@require_ai_network
-def list_models():
-    """Retrieves registered ONNX models from PostgreSQL catalog (OpenAI-compatible)."""
-    if not CONFIG["ai"].get("enabled", True):
-        return jsonify({"object": "list", "data": [], "warning": "AI inference service is currently disabled to free memory"}), 200
-
-    models = ai_engine.list_models()
-    data = [
-        {
-            "id": m["id"],
-            "object": "model",
-            "owned_by": m["owned_by"],
-            "permission": []
-        }
-        for m in models
-    ]
-    return jsonify({"object": "list", "data": data})
-
-def _ai_off():
-    """Why no model can run right now, as an OpenAI error, or None."""
-    if not CONFIG["ai"].get("enabled", True):
-        return {"message": "AI inference service is currently disabled to free memory. Enable it via /services/ai or the web console.", "type": "service_unavailable"}
-    if not ai_engine.is_available:
-        reasons = "; ".join(f"{b['label']}: {b['reason']}" for b in ai_engine.backend_status())
-        return {"message": f"No AI backend is available. {reasons}".strip(), "type": "system_error"}
-    return None
-
-def _ai_error(e):
-    """An exception of the AI engine as an OpenAI error, and its HTTP status."""
-    if isinstance(e, BadRequest):
-        return {"message": str(e), "type": "invalid_request_error", "code": e.code}, 400
-    if isinstance(e, ValueError):
-        return {"message": str(e), "type": "invalid_request_error", "code": "model_not_found"}, 404
-    if isinstance(e, QueueFull):
-        return {"message": str(e), "type": "rate_limit_error", "code": "rate_limit_exceeded"}, 429
-    return {"message": str(e), "type": "system_error"}, 503
-
-def _client_left():
-    """A function that tells whether the client of this request has closed the connection. Only gunicorn's can be checked."""
-    connection = request.environ.get("gunicorn.socket")
-
-    def left():
-        if connection is None:
-            return False
-        try:
-            return bool(select.select([connection], [], [], 0)[0]) and not connection.recv(1, socket.MSG_PEEK)
-        except (OSError, ValueError):
-            return True
-    return left
-
-@app.route("/v1/chat/completions", methods=["POST"])
-@require_ai_network
-def chat_completions():
-    """OpenAI-compatible chat completions endpoint (supports SSE streaming)."""
-    return _complete(chat=True)
-
-@app.route("/v1/completions", methods=["POST"])
-@require_ai_network
-def text_completions():
-    """OpenAI-compatible completions: continues the text in `prompt`, without a chat format."""
-    return _complete(chat=False)
-
-def _complete(chat):
-    off = _ai_off()
-    if off:
-        return jsonify({"error": off}), 503
-
-    body = request.get_json(silent=True)
-    body = body if isinstance(body, dict) else {}
-    try:
-        if not isinstance(body.get("model"), str) or not body["model"]:
-            raise BadRequest("Model ID is required")
-        if not chat and (not isinstance(body.get("prompt"), str) or not body["prompt"]):
-            raise BadRequest("'prompt' must be a text")
-        result = ai_engine.chat_completion(body, get_client_ip(), None if chat else body["prompt"], _client_left())
-    except (RuntimeError, ValueError) as e:
-        error, status = _ai_error(e)
-        return jsonify({"error": error}), status
-
-    if body.get("stream"):
-        return Response(stream_with_context(result), content_type="text/event-stream",
-                        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
-    return jsonify(result)
-
-def _embed(body):
-    """Answers the embedding routes: (vectors, tokens read, None), or (None, 0, (OpenAI error, status))."""
-    def refuse(message, error_type="invalid_request_error", code=400):
-        return None, 0, ({"message": message, "type": error_type}, code)
-
-    off = _ai_off()
-    if off:
-        return None, 0, (off, 503)
-    if not isinstance(body, dict) or not isinstance(body.get("model"), str) or not body["model"]:
-        return refuse("Model ID is required")
-    texts, dimensions = body.get("input"), body.get("dimensions")
-    texts = [texts] if isinstance(texts, str) else texts
-    if not isinstance(texts, list) or not texts or not all(isinstance(t, str) for t in texts):
-        return refuse("'input' must be a text or a list of texts")
-    if dimensions is not None and (type(dimensions) is not int or dimensions < 1):
-        return refuse("'dimensions' must be a whole number above 0")
-    try:
-        return *ai_engine.embeddings(body["model"], texts, dimensions), None
-    except (RuntimeError, ValueError) as e:
-        return None, 0, _ai_error(e)
-
-@app.route("/v1/embeddings", methods=["POST"])
-@require_ai_network
-def openai_embeddings():
-    """OpenAI-compatible embeddings: a vector for each text in `input`."""
-    body = request.get_json(silent=True)
-    vectors, tokens, error = _embed(body)
-    if error:
-        return jsonify({"error": error[0]}), error[1]
-    if body.get("encoding_format") == "base64":  # what OpenAI's own Python library asks for
-        vectors = [base64.b64encode(struct.pack(f"<{len(v)}f", *v)).decode("ascii") for v in vectors]
-    return jsonify({
-        "object": "list",
-        "model": body["model"],
-        "data": [{"object": "embedding", "index": i, "embedding": v} for i, v in enumerate(vectors)],
-        "usage": {"prompt_tokens": tokens, "total_tokens": tokens},
-    })
-
-@app.route("/api/embed", methods=["POST"])
-@require_ai_network
-def ollama_embed():
-    """The same as /v1/embeddings, for apps that expect Ollama."""
-    started = time.perf_counter_ns()
-    body = request.get_json(force=True, silent=True)  # Ollama's own examples send no content type
-    vectors, tokens, error = _embed(body)
-    if error:
-        return jsonify({"error": error[0]["message"]}), error[1]
-    return jsonify({"model": body["model"], "embeddings": vectors, "prompt_eval_count": tokens,
-                    "total_duration": time.perf_counter_ns() - started})
-
-ollama_api.add_routes(app, ai_engine, require_ai_network, _ai_off, _ai_error, get_client_ip, _client_left, lambda: CONFIG)
-model_downloads.add_routes(app, lambda: CONFIG, ai_engine.sync_models)
+add_ai_routes(app, ai_hub, require_ai_network)
 
 # ------------------------------------------------------------------------------
 # 3. DuckLake Analytics Endpoints (Cluster-Wide Access)
@@ -2817,15 +2650,15 @@ def generate_service_manifest(client_ip: str) -> Dict[str, Any]:
                 "path": "/v1/chat/completions",
                 "method": "POST",
                 "content_type": "application/json",
-                "description": "Command: Generate chat completions from local ONNX LLM (restricted to 10.0.2.0/24).",
-                "curl_example": "curl -X POST http://10.0.2.1:5000/v1/chat/completions -H 'Content-Type: application/json' -d '{\"model\":\"qwen2-int4-0.5b\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}'"
+                "description": "Command: Chat completions, answered by the HomeLabAIsrv hub (restricted to 10.0.2.0/24). Apps are better pointed at the hub itself.",
+                "curl_example": "curl -X POST http://10.0.2.1:5000/v1/chat/completions -H 'Content-Type: application/json' -d '{\"model\":\"local/qwen2.5:0.5b\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}'"
             },
             {
                 "path": "/v1/embeddings",
                 "method": "POST",
                 "content_type": "application/json",
-                "description": "Command: Turn texts into vectors for search with a local embedding model (restricted to 10.0.2.0/24). /api/embed does the same in Ollama's format.",
-                "curl_example": "curl -X POST http://10.0.2.1:5000/v1/embeddings -H 'Content-Type: application/json' -d '{\"model\":\"embeddinggemma-2\",\"input\":[\"Hi\"]}'"
+                "description": "Command: Turn texts into vectors for search, answered by the HomeLabAIsrv hub (restricted to 10.0.2.0/24). /api/embed does the same in Ollama's format.",
+                "curl_example": "curl -X POST http://10.0.2.1:5000/v1/embeddings -H 'Content-Type: application/json' -d '{\"model\":\"local/nomic-embed-text\",\"input\":[\"Hi\"]}'"
             }
         ],
         "ducklake_guide_operations": [
@@ -2890,7 +2723,6 @@ def generate_service_manifest(client_ip: str) -> Dict[str, Any]:
             "ducklake_silver_dir": lake_dir(ducklake_engine.silver_dir),
             "ducklake_gold_dir": lake_dir(ducklake_engine.gold_dir),
             "warehouse_dir": str(ducklake_engine.warehouse_dir),
-            "models_dir": CONFIG["storage"]["models_dir"]
         },
         "system_prompt": system_prompt,
         "active_catalog": {
@@ -2908,7 +2740,7 @@ def generate_openapi_spec() -> Dict[str, Any]:
         "info": {
             "title": "DuckLakeHouse API",
             "version": "1.2.0",
-            "description": "RESTful Analytical DuckLake (Parquet + DuckDB), raw file Warehouse, and local ONNX GenAI inference engine."
+            "description": "RESTful Analytical DuckLake (Parquet + DuckDB), and raw file Warehouse. AI requests are passed on to the HomeLabAIsrv hub."
         },
         "paths": {
             "/ducklake/tables/{table_name}": {
@@ -3293,11 +3125,11 @@ def generate_openapi_spec() -> Dict[str, Any]:
             },
             "/services/ai": {
                 "get": {
-                    "summary": "Get status of local AI inference runtime",
-                    "responses": {"200": {"description": "AI service runtime status and loaded model memory"}}
+                    "summary": "Whether AI requests go to the HomeLabAIsrv hub, and the hub's state",
+                    "responses": {"200": {"description": "The hub's address, whether its key is set, and its /health"}}
                 },
                 "post": {
-                    "summary": "Control AI service state (toggle/start/stop, unloads ONNX models to reclaim RAM)",
+                    "summary": "Switch passing AI requests on to the hub on or off (toggle/start/stop)",
                     "requestBody": {
                         "required": True,
                         "content": {
@@ -3455,7 +3287,6 @@ def main():
 
     # Initialize PostgreSQL metadata schemas
     init_postgres_metadata(CONFIG)
-    ai_engine.sync_models()
 
     host = args.host or CONFIG["server"].get("host", "0.0.0.0")
     port = args.port or CONFIG["server"].get("port", 5000)
